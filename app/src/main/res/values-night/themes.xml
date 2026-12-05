@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      系统夜间：App 跟随系统变深色（用户要求「只保留系统跟随」）。
+      这里必须同时把 windowLightStatusBar 翻成 false，否则深底 + 深图标 = 状态栏看不见，
+      就是用户反馈的「状态栏颜色不对」。底色仍取 @color/window_bg（values-night 自动是 #15171A）。
+    -->
+    <style name="Theme.XyzCar" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_window</item>
+        <item name="android:statusBarColor">@color/window_bg</item>
+        <item name="android:navigationBarColor">@color/window_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

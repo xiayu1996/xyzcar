@@ -1,8 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.XyzCar" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
+    <!-- 启动画面底色：浅色（与 App 内 bg 同一值，冷启动到首帧不跳色） -->
+    <color name="window_bg">#F1EEEB</color>
+
+    <!--
+      App 内是固定浅色，这里 parent 也用 Light + 禁止强制深色：
+      车机常驻 uiMode=NIGHT，若 parent 是深色系，状态栏图标/系统浮条会白字白底看不清。
+      启动画面的"跟随系统"只靠 window_bg + drawable-night 的 logo 实现，与 parent 无关。
+    -->
+    <style name="Theme.XyzCar" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_window</item>
+        <!-- 状态栏**不再是全透明**：车机的状态栏图标深浅是拿「状态栏底色」的亮度算的，
+             透明底被当成深色 → 白字。给它一个和 App 背景一样的浅色，图标才会变深灰。 -->
+        <item name="android:statusBarColor">@color/window_bg</item>
+        <item name="android:navigationBarColor">@color/window_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowNoTitle">true</item>
     </style>
 </resources>

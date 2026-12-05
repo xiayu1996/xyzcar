@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -85,71 +86,84 @@ import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.tintOf
 import kotlinx.coroutines.launch
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import com.ryan.xyzcar.ui.components.McIcons
 
 /** 「综合」不是接口分类，用发现页的「为你推荐」 */
-private val ALL = Category("__all", "综合")
+internal val ALL = Category("__all", "综合")
+
+/**
+ * 分类名里自带 emoji（🎭 人文 / 💼 商业 / 🔬 科技…）。显示时统一剥掉，
+ * 改由扁平线性图标表达（原先那张 AutoAwesome 的 ✨ 已去掉，不再作为兜底）。
+ */
+internal fun Category.plainName(): String =
+    name.replace(Regex("[\\p{So}\\p{Sk}\\uFE0F\\u200D\\u20E3]"), "").trim()
+
+/** 关键词 → 线性图标。图标取自 Lucide（stroke 1.1，已转成 vector drawable 放在 res/drawable）。 */
+private val CATEGORY_ICONS: List<Pair<String, Int>> = listOf(
+    "综合" to com.ryan.xyzcar.R.drawable.cat_all,
+    "人文" to com.ryan.xyzcar.R.drawable.cat_humanities,
+    "商业" to com.ryan.xyzcar.R.drawable.cat_business,
+    "科技" to com.ryan.xyzcar.R.drawable.cat_tech,
+    "影视" to com.ryan.xyzcar.R.drawable.cat_film,
+    "知识" to com.ryan.xyzcar.R.drawable.cat_knowledge,
+    "音乐" to com.ryan.xyzcar.R.drawable.cat_music,
+    "运动" to com.ryan.xyzcar.R.drawable.cat_sport,
+    "生活" to com.ryan.xyzcar.R.drawable.cat_life,
+)
+
+/** 没有匹配到关键词就不给图标，不留装饰性符号 */
+internal fun Category.iconRes(): Int? =
+    CATEGORY_ICONS.firstOrNull { (k, _) -> plainName().contains(k) }?.second
 
 /** 2026-11 实测接口的两个子 tab */
 private val SUB_TABS = listOf("RECOMMEND" to "为你推荐", "HOT" to "近期热门")
 
-private class RecommendState {
+internal class RecommendState {
     var selected by mutableStateOf(ALL)
     var subTab by mutableStateOf("RECOMMEND")
     var extra by mutableStateOf<List<Episode>>(emptyList())
     var refreshing by mutableStateOf(false)
 }
 
+/**
+ * 分类栏（原「推荐」页顶部那一排 chip + 全部分类展开面板）。
+ * 2026-12-01：推荐 tab 删除，这套东西整体搬进「发现」页。
+ */
 @Composable
-fun RecommendScreen(vm: AppViewModel) {
-    val cats = vm.loadHolder("tab:Recommend:cats") { _ -> vm.repo.categories() }
-    val st = vm.holder("tab:Recommend:state") { RecommendState() }
-    LaunchedEffect(Unit) { cats.ensureLoaded() }
-    val all = listOf(ALL) + cats.data.orEmpty()
+internal fun CategoryBar(
+    all: List<Category>,
+    selected: Category,
+    open: Boolean,
+    onPick: (Category) -> Unit,
+    onToggle: () -> Unit,
+) {
     val x = Xyz
-
-    Column(Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-            val chipState = rememberLazyListState()
-            LazyRow(state = chipState, horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
-                items(all, key = { it.id }) { c ->
-                    CategoryChip(c, c.id == st.selected.id) { st.selected = c; st.subTab = "RECOMMEND"; vm.categoriesOpen = false }
-                }
-            }
-            LaunchedEffect(st.selected.id, all.size) {
-                val i = all.indexOfFirst { it.id == st.selected.id }
-                if (i >= 0) chipState.animateScrollToItem(maxOf(0, i - 1))
-            }
-            Spacer(Modifier.width(12.dp))
-            val arrow by animateFloatAsState(if (vm.categoriesOpen) 180f else 0f, tween(300), label = "arrow")
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .heightIn(min = Dims.touch)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(x.fill)
-                    .pressable { vm.categoriesOpen = !vm.categoriesOpen }
-                    .padding(horizontal = 20.dp),
-            ) {
-                Text("全部分类", style = MaterialTheme.typography.labelLarge, color = x.text)
-                Icon(Icons.Filled.KeyboardArrowDown, null, tint = x.text, modifier = Modifier.size(30.dp).rotate(arrow))
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        val chipState = rememberLazyListState()
+        LazyRow(state = chipState, horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
+            items(all, key = { it.id }) { c ->
+                CategoryChip(c, c.id == selected.id) { onPick(c) }
             }
         }
-
-        AnimatedVisibility(
-            vm.categoriesOpen,
-            enter = expandVertically(tween(380, easing = FastOutSlowInEasing)) + fadeIn(tween(300)),
-            exit = shrinkVertically(tween(320, easing = FastOutSlowInEasing)) + fadeOut(tween(200)),
+        LaunchedEffect(selected.id, all.size) {
+            val i = all.indexOfFirst { it.id == selected.id }
+            if (i >= 0) chipState.animateScrollToItem(maxOf(0, i - 1))
+        }
+        Spacer(Modifier.width(12.dp))
+        val arrow by animateFloatAsState(if (open) 180f else 0f, tween(300), label = "arrow")
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .heightIn(min = Dims.touch)
+                .clip(RoundedCornerShape(Dims.radiusSmall))
+                .background(x.fill)
+                .pressable { onToggle() }
+                .padding(horizontal = 20.dp),
         ) {
-            CategoryPanel(all, st.selected) { c -> st.selected = c; st.subTab = "RECOMMEND"; vm.categoriesOpen = false }
-        }
-
-        AnimatedContent(
-            st.selected.id to st.subTab,
-            transitionSpec = { (fadeIn(tween(320)) + slideInVertically(tween(320)) { it / 16 }) togetherWith fadeOut(tween(160)) },
-            label = "recommendBody",
-            modifier = Modifier.weight(1f),
-        ) { (id, sub) ->
-            if (id == ALL.id) AllBody(vm, st) else CategoryBody(vm, st, id, sub)
+            Text("全部分类", style = MaterialTheme.typography.labelLarge, color = x.text)
+            Icon(rememberVectorPainter(Icons.Filled.KeyboardArrowDown), null, tint = x.text, modifier = Modifier.size(30.dp).rotate(arrow))
         }
     }
 }
@@ -157,22 +171,23 @@ fun RecommendScreen(vm: AppViewModel) {
 @Composable
 internal fun CategoryChip(c: Category, selected: Boolean, onClick: () -> Unit) {
     val x = Xyz
-    val border by animateColorAsState(if (selected) x.accent else x.border, tween(250), label = "catBorder")
+    // 选中态改成 2px 白色描边（1dp = 2px），不再用 3dp 的棕色/强调色粗边
+    val border by animateColorAsState(if (selected) Color.White else x.border, tween(250), label = "catBorder")
     val bg by animateColorAsState(if (selected) x.accentFill else x.card, tween(250), label = "catBg")
-    val w by animateDpAsState(if (selected) 3.dp else 1.dp, tween(250), label = "catW")
+    val w by animateDpAsState(if (selected) 1.dp else 1.dp, tween(250), label = "catW")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(Dims.radiusSmall))
             .background(bg)
-            .border(w, border, RoundedCornerShape(18.dp))
+            .border(w, border, RoundedCornerShape(Dims.radiusSmall))
             .pressable(pressedScale = 0.94f) { onClick() }
             .padding(horizontal = 18.dp),
     ) {
         CategoryIcon(c, 30.dp)
         Spacer(Modifier.width(8.dp))
-        Text(c.name, style = MaterialTheme.typography.labelLarge, color = if (selected) x.accentText else x.text, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+        Text(c.plainName(), style = MaterialTheme.typography.labelLarge, color = if (selected) x.accentText else x.text, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
     }
 }
 
@@ -181,7 +196,13 @@ private fun CategoryIcon(c: Category, size: androidx.compose.ui.unit.Dp) {
     if (c.iconUrl.isNotEmpty()) {
         AsyncImage(c.iconUrl, null, contentScale = ContentScale.Fit, modifier = Modifier.size(size))
     } else {
-        Icon(Icons.Filled.AutoAwesome, null, tint = Xyz.accent, modifier = Modifier.size(size))
+        c.iconRes()?.let { res ->
+            androidx.compose.foundation.Image(
+                androidx.compose.ui.res.painterResource(res), null,
+                colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Xyz.accent),
+                modifier = Modifier.size(size),
+            )
+        }
     }
 }
 
@@ -201,13 +222,13 @@ internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Cat
                             modifier = Modifier
                                 .weight(1f)
                                 .rotate(rot)
-                                .clip(RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(Dims.radiusSmall))
                                 .background(if (sel) x.accentFill else x.fill)
-                                .border(if (sel) 3.dp else 0.dp, if (sel) x.accent else Color.Transparent, RoundedCornerShape(18.dp))
+                                .border(if (sel) 1.dp else 0.dp, if (sel) Color.White else Color.Transparent, RoundedCornerShape(Dims.radiusSmall))
                                 .pressable(pressedScale = 0.94f) { onPick(c) }
                                 .padding(vertical = 14.dp),
                         ) {
-                            Text(c.name, style = MaterialTheme.typography.labelLarge, color = if (sel) x.accentText else x.text, maxLines = 1)
+                            Text(c.plainName(), style = MaterialTheme.typography.labelLarge, color = if (sel) x.accentText else x.text, maxLines = 1)
                             Spacer(Modifier.height(6.dp))
                             CategoryIcon(c, 40.dp)
                         }
@@ -220,25 +241,7 @@ internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Cat
 }
 
 @Composable
-private fun AllBody(vm: AppViewModel, st: RecommendState) {
-    val h = vm.loadHolder("tab:Recommend:all") { force -> vm.repo.recommend(force) }
-    LaunchedEffect(Unit) { h.ensureLoaded() }
-    val list = (st.extra + h.data.orEmpty()).distinctBy { it.eid }
-    CardsBody(vm, list, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) }) {
-        BigButton(if (st.refreshing) "加载中…" else "换一批", tinted = true, icon = Icons.Filled.Refresh, enabled = !st.refreshing) {
-            st.refreshing = true
-            vm.viewModelScope.launch {
-                runCatching { vm.repo.refreshRecommend() }
-                    .onSuccess { st.extra = (it + st.extra).distinctBy { e -> e.eid } }
-                    .onFailure { vm.player.messages.value = errorText(it) }
-                st.refreshing = false
-            }
-        }
-    }
-}
-
-@Composable
-private fun CategoryBody(vm: AppViewModel, st: RecommendState, id: String, sub: String) {
+internal fun CategoryBody(vm: AppViewModel, st: RecommendState, id: String, sub: String) {
     val h = vm.loadHolder("tab:Recommend:cat:$id:$sub") { force -> vm.repo.categoryEpisodes(id, sub, force) }
     LaunchedEffect(id, sub) { h.ensureLoaded() }
     CardsBody(vm, h.data.orEmpty(), h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) }, header = {
@@ -249,7 +252,7 @@ private fun CategoryBody(vm: AppViewModel, st: RecommendState, id: String, sub: 
 }
 
 @Composable
-private fun CardsBody(
+internal fun CardsBody(
     vm: AppViewModel,
     list: List<Episode>,
     loading: Boolean,
@@ -284,48 +287,51 @@ private fun CardsBody(
 internal fun RecommendCard(ep: Episode, playing: Boolean, onOpen: () -> Unit, onPlay: () -> Unit, modifier: Modifier = Modifier) {
     val x = Xyz
     val bg = tintOf(ep.color, x)
-    Column(
+    val shape = RoundedCornerShape(Dims.radius)
+    val cardH = 176.dp
+    Row(
         modifier
             .fillMaxWidth()
-            .card(RoundedCornerShape(24.dp), bg, x.shadow, null, 10.dp)
-            .pressable(pressedScale = 0.98f) { onOpen() }
-            .padding(18.dp),
+            .height(cardH)
+            .card(shape, bg, x.shadow, null, 10.dp)
+            .clip(shape)
+            // 卡片本身没有播放键：点卡片就播；点「正在播」的这张卡才进详情
+            .pressable(pressedScale = 0.98f) { if (playing) onOpen() else onPlay() },
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row {
-            Column(Modifier.weight(1f).heightIn(min = 112.dp)) {
-                Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(6.dp))
-                val desc = ep.description.replace(Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
-                if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        // 封面：完全占领卡片左侧，和卡片同高、零内边距（只在左上/左下跟着卡片圆角）
+        Cover(
+            ep.coverUrl, cardH,
+            title = ep.podcastTitle,
+            color = ep.color,
+            radius = 0.dp,
+            modifier = Modifier
+                .height(cardH)
+                .clip(RoundedCornerShape(topStart = Dims.radius, bottomStart = Dims.radius, topEnd = 0.dp, bottomEnd = 0.dp)),
+        )
+        Column(Modifier.weight(1f).fillMaxHeight().padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 16.dp)) {
+            Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+            val desc = ep.description.replace(Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
+            if (desc.isNotEmpty()) {
+                Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            Spacer(Modifier.width(18.dp))
-            Cover(ep.coverUrl, 112.dp, title = ep.podcastTitle, color = ep.color, radius = 16.dp)
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // 播放胶囊放左下：靠驾驶位一侧
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .heightIn(min = Dims.touch)
-                    .clip(RoundedCornerShape(50))
-                    .background(x.card.copy(alpha = if (x.dark) 0.6f else 0.85f))
-                    .pressable(!ep.paid, pressedScale = 0.92f) { onPlay() }
-                    .padding(horizontal = 20.dp),
-            ) {
-                AnimatedContent(playing, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "cardPlay") { p ->
-                    Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "暂停" else "播放", tint = x.accent, modifier = Modifier.size(32.dp))
+            Spacer(Modifier.weight(1f))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // 正在播的那张卡：给一个细播放条，代替原来的播放胶囊
+                if (playing) {
+                    Icon(McIcons.wave, "正在播放", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(26.dp))
+                    Spacer(Modifier.width(8.dp))
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(if (ep.paid) "付费" else Fmt.minutes(ep.durationSec).ifEmpty { "播放" }, style = MaterialTheme.typography.labelLarge, color = x.text)
-            }
-            Spacer(Modifier.width(14.dp))
-            Text(ep.podcastTitle, style = MaterialTheme.typography.bodyMedium, color = x.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            if (ep.playCount > 0) {
+                Text(ep.podcastTitle, style = MaterialTheme.typography.bodyMedium, color = x.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Spacer(Modifier.width(12.dp))
-                Icon(Icons.Outlined.Headphones, null, tint = x.sub, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(Fmt.count(ep.playCount), style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1)
+                Text(Fmt.minutes(ep.durationSec).ifEmpty { "播放" }, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1)
+                if (ep.playCount > 0) {
+                    Spacer(Modifier.width(12.dp))
+                    Icon(rememberVectorPainter(Icons.Outlined.Headphones), null, tint = x.sub, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(Fmt.count(ep.playCount), style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1)
+                }
             }
         }
     }

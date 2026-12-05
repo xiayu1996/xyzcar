@@ -14,6 +14,12 @@
 
     <!-- 「车机信息」页对照其他应用（能分屏的 Apple Music 等）的配置：只读启动器里的应用 -->
     <queries>
+        <!-- A07 车机：底部 dock 的开关在 omosoft Launcher 的 MainPanelService（AIDL）里，
+             Android 11+ 必须显式声明可见性才能 bindService 到它 -->
+        <package android:name="com.omosoft.launcher" />
+        <intent>
+            <action android:name="com.omosoft.launcher.service.MainPanelService" />
+        </intent>
         <!-- 只读小迪的默认应用设置（默认音乐 / 导航），排查语音打不开本应用 -->
         <package android:name="com.byd.autovoice" />
         <!-- 只读媒体中心（音乐源列表 / 底部卡片）对外开放了什么，排查本应用为什么进不了音乐源 -->
@@ -64,6 +70,10 @@
             android:name="BYD_SUPPORT_SPLIT_ACTIVITY"
             android:value="1" />
 
+        <!-- 2026-12-01 试验记录：曾在此处加 application 级 <meta-data android:name="dockUiVisibility"
+             android:value=1 />（与媒体中心/酷狗/高德/AI空间/应用商店同写法，aapt2 核对为整型 1），
+             实机（ui25, com.loostone.player）底部 dock 仍未出现 → 该声明对第三方包不起作用，已回滚。 -->
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -71,7 +81,7 @@
             android:screenOrientation="unspecified"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustNothing">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -83,6 +93,11 @@
                 <category android:name="byd.intent.category.START_IVI_PRIMARY" />
                 <category android:name="byd.intent.category.START_IVI_SECOND" />
             </intent-filter>
+            <!-- 2026-12-01 已摘除两条照抄酷狗的 AAOS 声明：
+                 <meta-data android:name="distractionOptimized" android:value="true" />
+                 <meta-data android:name="windowingMode" android:value="split|fullscreen" />
+                 实测它们既没去掉「关闭应用」浮条，又会把本包标记成"车机适配应用"，
+                 被 launcher 按自己的规则接管系统栏（白字白底的来源之一）。三方 App（如 Via）都不声明。 -->
         </activity>
 
         <receiver android:name=".BootReceiver" android:exported="false">

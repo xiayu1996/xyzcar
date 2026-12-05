@@ -12,8 +12,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import com.ryan.xyzcar.data.CarLab
-import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.TokenStore
@@ -41,13 +39,8 @@ class App : Application(), ImageLoaderFactory {
             OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build(),
             File(cacheDir, "updates"),
         )
-        DebugLog.init(this)
         CrashLog.install(this)
         watchNetwork()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { CarLab.onAppStart(this@App, local, BuildConfigInfo.VERSION) }
-                .onFailure { DebugLog.kv("start", "snapshot_error", "error" to "${it.javaClass.simpleName}:${it.message.orEmpty()}") }
-        }
     }
 
     /** 内存缓存 15%，比 Coil 默认的 20% 小 */

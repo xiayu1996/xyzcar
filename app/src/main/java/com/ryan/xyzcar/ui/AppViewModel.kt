@@ -26,7 +26,7 @@ import kotlinx.serialization.json.JsonElement
 import java.io.IOException
 
 /** 收听历史、设置放在「我的」里，与官方一致 */
-enum class Tab(val label: String) { Discover("发现"), Recommend("推荐"), Subscriptions("订阅"), Search("搜索"), Me("我的") }
+enum class Tab(val label: String) { Discover("发现"), Subscriptions("订阅"), Search("搜索"), Me("我的") }
 
 sealed class Route(val key: String) {
     data class Home(val tab: Tab) : Route("tab:${tab.name}")
@@ -37,7 +37,7 @@ sealed class Route(val key: String) {
     data object SubsShows : Route("subs-shows")
     data object History : Route("history")
     data object Queue : Route("queue")
-    data object Diagnostics : Route("diag")
+    data object Settings : Route("settings")
 }
 
 enum class NavDir { Forward, Back, TabUp, TabDown }
@@ -153,9 +153,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val uiScale: Float get() = com.ryan.xyzcar.data.SIZE_SCALES[sizeLevel]
     fun updateSize(level: Int) { sizeLevel = level; app.local.sizeLevel = level }
 
-    var themeMode by mutableStateOf(com.ryan.xyzcar.ui.theme.ThemeMode.of(app.local.themeMode))
+    // 深浅主题自定义已移除（固定浅色），见 Theme.kt 顶部说明
+
+    /**
+     * 「左侧卡片区展开」= 车机桌面卡片 / 系统抽屉占掉了左边 748px。
+     *
+     * 不能用窗口焦点推断：A07 上抽屉展开时 App 仍然 active + focused、窗口仍 2560×1600
+     * （探针 20:15:57 快照实测），onWindowFocusChanged 根本不会回调。
+     * 唯一可靠信号是系统全局设置项：
+     *   Settings.Global["key_screen_show"]  0 = 全屏；-1 = 左侧卡片区展开；1 = 右侧卡片区展开
+     * 应用商店用的也是这一套（registerContentObserver 监听同一个 key，见 MainActivity:1487）。
+     */
+    var compact by mutableStateOf(false)
         private set
-    fun updateTheme(m: com.ryan.xyzcar.ui.theme.ThemeMode) { themeMode = m; app.local.themeMode = m.key }
+    /** 从「发现」页搜索框直接跳过来时置 true：搜索页拿到后立刻把输入框聚焦并拉起键盘，少点一次 */
+    var searchAutoFocus by mutableStateOf(false)
+    private var screenObserver: android.database.ContentObserver? = null
+    private var screenCtx: android.content.Context? = null
+
+    fun bindScreenMode(ctx: android.content.Context) {
+        screenCtx = ctx.applicationContext
+        if (screenObserver != null) {
+            refreshScreenMode()
+            return
+        }
+        val ob = object : android.database.ContentObserver(
+            android.os.Handler(android.os.Looper.getMainLooper()),
+        ) {
+            override fun onChange(selfChange: Boolean) {
+                refreshScreenMode()
+            }
+        }
+        screenObserver = ob
+        runCatching {
+            ctx.applicationContext.contentResolver.registerContentObserver(
+                android.provider.Settings.Global.getUriFor(KEY_SCREEN_SHOW), false, ob,
+            )
+        }
+        refreshScreenMode()
+    }
+
+    private fun refreshScreenMode() {
+        val c = screenCtx ?: return
+        val v = runCatching {
+            android.provider.Settings.Global.getInt(c.contentResolver, KEY_SCREEN_SHOW, 0)
+        }.getOrDefault(0)
+        DebugLog.log("screen", "key_screen_show=$v compact=${v == -1}")
+        compact = v == -1
+    }
+
+    /** 兜底：车机没写这个 key 时，用专辑卡右上角的 ≡ 手动切 */
+    fun toggleCompact() {
+        compact = !compact
+    }
 
     var update by mutableStateOf<UpdateState>(UpdateState.Idle)
         private set
@@ -375,25 +425,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onLoggedIn() {
         viewModelScope.launch {
+            // 真账号登录成功后，一律关掉演示模式开关：万一之前进过 demo（进程记着的开关），
+            // 所有内容接口会短路到 DemoData，看起来就是「登录了但全是占位内容」。
+            repo.demo = false
             repo.finishLogin()?.let { DebugLog.kv("auth", "profile_after_login_failed", "error" to it.javaClass.simpleName) }
             addingFrom = null
             enterAccount()
         }
-    }
-
-    fun enableDemo() {
-        // debug 包有真实内容快照时优先用快照，否则用合成数据
-        runCatching {
-            app.assets.open("demo_snapshot.json").bufferedReader().use { r ->
-                com.ryan.xyzcar.data.DemoData.install(
-                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        .decodeFromString(com.ryan.xyzcar.data.DemoSnapshot.serializer(), r.readText()),
-                )
-            }
-        }
-        repo.demo = true
-        if (app.local.lastPlayed == null) app.local.lastPlayed = com.ryan.xyzcar.data.LastPlayed(com.ryan.xyzcar.data.DemoData.episodes.first(), 754_000)
-        loggedIn = true
     }
 
     /** 只处理当前账号的 refresh 401；过期账号留在列表里，重新扫码后并回 */
@@ -424,6 +462,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         player.release()
     }
 }
+
+/** 车机「左侧/右侧卡片区」全局设置项，见 AppViewModel.bindScreenMode */
+private const val KEY_SCREEN_SHOW = "key_screen_show"
 
 sealed interface UpdateState {
     data object Idle : UpdateState

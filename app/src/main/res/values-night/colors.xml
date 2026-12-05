@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 系统夜间：启动画面底色换成深色（logo 同时切到 drawable-night 的反白版） -->
+    <color name="window_bg">#15171A</color>
+</resources>

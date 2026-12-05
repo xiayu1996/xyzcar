@@ -53,6 +53,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
@@ -78,7 +81,11 @@ import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import com.ryan.xyzcar.ui.components.McIcons
 
 private enum class SearchTab(val label: String, val type: String) { All("综合", "ALL"), Podcasts("节目", "PODCAST"), Episodes("单集", "EPISODE") }
 
@@ -116,13 +123,20 @@ private class SearchState {
 }
 
 @Composable
-private fun SearchField(value: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit, modifier: Modifier) {
+private fun SearchField(
+    value: String,
+    onChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier,
+    focusRequester: FocusRequester? = null,
+) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(18.dp)).background(x.fill).padding(start = 22.dp, end = 4.dp),
+        modifier = modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(Dims.radiusSmall)).background(x.fill).padding(start = 22.dp, end = 4.dp),
     ) {
-        Icon(Icons.Filled.Search, null, tint = x.sub, modifier = Modifier.size(30.dp))
+        Icon(McIcons.search, null, tint = x.sub, modifier = Modifier.size(30.dp))
         Spacer(Modifier.width(12.dp))
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             if (value.isEmpty()) Text("节目名、单集、主播", style = MaterialTheme.typography.titleMedium, color = x.sub)
@@ -134,11 +148,11 @@ private fun SearchField(value: String, onChange: (String) -> Unit, onSearch: () 
                 cursorBrush = SolidColor(x.accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             )
         }
         AnimatedVisibility(value.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
-            RoundIconButton(Icons.Filled.Close, "清空", plain = true, tint = x.sub, onClick = onClear)
+            RoundIconButton(McIcons.close, "清空", plain = true, tint = x.sub, onClick = onClear)
         }
     }
 }
@@ -154,8 +168,19 @@ fun SearchScreen(vm: AppViewModel) {
     fun go(k: String) { focus.clearFocus(); st.search(vm, scope, k) }
 
     ScreenHeader("搜索", onBack = null)
+    // 从「发现」页搜索框一点就过来：这里直接聚焦并拉键盘，省掉「进来再点一次输入框」
+    val field = remember { FocusRequester() }
+    val kb = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        if (vm.searchAutoFocus) {
+            vm.searchAutoFocus = false
+            delay(220)
+            runCatching { field.requestFocus() }
+            kb?.show()
+        }
+    }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        SearchField(st.query, { st.query = it }, { go(st.query) }, { st.clear() }, Modifier.weight(1f))
+        SearchField(st.query, { st.query = it }, { go(st.query) }, { st.clear() }, Modifier.weight(1f), focusRequester = field)
         Spacer(Modifier.width(Dims.gap))
         BigButton("搜索", enabled = st.query.isNotBlank()) { go(st.query) }
     }
@@ -294,7 +319,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
     ScreenHeader("收听历史", onBack) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
+        RoundIconButton(McIcons.sync, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
     PagedBody(h, "还没有收听记录") {
         items(h.items, key = { it.eid }) { ep ->
@@ -349,10 +374,10 @@ internal fun QueueRow(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(Dims.touch)) {
                     androidx.compose.animation.AnimatedVisibility(!first, enter = fadeIn(), exit = fadeOut()) {
-                        RoundIconButton(Icons.Filled.VerticalAlignTop, "移到最前", size = 56.dp, tint = x.sub, onClick = onTop)
+                        RoundIconButton(rememberVectorPainter(Icons.Filled.VerticalAlignTop), "移到最前", size = 56.dp, tint = x.sub, onClick = onTop)
                     }
                 }
-                RoundIconButton(Icons.Filled.Close, "移出播放列表", size = 56.dp, tint = x.sub, onClick = onRemove)
+                RoundIconButton(McIcons.close, "移出播放列表", size = 56.dp, tint = x.sub, onClick = onRemove)
             }
         }
         if (stacked) {

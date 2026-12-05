@@ -61,6 +61,9 @@ import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import com.ryan.xyzcar.ui.components.McIcons
 
 private class SubsState {
     var todoOnly by mutableStateOf(true)
@@ -110,8 +113,8 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     val grid = remember { LazyGridState() }
 
     ScreenHeader("更新", onBack = null) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
-        BigButton("我的订阅", tinted = true, icon = Icons.Filled.Layers) { vm.push(Route.SubsShows) }
+        RoundIconButton(McIcons.sync, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
+        BigButton("我的订阅", tinted = true, icon = rememberVectorPainter(Icons.Filled.Layers)) { vm.push(Route.SubsShows) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
         Chip("未听 + 在听", selected = st.todoOnly) { st.todoOnly = true }
@@ -158,7 +161,7 @@ fun SubsShowsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val x = Xyz
 
     ScreenHeader("我的订阅", onBack) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
+        RoundIconButton(McIcons.sync, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
     }
     Text(
         if (h.loadedOnce) "${h.items.size}${if (h.end) "" else "+"} 个节目 · 按最新单集排序" else "按最新单集排序",
@@ -183,7 +186,7 @@ fun SubsShowsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                 ) {
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         Cover(p.coverUrl, maxWidth, title = p.title, color = p.color)
-                        if (p.starred) Icon(Icons.Filled.Star, "星标", tint = x.accent, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
+                        if (p.starred) Icon(McIcons.like, "星标", tint = x.accent, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(p.title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)

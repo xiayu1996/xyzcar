@@ -1,78 +1,22 @@
 package com.ryan.xyzcar.data
 
-import android.content.Context
-import android.util.Log
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-/** 不记 token、手机号、IMEI、蓝牙名等私人信息；万一异常信息里带了，写入前由 [redact] 兜底打码 */
+/**
+ * 调试日志已停用（正式包不再写 files/debug.log、也不再打 logcat）。
+ *
+ * 保留同名 API 只是为了不逐个改历史调用点：所有写入方法都是空实现，
+ * 不会产生文件、不会产生 log 行、不会做字符串拼接。
+ * 需要重新开调试时，把 [log] 的实现恢复即可（历史版本见 ui85 及更早的 APK）。
+ */
 object DebugLog {
-    private const val MAX_BYTES = 200_000L
-    private var file: File? = null
-    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    fun init(context: android.content.Context) = Unit
 
-    fun init(context: Context) {
-        file = File(context.filesDir, "debug.log")
-    }
+    fun log(tag: String, msg: String) = Unit
 
-    @Synchronized
-    fun log(tag: String, msg: String) {
-        @Suppress("NAME_SHADOWING") val msg = redact(msg)
-        runCatching { Log.i("XyzDebug", "$tag | $msg") }
-        val f = file ?: return
-        runCatching {
-            f.appendText("${fmt.format(Date())} [$tag] $msg\n")
-            if (f.length() > MAX_BYTES) {
-                val text = f.readText()
-                f.writeText(text.substring(text.indexOf('\n', text.length / 2) + 1))
-            }
-        }
-    }
+    fun kv(tag: String, event: String, vararg pairs: Pair<String, Any?>) = Unit
 
-    fun kv(tag: String, event: String, vararg pairs: Pair<String, Any?>) =
-        log(tag, (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v) }).joinToString(" "))
-
+    /** 只给 AppProbe 的报告行用，不写盘 */
     fun fmtValue(v: Any?): String {
         val s = v.toString().replace('\n', ' ').replace('\r', ' ').take(600)
         return if (s.isEmpty() || s.any { it == ' ' || it == '"' }) "\"" + s.replace("\"", "'") + "\"" else s
-    }
-
-    private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
-    private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
-    private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
-    private val LONG_DIGITS = Regex("(?<![\\d.])\\d{14,20}(?![\\d.])")
-
-    /** 14~20 位数字串按 IMEI / ICCID 打码 */
-    fun redact(s: String): String = s
-        .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
-        .replace(JWT, "<jwt>")
-        .replace(PHONE, "<phone>")
-        .replace(LONG_DIGITS, "<digits>")
-
-    /** 去掉时间戳后连续重复的行合并成一行，末尾加 `x次数` */
-    fun compact(text: String, maxLines: Int = 400): String {
-        val out = ArrayList<String>()
-        var lastKey: String? = null
-        var count = 0
-        fun flush() { if (count > 1) out[out.lastIndex] = out.last() + " x$count" }
-        for (line in text.lineSequence()) {
-            if (line.isBlank()) continue
-            val key = line.substringAfter(' ').substringAfter(' ')
-            if (key == lastKey) { count++; continue }
-            flush()
-            out += line; lastKey = key; count = 1
-        }
-        flush()
-        return out.takeLast(maxLines).joinToString("\n", postfix = if (out.isEmpty()) "" else "\n")
-    }
-
-    @Synchronized
-    fun read(): String = runCatching { file?.readText() }.getOrNull().orEmpty()
-
-    @Synchronized
-    fun clear() {
-        runCatching { file?.writeText("") }
     }
 }

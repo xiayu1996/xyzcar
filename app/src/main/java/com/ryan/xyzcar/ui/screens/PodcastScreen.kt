@@ -10,8 +10,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,7 +42,18 @@ import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SkeletonRows
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import com.ryan.xyzcar.ui.theme.Dims
+import com.ryan.xyzcar.ui.theme.Xyz
+import com.ryan.xyzcar.ui.components.McIcons
+import com.ryan.xyzcar.ui.components.pressable
+import com.ryan.xyzcar.ui.theme.parseHex
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 
 @Composable
 fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
@@ -48,53 +62,150 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     LaunchedEffect(pid) { info.ensureLoaded(); eps.ensureLoaded() }
     val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
+    // 选集排序：接口顺序是「新 → 旧」，点一下翻成「旧 → 新」
+    var oldestFirst by remember(pid) { mutableStateOf(false) }
 
-    Accented(info.data?.color) { Column {
-    ScreenHeader(info.data?.title ?: "节目", onBack)
-    AutoLoadList(eps.listState, eps.loading && eps.loadedOnce, eps.end, eps::loadMore) {
-        item("header") {
-            info.data?.let { PodcastHeader(vm, it) { updated -> info.data = updated } }
-                ?: info.error?.let { ErrorBox(it) { info.load(true) } }
+    Accented(info.data?.color) {
+        Column {
+            // 骨架照车机版喜马拉雅：顶部只有一个返回箭头，标题让给下方 hero 区
+            ScreenHeader("", onBack)
+            AutoLoadList(eps.listState, eps.loading && eps.loadedOnce, eps.end, eps::loadMore) {
+                item("hero") {
+                    info.data?.let { p ->
+                        PodcastHero(vm, p, { updated -> info.data = updated }, onPlayFirst = {
+                            eps.items.firstOrNull()?.let { actions.play(it) }
+                        })
+                    } ?: info.error?.let { ErrorBox(it) { info.load(true) } }
+                }
+                item("bar") {
+                    EpisodeBar(count = eps.items.size, oldestFirst = oldestFirst) { oldestFirst = !oldestFirst }
+                }
+                when {
+                    !eps.loadedOnce && eps.loading -> item { SkeletonRows() }
+                    eps.error != null && eps.items.isEmpty() -> item { ErrorBox(eps.error!!) { eps.refresh() } }
+                    eps.loadedOnce && eps.items.isEmpty() -> item { EmptyBox("还没有单集") }
+                }
+                val ordered = if (oldestFirst) eps.items.reversed() else eps.items
+                itemsIndexed(ordered, key = { _, ep -> ep.eid }) { i, ep ->
+                    val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
+                    EpisodeRow(
+                        e, onOpen = { actions.open(e) }, onPlay = { actions.play(e) },
+                        onEnqueue = { actions.enqueue(e) }, showPodcast = false,
+                        playing = currentEid == e.eid, index = i + 1,
+                    )
+                }
+                if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
+            }
         }
-        when {
-            !eps.loadedOnce && eps.loading -> item { SkeletonRows() }
-            eps.error != null && eps.items.isEmpty() -> item { ErrorBox(eps.error!!) { eps.refresh() } }
-            eps.loadedOnce && eps.items.isEmpty() -> item { EmptyBox("还没有单集") }
-        }
-        items(eps.items, key = { it.eid }) { ep ->
-            val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
-            EpisodeRow(
-                e, onOpen = { actions.open(e) }, onPlay = { actions.play(e) },
-                onEnqueue = { actions.enqueue(e) }, showPodcast = false, playing = currentEid == e.eid,
-            )
-        }
-        if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
     }
-    } }
+}
+
+/**
+ * 节目头 = 车机版喜马拉雅的骨架：左边一张方封面，右边标题 + 作者 + 播放/订阅/集数数据 + 主次按钮。
+ * 配色和圆角沿用本 App 的暖白 + 淡灰，不跟截图里的红。
+ */
+@Composable
+private fun PodcastHero(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit, onPlayFirst: () -> Unit) {
+    val ps by vm.player.state.collectAsState()
+    val x = Xyz
+    val tint = p.color?.original?.let(::parseHex) ?: Xyz.accent
+
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Dims.radius))
+            .background(Brush.horizontalGradient(listOf(tint.copy(alpha = 0.14f), tint.copy(alpha = 0f))))
+            // 图一反馈：封面贴住内容区左沿。这里左右各留 20dp（40px），封面不再贴边。
+            .padding(horizontal = 20.dp, vertical = Dims.gapLarge),
+    ) {
+        Cover(p.coverUrl, 150.dp, title = p.title, color = p.color, radius = 16.dp)
+        Spacer(Modifier.width(Dims.gapLarge))
+        Column(Modifier.weight(1f)) {
+            Text(
+                p.title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = x.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (p.author.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(McIcons.user, null, tint = x.sub, modifier = Modifier.size(26.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(p.author, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(Dims.gapLarge)) {
+                if (p.subscriptionCount > 0) Stat("订阅量", Fmt.count(p.subscriptionCount))
+                if (p.episodeCount > 0) Stat("连载集数", "${p.episodeCount}")
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dims.gap),
+            ) {
+                val playingThis = ps.isPlaying && ps.episode?.pid == p.pid
+                BigButton(if (playingThis) "正在播放" else "继续播放", tinted = true) {
+                    if (ps.episode != null) vm.player.togglePlay() else onPlayFirst()
+                }
+                SubscribeButtons(vm, p, onUpdated)
+            }
+            if (p.description.isNotEmpty()) {
+                Spacer(Modifier.height(Dims.gapSmall))
+                Text(
+                    p.description, style = MaterialTheme.typography.bodySmall,
+                    color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
 }
 
 @Composable
-private fun PodcastHeader(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit) {
-    Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Cover(p.coverUrl, 168.dp, title = p.title, color = p.color)
-            Spacer(Modifier.width(24.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(p.author, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    listOfNotNull(p.episodeCount.takeIf { it > 0 }?.let { "$it 集" }, p.subscriptionCount.takeIf { it > 0 }?.let { "${Fmt.count(it)} 人订阅" }).joinToString(" · "),
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                SubscribeButtons(vm, p, onUpdated)
-            }
-        }
-        if (p.description.isNotEmpty()) {
-            Spacer(Modifier.height(Dims.gap))
-            Text(p.description, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        }
-        Spacer(Modifier.height(Dims.gap))
+private fun Stat(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = Xyz.sub)
+        Spacer(Modifier.width(6.dp))
+        Text(value, style = MaterialTheme.typography.bodyMedium, color = Xyz.text, fontWeight = FontWeight.SemiBold)
     }
 }
+
+/** 选集条：左侧「选集 / n 集」，右侧可点排序（从新到旧 ⇄ 从旧到新） */
+@Composable
+private fun EpisodeBar(count: Int, oldestFirst: Boolean, onToggle: () -> Unit) {
+    val x = Xyz
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(top = Dims.gapLarge, bottom = Dims.gapSmall),
+    ) {
+        Icon(McIcons.list, null, tint = x.sub, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("选集", style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.width(8.dp))
+        Text("$count 集", style = MaterialTheme.typography.bodySmall, color = x.sub)
+        Spacer(Modifier.weight(1f))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .heightIn(min = Dims.touch)
+                .clip(RoundedCornerShape(Dims.radiusPill))
+                .pressable(pressedScale = 0.94f) { onToggle() }
+                .padding(horizontal = 16.dp),
+        ) {
+            Text(
+                if (oldestFirst) "从旧到新" else "从新到旧",
+                style = MaterialTheme.typography.labelLarge, color = x.sub,
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(McIcons.sync, null, tint = x.sub, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

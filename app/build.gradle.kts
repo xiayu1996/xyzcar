@@ -18,11 +18,12 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.ryan.xyzcar"
+        // 默认包名；实验用 -PappId=xxx 覆盖，可产出“顶着别的包名”的包（launcher 浮球白名单只比字符串）
+        applicationId = providers.gradleProperty("appId").orNull ?: "com.ryan.xyzcar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.0.7"
+        versionCode = 37
+        versionName = "0.0.37"
     }
 
     signingConfigs {
@@ -108,3 +109,5 @@ tasks.withType<Test>().configureEach {
         }
     }
 }
+
+

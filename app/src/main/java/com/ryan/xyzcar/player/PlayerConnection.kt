@@ -215,6 +215,10 @@ class PlayerConnection(private val context: Context) {
     fun seekBack() { controller?.seekBack(); refresh() }
     fun seekForward() { controller?.seekForward(); refresh() }
 
+    /** 服务端已把「上一个/下一个」接成专属逻辑（重播当前 / 队列 / 自动连播），这里只转命令 */
+    fun prevEpisode() { controller?.seekToPrevious(); refresh() }
+    fun nextEpisode() { controller?.seekToNext(); refresh() }
+
     fun seekTo(ms: Long) {
         val c = controller ?: return
         if (c.mediaItemCount == 0) {
@@ -230,6 +234,13 @@ class PlayerConnection(private val context: Context) {
         val cur = c.playbackParameters.speed
         val next = SPEEDS.firstOrNull { it > cur + 0.01f } ?: SPEEDS.first()
         c.playbackParameters = PlaybackParameters(next)
+        refresh()
+    }
+
+    /** 倍速长按菜单直接指定 */
+    fun setSpeed(v: Float) {
+        val c = controller ?: return
+        c.playbackParameters = PlaybackParameters(v)
         refresh()
     }
 

@@ -56,7 +56,6 @@ fun ContentArea(vm: AppViewModel) {
             when (route) {
                 is Route.Home -> when (route.tab) {
                     Tab.Discover -> DiscoverScreen(vm)
-                    Tab.Recommend -> RecommendScreen(vm)
                     Tab.Subscriptions -> SubscriptionsScreen(vm)
                     Tab.Search -> SearchScreen(vm)
                     Tab.Me -> MeScreen(vm)
@@ -68,7 +67,7 @@ fun ContentArea(vm: AppViewModel) {
                 is Route.SubsShows -> SubsShowsScreen(vm, onBack)
                 is Route.History -> HistoryScreen(vm, onBack)
                 is Route.Queue -> QueueScreen(vm, onBack)
-                is Route.Diagnostics -> DiagnosticsScreen(onBack)
+                is Route.Settings -> SettingsScreen(vm, onBack)
             }
         }
     }

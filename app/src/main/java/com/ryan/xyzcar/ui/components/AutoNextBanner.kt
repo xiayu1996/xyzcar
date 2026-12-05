@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.player.AutoNext
 import com.ryan.xyzcar.player.PlayerUi
+import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import kotlinx.coroutines.delay
 
@@ -69,7 +70,7 @@ fun AutoNextBar(n: AutoNextNotice, onAction: () -> Unit) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(20.dp)).background(x.accentFill).padding(horizontal = 14.dp, vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(Dims.radius)).background(x.accentFill).padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         AnimatedContent(n.action, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) }, label = "autoNextAction") { a ->
             BigButton(a, tinted = true, onClick = onAction)

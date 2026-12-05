@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -89,20 +90,32 @@ fun LoginScreen(vm: AppViewModel) {
     LoginContent(
         qr = qr, state = state, error = error,
         onRefresh = { round++ },
-        onDemo = if (com.ryan.xyzcar.BuildConfig.DEBUG && vm.addingFrom == null) ({ vm.enableDemo() }) else null,
+        // 演示模式入口已下线（见 MainActivity ui48 注释），登录页只留扫码
+        onDemo = null,
         onCancel = if (vm.addingFrom != null) ({ vm.cancelAddAccount() }) else null,
+        // 抽屉展开时左侧 748px 会被系统抽屉盖住，登录页整体右移让开（简单适配，不做别的）
+        leftInset = if (vm.compact) Dims.railWidth else 0.dp,
     )
 }
 
 /** 无状态，供截图测试直接用 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LoginContent(qr: LoginQr?, state: QrState, error: String?, onRefresh: () -> Unit, onDemo: (() -> Unit)?, onCancel: (() -> Unit)? = null) {
-    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
+fun LoginContent(qr: LoginQr?, state: QrState, error: String?, onRefresh: () -> Unit, onDemo: (() -> Unit)?, onCancel: (() -> Unit)? = null, leftInset: Dp = 0.dp) {
+    // 抽屉展开时可用宽度只剩右侧，登录块整体缩到 0.82，二维码和文字一起变小一点
+    val compact = leftInset > 0.dp
+    val scale by androidx.compose.animation.core.animateFloatAsState(
+        if (compact) 0.82f else 1f,
+        androidx.compose.animation.core.tween(300, easing = com.ryan.xyzcar.ui.theme.DrawerEase),
+        label = "loginScale",
+    )
+    Box(Modifier.fillMaxSize().safeDrawingPadding().padding(start = leftInset), contentAlignment = Alignment.Center) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(48.dp, Alignment.CenterHorizontally),
             verticalArrangement = Arrangement.spacedBy(24.dp),
-            modifier = Modifier.widthIn(max = 1000.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(32.dp),
+            modifier = Modifier.widthIn(max = 1000.dp).fillMaxWidth()
+                .graphicsLayer { scaleX = scale; scaleY = scale }
+                .verticalScroll(rememberScrollState()).padding(32.dp),
         ) {
             QrBox(qr, state, 300.dp, onRefresh)
             Column(
@@ -131,12 +144,7 @@ fun LoginContent(qr: LoginQr?, state: QrState, error: String?, onRefresh: () -> 
                         Text("取消，回到原账号", style = MaterialTheme.typography.titleMedium)
                     }
                 }
-                // 仅 debug 包：免登录、不发请求，用样例数据看界面（云测试 / 截图）
-                if (onDemo != null) {
-                    OutlinedButton(onClick = onDemo, modifier = Modifier.heightIn(min = Dims.touch)) {
-                        Text("演示模式（调试包）", style = MaterialTheme.typography.titleMedium)
-                    }
-                }
+                // 演示模式入口已按用户要求移除：界面直接用真账号二维码看
             }
         }
     }
@@ -146,12 +154,12 @@ fun LoginContent(qr: LoginQr?, state: QrState, error: String?, onRefresh: () -> 
 private fun QrBox(qr: LoginQr?, state: QrState, size: Dp, onRefresh: () -> Unit) {
     // 二维码固定白底黑码，深色模式下也能扫
     Box(
-        Modifier.size(size).clip(RoundedCornerShape(12.dp)).background(Color.White)
-            .clickable(enabled = state == QrState.EXPIRED, onClick = onRefresh),
+        Modifier.size(size).clip(RoundedCornerShape(Dims.radiusTiny)).background(Color.White)
+            .clickable(enabled = state == QrState.EXPIRED, indication = null, interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, onClick = onRefresh),
         contentAlignment = Alignment.Center,
     ) {
         if (qr == null) {
-            CircularProgressIndicator(color = Color(0xFF25B4E1))
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
         } else {
             val matrix = remember(qr.url) { qrMatrix(qr.url) }
             Canvas(Modifier.fillMaxSize().padding(8.dp)) {

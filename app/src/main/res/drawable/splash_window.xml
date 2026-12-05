@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  冷启动窗口（Android 11 及以下没有 SplashScreen API，系统只画 windowBackground）：
+  底色 @color/window_bg + 居中的小宇宙星球。
+  window_bg 在 values-night 里有深色版本、splash_logo 在 drawable-night-* 里有反白版，
+  所以同一份 xml 就会跟着系统深浅自动切换，不需要额外代码。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/window_bg" />
+    <item>
+        <bitmap
+            android:src="@drawable/splash_logo"
+            android:gravity="center"
+            android:filter="true" />
+    </item>
+</layer-list>

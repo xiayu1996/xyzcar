@@ -21,6 +21,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -67,7 +68,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -88,15 +88,19 @@ import com.ryan.xyzcar.ui.components.Hairline
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.card
 import com.ryan.xyzcar.ui.components.pressable
-import com.ryan.xyzcar.ui.theme.DarkColors
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.data.DebugLog
 import androidx.compose.material3.TextButton
-import com.ryan.xyzcar.ui.theme.LightColors
-import com.ryan.xyzcar.ui.theme.ThemeMode
 import com.ryan.xyzcar.ui.theme.Xyz
-import com.ryan.xyzcar.ui.theme.XyzColors
 import kotlinx.coroutines.delay
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.runtime.collectAsState
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.ui.components.BigButton
+import com.ryan.xyzcar.ui.components.Cover
+import com.ryan.xyzcar.ui.components.McIcons
 
 const val REPO_URL = "https://github.com/xiayu1996/xyzcar"
 const val LICENSE_NAME = "PolyForm 非商用 1.0.0"
@@ -104,69 +108,255 @@ const val DISCLAIMER = "非官方第三方客户端，仅供个人学习交流�
 
 @Composable
 fun MeScreen(vm: AppViewModel) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        if (maxWidth >= Dims.wide) {
-            Row(horizontalArrangement = Arrangement.spacedBy(48.dp), modifier = Modifier.fillMaxSize()) {
-                Column(Modifier.width(520.dp).fillMaxHeight().verticalScroll(rememberScrollState())) { AccountColumn(vm) }
-                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) { SettingsColumn(vm) }
-            }
-        } else {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                AccountColumn(vm)
-                Spacer(Modifier.height(24.dp))
-                SettingsColumn(vm)
+    val x = Xyz
+    // 播放历史：和「收听历史」页共用同一个分页 holder，避免重复请求；这里只取最近 3 集
+    val h = vm.pagedHolder<Episode>("history:list", { it.eid }) { key -> vm.repo.history(key) }
+    LaunchedEffect(Unit) { h.ensureLoaded() }
+    val subs = vm.loadHolder("tab:Me:subs") { force -> vm.repo.subscriptionsFirstPage(force).items }
+    LaunchedEffect(Unit) { subs.ensureLoaded() }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        AccountHeader(vm)
+        Spacer(Modifier.height(Dims.gapLarge))
+
+        // 播放历史：点封面 = 播这一集；点卡片空白处 = 进「收听历史」页
+        // 用户要求「我的 tab 里的卡片要能显示 4 张」→ 取 4 张，封面同步收到 176dp 才排得下
+        SectionBox(title = "播放历史", onBlank = { vm.push(Route.History) }) {
+            val list = h.items.take(4)
+            if (list.isEmpty()) {
+                Text(
+                    if (h.loadedOnce) "还没有收听记录" else "正在读取…",
+                    style = MaterialTheme.typography.bodyMedium, color = x.sub,
+                    modifier = Modifier.padding(vertical = 40.dp),
+                )
+            } else {
+                list.forEach { ep -> EpisodeTile(vm, ep) }
             }
         }
+
+        Spacer(Modifier.height(Dims.gapLarge))
+
+        // 我的订阅：点封面进节目页；点空白进「我的订阅」列表页
+        SectionBox(title = "我的订阅", onBlank = { vm.push(Route.SubsShows) }) {
+            val list = subs.data.orEmpty().take(4)
+            if (list.isEmpty()) {
+                Text(
+                    if (subs.data != null) "还没有订阅节目" else "正在读取…",
+                    style = MaterialTheme.typography.bodyMedium, color = x.sub,
+                    modifier = Modifier.padding(vertical = 40.dp),
+                )
+            } else {
+                list.forEach { p -> PodcastTile(p) { vm.push(Route.PodcastDetail(p.pid)) } }
+            }
+        }
+
+        Spacer(Modifier.height(Dims.gapLarge))
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Dims.gapLarge)) {
+            UpdateTile(vm, Modifier.weight(1f))
+            SquareTile(
+                icon = rememberVectorPainter(Icons.Filled.Settings),
+                title = "设置",
+                hint = "显示大小、播放、账号与关于",
+                modifier = Modifier.weight(1f),
+            ) { vm.push(Route.Settings) }
+        }
+        Spacer(Modifier.height(Dims.gapLarge))
     }
 }
 
+/** 账号抬头：头像 + 昵称，右侧「添加账号 / 退出登录」，与车机版喜马拉雅「我的」页同一骨架 */
 @Composable
-private fun AccountColumn(vm: AppViewModel) {
+private fun AccountHeader(vm: AppViewModel) {
     val x = Xyz
     val profile = vm.loadHolder("tab:Me:profile") { _ -> vm.repo.profile() }
     LaunchedEffect(Unit) { profile.ensureLoaded() }
     val user = profile.data
     LaunchedEffect(user) { if (user != null) vm.refreshAccounts() }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 20.dp)) {
-        Column(Modifier.weight(1f)) {
-            AnimatedContent(user?.nickname, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(150)) }, label = "nick") { n ->
-                Text(n?.ifEmpty { null } ?: "小宇宙账号", style = MaterialTheme.typography.headlineLarge, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = x.sub)
-        }
-        Spacer(Modifier.width(16.dp))
+    // 退出登录要点两次，避免在车上误触
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(armed) { if (armed) { delay(3_000); armed = false } }
+
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(108.dp).card(CircleShape, x.fill, x.shadow, null, 10.dp),
+            modifier = Modifier.size(96.dp).card(CircleShape, x.fill, x.shadow, null, 10.dp),
         ) {
             if (user?.avatarUrl?.isNotEmpty() == true) {
                 AsyncImage(user.avatarUrl, "头像", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
-                Icon(Icons.Filled.Person, null, tint = x.sub, modifier = Modifier.size(56.dp))
+                Icon(McIcons.user, null, tint = x.sub, modifier = Modifier.size(48.dp))
             }
         }
+        Spacer(Modifier.width(Dims.gapLarge))
+        Column(Modifier.weight(1f)) {
+            Text(
+                user?.nickname?.ifEmpty { null } ?: "小宇宙账号",
+                style = MaterialTheme.typography.headlineMedium, color = x.text,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = x.sub)
+        }
+        BigButton("添加账号", secondary = true) { vm.addAccount() }
+        Spacer(Modifier.width(Dims.gapSmall))
+        BigButton(
+            if (armed) "再点一次确认退出" else "退出登录",
+            secondary = true,
+            tinted = armed,
+        ) { if (armed) vm.logout() else armed = true }
     }
-    AccountSwitcher(vm)
-    MenuRow(Icons.Filled.History, "收听历史") { vm.push(Route.History) }
-    MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") { vm.push(Route.Queue) }
-    MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") { vm.push(Route.Diagnostics) }
-    UpdateRow(vm)
-    // 退出登录要点两次，避免在车上误触
-    var armed by remember { mutableStateOf(false) }
-    LaunchedEffect(armed) { if (armed) { delay(3_000); armed = false } }
-    val others = vm.accounts.any { it.id != vm.accountId && it.loggedIn }
-    MenuRow(Icons.AutoMirrored.Filled.Logout, if (armed) "再点一次确认退出" else if (others) "退出当前账号" else "退出登录", danger = armed) {
-        if (armed) vm.logout() else armed = true
-    }
-    Spacer(Modifier.height(16.dp))
-    Hairline()
-    Spacer(Modifier.height(8.dp))
-    val uri = LocalUriHandler.current
-    InfoRow("版本", BuildConfigInfo.VERSION)
-    InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { runCatching { uri.openUri(REPO_URL) } }
-    InfoRow("许可协议", LICENSE_NAME)
-    Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp))
 }
+
+/** 区块卡片：标题 + 右侧「查看全部」，整卡可点（点空白处进对应页面），内部条目的点击自己吃掉事件 */
+@Composable
+private fun SectionBox(
+    title: String,
+    onBlank: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val x = Xyz
+    val shape = RoundedCornerShape(Dims.radius)
+    Column(
+        Modifier.fillMaxWidth()
+            .card(shape, x.card, x.shadow, x.border, 2.dp)
+            .clip(shape)
+            .pressable(pressedScale = 0.997f) { onBlank() }
+            .padding(horizontal = Dims.gapLarge, vertical = Dims.gap),
+    ) {
+        Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.titleLarge, color = x.text, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            // 车机版喜马拉雅只在右侧放一个「>」，不写「查看全部」四个字
+            Icon(McIcons.forward, "进入", tint = x.sub, modifier = Modifier.size(26.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = Dims.gap),
+            horizontalArrangement = Arrangement.spacedBy(Dims.gapLarge),
+            verticalAlignment = Alignment.Top,
+        ) { content() }
+    }
+}
+
+@Composable
+private fun EpisodeTile(vm: AppViewModel, ep: Episode) {
+    val playingEid by vm.player.playingEid.collectAsState()
+    val playing = playingEid == ep.eid
+    MediaTile(
+        coverUrl = ep.coverUrl,
+        title = ep.title,
+        subtitle = ep.podcastTitle,
+        color = ep.color,
+        playing = playing,
+    ) {
+        if (playing) vm.player.togglePlay() else vm.player.play(ep)
+    }
+}
+
+@Composable
+private fun PodcastTile(p: com.ryan.xyzcar.data.Podcast, onClick: () -> Unit) {
+    MediaTile(
+        coverUrl = p.coverUrl,
+        title = p.title,
+        subtitle = p.author,
+        color = p.color,
+    ) { onClick() }
+}
+
+/** 封面 + 两行标题；封面尺寸 220dp（440px），和车机版喜马拉雅「播放历史」格同档 */
+@Composable
+private fun MediaTile(
+    coverUrl: String,
+    title: String,
+    subtitle: String,
+    color: com.ryan.xyzcar.data.ThemeColor?,
+    playing: Boolean = false,
+    // 4 张一排：内容区可用宽 ≈ 810dp，4×176 + 3×24 = 776dp 正好放下
+    size: androidx.compose.ui.unit.Dp = 176.dp,
+    onClick: () -> Unit,
+) {
+    val x = Xyz
+    Column(Modifier.width(size).pressable(pressedScale = 0.97f) { onClick() }) {
+        Box(Modifier.size(size)) {
+            Cover(coverUrl, size, title = title, color = color, radius = Dims.radiusSmall)
+            if (playing) {
+                Box(
+                    Modifier.align(Alignment.BottomStart).padding(10.dp)
+                        .size(44.dp).clip(CircleShape).background(Color(0x99000000)),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(McIcons.wave, "正在播放", tint = Color.White, modifier = Modifier.size(24.dp)) }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (subtitle.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** 方形入口（「已购」原位置改成检查更新，另一个是设置） */
+@Composable
+private fun SquareTile(icon: Painter, title: String, hint: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val x = Xyz
+    val shape = RoundedCornerShape(Dims.radius)
+    Row(
+        modifier.fillMaxWidth().height(148.dp)
+            .card(shape, x.card, x.shadow, x.border, 2.dp)
+            .clip(shape)
+            .pressable(pressedScale = 0.98f) { onClick() }
+            .padding(horizontal = Dims.gapLarge),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(64.dp).clip(CircleShape).background(x.fill), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = x.accentText, modifier = Modifier.size(32.dp))
+        }
+        Spacer(Modifier.width(Dims.gapSmall))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (hint.isNotEmpty()) Text(hint, style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(McIcons.forward, null, tint = x.sub, modifier = Modifier.size(26.dp))
+    }
+}
+
+/** 检查更新（原「已购」位置）：文案跟着 UpdateState 走，点击行为沿用原来的状态机 */
+@Composable
+private fun UpdateTile(vm: AppViewModel, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    var canInstall by remember { mutableStateOf(Updater.canInstall(ctx)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { canInstall = Updater.canInstall(ctx) }
+    val s = vm.update
+    val title = when (s) {
+        UpdateState.Idle, UpdateState.Latest -> "检查更新"
+        UpdateState.Checking -> "正在检查…"
+        is UpdateState.Available -> "发现新版本 ${s.release.tag}"
+        is UpdateState.Downloading -> "正在下载 ${(s.progress * 100).toInt()}%"
+        is UpdateState.Ready -> if (canInstall) "安装 ${s.release.tag}" else "用文件管理安装"
+        is UpdateState.Failed -> "检查失败，点击重试"
+    }
+    val hint = when (s) {
+        UpdateState.Latest -> "已是最新版本 ${BuildConfigInfo.VERSION}"
+        is UpdateState.Available -> "点击下载"
+        is UpdateState.Ready -> "已下载完成，点这里安装"
+        is UpdateState.Failed -> s.message
+        else -> "当前版本 ${BuildConfigInfo.VERSION}"
+    }
+    SquareTile(icon = rememberVectorPainter(Icons.Filled.SystemUpdate), title = title, hint = hint, modifier = modifier) {
+        when (s) {
+            UpdateState.Idle, UpdateState.Latest -> vm.checkUpdate(silent = false)
+            is UpdateState.Failed -> if (s.release != null) vm.downloadUpdate() else vm.checkUpdate(silent = false)
+            is UpdateState.Available -> vm.downloadUpdate()
+            is UpdateState.Ready -> {
+                val fm = if (canInstall) null else Updater.fileManagerIntent(ctx)
+                val r = runCatching { ctx.startActivity(fm ?: Updater.installIntent(ctx, s.file)) }
+                DebugLog.kv("update", "install_click", "via" to (fm?.component?.packageName ?: fm?.`package` ?: "installer"), "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
+            }
+            else -> Unit
+        }
+    }
+}
+
 
 @Composable
 private fun AccountSwitcher(vm: AppViewModel) {
@@ -181,18 +371,18 @@ private fun AccountSwitcher(vm: AppViewModel) {
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(32.dp).clip(CircleShape).background(x.fill)) {
                     if (a.avatarUrl.isNotEmpty()) AsyncImage(a.avatarUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else Icon(Icons.Filled.Person, null, tint = x.sub, modifier = Modifier.size(22.dp))
+                    else Icon(McIcons.user, null, tint = x.sub, modifier = Modifier.size(22.dp))
                 }
                 Spacer(Modifier.width(18.dp))
                 Column(Modifier.weight(1f)) {
                     Text(a.nickname.ifEmpty { "小宇宙账号" }, style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(if (a.loggedIn) "切换到这个账号" else "登录已过期，重新扫码登录", style = MaterialTheme.typography.bodySmall, color = x.sub)
                 }
-                Icon(Icons.Filled.SwapHoriz, null, tint = x.sub, modifier = Modifier.size(30.dp))
+                Icon(rememberVectorPainter(Icons.Filled.SwapHoriz), null, tint = x.sub, modifier = Modifier.size(30.dp))
             }
         }
     }
-    MenuRow(Icons.Filled.PersonAdd, "添加账号", "扫码登录另一个小宇宙账号") { vm.addAccount() }
+    MenuRow(rememberVectorPainter(Icons.Filled.PersonAdd), "添加账号", "扫码登录另一个小宇宙账号") { vm.addAccount() }
 }
 
 /** 比亚迪车机不给第三方应用安装权限：安装包另存到「下载/xyzcar/」和 U 盘，用文件管理安装 */
@@ -222,7 +412,7 @@ private fun UpdateRow(vm: AppViewModel) {
         is UpdateState.Failed -> s.message
         else -> "当前 ${BuildConfigInfo.VERSION}"
     }
-    MenuRow(Icons.Filled.SystemUpdate, title, hint, danger = s is UpdateState.Failed) {
+    MenuRow(rememberVectorPainter(Icons.Filled.SystemUpdate), title, hint, danger = s is UpdateState.Failed) {
         when (s) {
             UpdateState.Idle, UpdateState.Latest -> vm.checkUpdate(silent = false)
             is UpdateState.Failed -> if (s.release != null) vm.downloadUpdate() else vm.checkUpdate(silent = false)
@@ -269,7 +459,7 @@ private fun UpdateRow(vm: AppViewModel) {
 }
 
 @Composable
-internal fun MenuRow(icon: ImageVector, title: String, hint: String? = null, danger: Boolean = false, onClick: () -> Unit) {
+internal fun MenuRow(icon: Painter, title: String, hint: String? = null, danger: Boolean = false, onClick: () -> Unit) {
     val x = Xyz
     val fg by animateColorAsState(if (danger) MaterialTheme.colorScheme.error else x.text, tween(200), label = "menuFg")
     Row(
@@ -284,7 +474,7 @@ internal fun MenuRow(icon: ImageVector, title: String, hint: String? = null, dan
             }
             if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
         }
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = x.sub, modifier = Modifier.size(30.dp))
+        Icon(McIcons.forward, null, tint = x.sub, modifier = Modifier.size(30.dp))
     }
 }
 
@@ -294,7 +484,7 @@ internal fun InfoRow(label: String, value: String, link: Boolean = false, onClic
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)
-            .then(if (onClick != null) Modifier.clip(RoundedCornerShape(12.dp)).pressable(pressedScale = 0.98f) { onClick() } else Modifier)
+            .then(if (onClick != null) Modifier.clip(RoundedCornerShape(Dims.radiusTiny)).pressable(pressedScale = 0.98f) { onClick() } else Modifier)
             .padding(horizontal = 4.dp),
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = x.sub, modifier = Modifier.width(120.dp))
@@ -302,26 +492,74 @@ internal fun InfoRow(label: String, value: String, link: Boolean = false, onClic
     }
 }
 
+/**
+ * 设置页（从「我的」右下角那块方形入口进来）：只放功能性设置，不再有车机信息/车机测试这类调试入口。
+ * 顺序：显示大小 → 播放 → 账号 → 关于。
+ */
 @Composable
-private fun SettingsColumn(vm: AppViewModel) {
+fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val x = Xyz
-    Text("外观", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 16.dp, bottom = 14.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(18.dp), modifier = Modifier.fillMaxWidth()) {
-        ThemeMode.entries.forEach { m ->
-            ThemeCard(m, vm.themeMode == m, Modifier.weight(1f)) { vm.updateTheme(m) }
-        }
+    ScreenHeader("设置", onBack)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Text("显示大小", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 8.dp, bottom = 14.dp))
+        Text("调整内容区的文字和封面大小，左侧导航和播放条保持不变", style = MaterialTheme.typography.bodyMedium, color = x.sub)
+        TickSlider(vm.sizeLevel, SIZE_LABELS, vm::updateSize)
+        Text(
+            "示例：vol.275 桃酥辣条干脆面",
+            style = MaterialTheme.typography.titleMedium, color = x.text,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(Dims.radiusSmall)).background(x.fill).padding(20.dp),
+        )
+
+        PlaybackSettings(vm)
+
+        Text("账号", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 8.dp))
+        AccountSwitcher(vm)
+        MenuRow(McIcons.queue, "播放列表", "查看当前队列、清空") { vm.push(Route.Queue) }
+
+        Text("关于", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 8.dp))
+        val uri = LocalUriHandler.current
+        InfoRow("版本", BuildConfigInfo.VERSION)
+        InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { runCatching { uri.openUri(REPO_URL) } }
+        InfoRow("许可协议", LICENSE_NAME)
+        Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 40.dp))
     }
-    Text("显示大小", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 6.dp))
-    Text("调整内容区的文字和封面大小，左侧导航和播放条保持不变", style = MaterialTheme.typography.bodyMedium, color = x.sub)
-    TickSlider(vm.sizeLevel, SIZE_LABELS, vm::updateSize)
-    Text(
-        "示例：vol.275 桃酥辣条干脆面",
-        style = MaterialTheme.typography.titleMedium, color = x.text,
-        modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(16.dp)).background(x.fill).padding(20.dp),
-    )
-    PlaybackSettings(vm)
-    CarLabSection()
-    Spacer(Modifier.height(24.dp))
+}
+
+/** 设置页的开关行：左标题+说明，右开关（整行可点） */
+@Composable
+private fun LabSwitch(title: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val x = Xyz
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Dims.radiusSmall))
+            .clickable { onChange(!checked) }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = x.text)
+            Text(
+                desc,
+                style = MaterialTheme.typography.bodySmall,
+                color = x.sub,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        Spacer(Modifier.width(Dims.gap))
+        androidx.compose.material3.Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = androidx.compose.material3.SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = x.accent,
+                checkedBorderColor = x.accent,
+                uncheckedThumbColor = x.sub,
+                uncheckedTrackColor = x.fill,
+                uncheckedBorderColor = x.border,
+            ),
+        )
+    }
 }
 
 @Composable
@@ -340,57 +578,6 @@ private fun PlaybackSettings(vm: AppViewModel) {
     }
 }
 
-@Composable
-internal fun ThemeCard(mode: ThemeMode, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val x = Xyz
-    val border by animateColorAsState(if (selected) x.accent else x.border, tween(250), label = "themeBorder")
-    val w by animateDpAsState(if (selected) 3.dp else 1.dp, tween(250), label = "themeW")
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .border(w, border, RoundedCornerShape(20.dp))
-            .semantics { contentDescription = mode.label + if (selected) "，已选中" else "" }
-            .pressable(pressedScale = 0.96f) { onClick() }
-            .padding(14.dp),
-    ) {
-        Row(Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(12.dp))) {
-            when (mode) {
-                ThemeMode.Light -> Preview(LightColors, Modifier.weight(1f))
-                ThemeMode.Dark -> Preview(DarkColors, Modifier.weight(1f))
-                ThemeMode.System -> { Preview(LightColors, Modifier.weight(1f)); Preview(DarkColors, Modifier.weight(1f)) }
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(26.dp).clip(CircleShape).border(2.dp, if (selected) x.accent else x.border, CircleShape),
-            ) {
-                val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "dot")
-                Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
-            }
-            Spacer(Modifier.width(10.dp))
-            Text(mode.label, style = MaterialTheme.typography.labelLarge, color = x.text)
-        }
-    }
-}
-
-@Composable
-private fun Preview(c: XyzColors, modifier: Modifier) {
-    Column(modifier.fillMaxHeight().background(c.bg).border(1.dp, c.line).padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth(0.5f).height(12.dp).clip(RoundedCornerShape(4.dp)).background(c.text))
-        repeat(2) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(24.dp).clip(RoundedCornerShape(5.dp)).background(c.accent.copy(alpha = 0.7f)))
-                Spacer(Modifier.width(6.dp))
-                Box(Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(3.dp)).background(c.sub.copy(alpha = 0.5f)))
-                Spacer(Modifier.width(6.dp))
-                Box(Modifier.size(16.dp).clip(CircleShape).background(c.accentFill))
-            }
-        }
-    }
-}
 
 @Composable
 internal fun TickSlider(value: Int, labels: List<String>, onChange: (Int) -> Unit) {
@@ -447,39 +634,4 @@ private tailrec fun android.content.Context.activity(): Activity? = when (this) 
     is Activity -> this
     is ContextWrapper -> baseContext.activity()
     else -> null
-}
-
-/** 原始数据只进导出的报告，屏幕上不列 */
-@Composable
-fun DiagnosticsScreen(onBack: (() -> Unit)?) {
-    val x = Xyz
-    val ctx = LocalContext.current
-    val conf = LocalConfiguration.current
-    val music by androidx.compose.runtime.produceState<String?>(null) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
-                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
-            } ?: "读不到"
-        }
-    }
-    val rows = listOf(
-        "App 版本" to BuildConfigInfo.VERSION,
-        "车机系统" to android.os.Build.DISPLAY,
-        "Android" to "${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）",
-        "当前窗口" to "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.activity()?.isInMultiWindowMode == true) "，分屏中" else "",
-        "小迪默认音乐" to (music ?: "…"),
-    )
-    ScreenHeader("车机信息", onBack)
-    Text("出问题时保存报告或用手机扫码下载，发给开发者", style = MaterialTheme.typography.bodyMedium, color = x.sub)
-    ExportBar()
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
-        rows.forEach { (k, v) ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                Text(k, style = MaterialTheme.typography.bodyLarge, color = x.sub, modifier = Modifier.weight(0.35f))
-                Text(v, style = MaterialTheme.typography.bodyLarge, color = x.text, modifier = Modifier.weight(0.65f))
-            }
-            Hairline()
-        }
-        Spacer(Modifier.height(24.dp))
-    }
 }

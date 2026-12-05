@@ -41,6 +41,8 @@ class PlaybackService : MediaSessionService() {
     private var tickJob: Job? = null
     private var lastReportAt = 0L
     private var lastSaveAt = 0L
+    /** 本次进程内的播放栈，用来实现系统「上一曲」 */
+    private val playedStack = ArrayDeque<com.ryan.xyzcar.data.Episode>()
 
     override fun onCreate() {
         super.onCreate()
@@ -74,7 +76,12 @@ class PlaybackService : MediaSessionService() {
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        session = MediaSession.Builder(this, CarPlayer(exo) { swapAuto() })
+        session = MediaSession.Builder(this, CarPlayer(
+            player = exo,
+            swapAuto = { swapAuto() },
+            onNext = { playNextEpisode() },
+            onPrevious = { playPreviousEpisode() },
+        ))
             .setSessionActivity(openApp)
             .setCallback(SessionCallback())
             .build()
@@ -166,6 +173,13 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // 记录播放栈，供系统「上一曲」回退（最多 30 集）
+            mediaItem?.let { episodeOf(it) }?.let { ep ->
+                if (playedStack.lastOrNull()?.eid != ep.eid) {
+                    playedStack.addLast(ep)
+                    while (playedStack.size > 30) playedStack.removeFirst()
+                }
+            }
             lastSaveAt = 0
             saveAndReport(force = false)
         }
@@ -183,6 +197,50 @@ class PlaybackService : MediaSessionService() {
             exo.prepare()
             exo.play()
         }
+    }
+
+    /**
+     * 系统「下一曲」（方向盘 / 媒体卡片 / 语音）：队列优先 → 自动接续的换集窗口 → 重新推荐一集。
+     * 旧实现把它写成了 seekForward()，于是所有控制方的「下一曲」都变成了快进 30 秒。
+     */
+    private fun playNextEpisode(): Boolean {
+        val local = App.instance.local
+        if (local.queue.isNotEmpty()) { playNextInQueue(); return true }
+        if (swapAuto()) return true
+        val cur = currentEpisode() ?: return false
+        val app = App.instance
+        val account = app.tokens.activeId
+        AutoNext.started.value = null
+        scope.launch {
+            val pick = kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                runCatching { app.repo.pickNext(cur, emptySet()) }.getOrNull()
+            } ?: return@launch
+            if (app.tokens.activeId != account || currentEpisode()?.eid != cur.eid) return@launch
+            playAuto(pick, emptySet(), cur)
+        }
+        return true
+    }
+
+    /**
+     * 系统「上一曲」：播放超过 3 秒先回本集开头（通用播放器行为），
+     * 已在开头则回播放栈里的上一集。
+     */
+    private fun playPreviousEpisode(): Boolean {
+        val pos = runCatching { exo.currentPosition }.getOrDefault(0L)
+        val cur = currentEpisode()
+        val prev = playedStack.dropLast(1).lastOrNull { it.eid != cur?.eid }
+        if (pos > PREV_RESTART_MS || prev == null) {
+            runCatching { exo.seekTo(0) }
+            return true
+        }
+        scope.launch {
+            val startSec = runCatching { App.instance.repo.serverProgress(prev) }.getOrNull() ?: 0
+            val startMs = if (prev.durationSec > 0 && startSec >= prev.durationSec - 5) 0L else startSec * 1000L
+            exo.setMediaItem(buildMediaItem(prev), startMs)
+            exo.prepare()
+            exo.play()
+        }
+        return true
     }
 
     private var planJob: Job? = null
@@ -294,7 +352,51 @@ class PlaybackService : MediaSessionService() {
                 androidx.core.content.IntentCompat.getParcelableExtra(intent, android.content.Intent.EXTRA_KEY_EVENT, android.view.KeyEvent::class.java)
             }.getOrNull()
             com.ryan.xyzcar.data.DebugLog.kv("media", "media_button", "from" to controllerInfo.packageName, "key" to key?.keyCode, "action" to key?.action)
+            if (key != null && key.action == android.view.KeyEvent.ACTION_DOWN) {
+                // 方向盘/面板键按产品口径处理：播放键切播放态，上/下一首键改快退 15s / 快进 30s
+                // （系统媒体卡片、App 内按钮走的是 controller 命令，不经过这里，仍是换集语义）
+                val p = session.player
+                when (key.keyCode) {
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY,
+                    android.view.KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    android.view.KeyEvent.KEYCODE_MEDIA_STOP,
+                    android.view.KeyEvent.KEYCODE_HEADSETHOOK,
+                    -> {
+                        toggleByPlayer(p)
+                        com.ryan.xyzcar.data.DebugLog.kv("media", "media_button_action", "code" to key.keyCode, "act" to "toggle")
+                        return true
+                    }
+                    android.view.KeyEvent.KEYCODE_MEDIA_NEXT,
+                    android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                    -> {
+                        p.seekForward()
+                        com.ryan.xyzcar.data.DebugLog.kv("media", "media_button_action", "code" to key.keyCode, "act" to "forward")
+                        return true
+                    }
+                    android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                    android.view.KeyEvent.KEYCODE_MEDIA_REWIND,
+                    -> {
+                        p.seekBack()
+                        com.ryan.xyzcar.data.DebugLog.kv("media", "media_button_action", "code" to key.keyCode, "act" to "back")
+                        return true
+                    }
+                }
+            }
             return super.onMediaButtonEvent(session, controllerInfo, intent)
+        }
+
+        /** 与 PlayerConnection.togglePlay 同口径：播完从头、IDLE 先 prepare；没有内容时交给 App 内播放键 */
+        private fun toggleByPlayer(p: androidx.media3.common.Player) {
+            when {
+                p.isPlaying -> p.pause()
+                p.mediaItemCount == 0 -> Unit
+                else -> {
+                    if (p.playbackState == androidx.media3.common.Player.STATE_IDLE) p.prepare()
+                    if (p.playbackState == androidx.media3.common.Player.STATE_ENDED) p.seekTo(0)
+                    p.play()
+                }
+            }
         }
 
         // 控制器发来的 MediaItem 会丢掉 uri，这里用 extras 里的单集信息重建
@@ -325,6 +427,8 @@ class PlaybackService : MediaSessionService() {
             private set
         const val SEEK_BACK_MS = 15_000L
         const val SEEK_FORWARD_MS = 30_000L
+        /** 「上一曲」先回本集开头的阈值 */
+        const val PREV_RESTART_MS = 3_000L
         const val REPORT_INTERVAL_MS = 30_000L
         private const val KEY_EPISODE = "episode_json"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -358,9 +462,18 @@ class PlaybackService : MediaSessionService() {
     }
 }
 
-/** 把「上一曲 / 下一曲」改写成「后退 15 秒 / 前进 30 秒」，并始终对系统声明这两个命令可用 */
+/**
+ * 「上一曲 / 下一曲」作为 **controller 命令**时（系统媒体卡片、App 内按钮、语音）仍按标准语义换集；
+ * 方向盘/面板键走的是 KEY 事件（见 SessionCallback.onMediaButtonEvent 与 MainActivity.dispatchKeyEvent），
+ * 那里按产品口径改成「回退 15s / 前进 30s」，两者不再共用一套语义。
+ */
 @OptIn(UnstableApi::class)
-class CarPlayer(player: Player, private val swapAuto: () -> Boolean = { false }) : ForwardingPlayer(player) {
+class CarPlayer(
+    player: Player,
+    private val swapAuto: () -> Boolean = { false },
+    private val onNext: () -> Boolean = { false },
+    private val onPrevious: () -> Boolean = { false },
+) : ForwardingPlayer(player) {
     override fun getAvailableCommands(): Player.Commands =
         super.getAvailableCommands().buildUpon()
             .addAll(
@@ -371,10 +484,10 @@ class CarPlayer(player: Player, private val swapAuto: () -> Boolean = { false })
 
     override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
 
-    override fun seekToNext() { if (!swapAuto()) seekForward() }
-    override fun seekToNextMediaItem() { if (!swapAuto()) seekForward() }
-    override fun seekToPrevious() = seekBack()
-    override fun seekToPreviousMediaItem() = seekBack()
+    override fun seekToNext() { if (!swapAuto()) onNext() }
+    override fun seekToNextMediaItem() { if (!swapAuto()) onNext() }
+    override fun seekToPrevious() { onPrevious() }
+    override fun seekToPreviousMediaItem() { onPrevious() }
     override fun hasNextMediaItem(): Boolean = true
     override fun hasPreviousMediaItem(): Boolean = true
 }

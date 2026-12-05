@@ -83,6 +83,8 @@ import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.parseHex
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 
 data class PlayerActions(
     val toggle: () -> Unit,
@@ -90,8 +92,13 @@ data class PlayerActions(
     val forward: () -> Unit,
     val seekTo: (Long) -> Unit,
     val cycleSpeed: () -> Unit,
+    /** 倍速长按菜单直接指定 */
+    val setSpeed: (Float) -> Unit = {},
     val openEpisode: () -> Unit,
     val openQueue: () -> Unit,
+    /** 上一个 / 下一个单集：左列卡片两侧的外圈键用它们（原来的这两格是设置和点赞） */
+    val prevEpisode: () -> Unit = {},
+    val nextEpisode: () -> Unit = {},
     val expand: () -> Unit = {},
     val collapse: () -> Unit = {},
     val cycleSleep: () -> Unit = {},
@@ -112,7 +119,7 @@ private fun speedText(speed: Float) = (if (speed % 1f == 0f) "%.1f".format(speed
 private fun SkipIcon(seconds: Int, forward: Boolean, tint: Color, size: Dp) {
     val numSize = with(LocalDensity.current) { (size * 0.3f).toSp() }
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
-        Icon(Icons.Filled.Replay, null, tint = tint, modifier = Modifier.fillMaxSize().graphicsLayer { if (forward) scaleX = -1f })
+        Icon(rememberVectorPainter(Icons.Filled.Replay), null, tint = tint, modifier = Modifier.fillMaxSize().graphicsLayer { if (forward) scaleX = -1f })
         Text("$seconds", color = tint, fontSize = numSize, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = size * 0.09f))
     }
 }
@@ -139,7 +146,7 @@ private fun PlayFab(playing: Boolean, buffering: Boolean, enabled: Boolean, size
         Box(Modifier.size(size).clip(CircleShape).background(if (enabled) bg else bg.copy(alpha = 0.35f)))
         androidx.compose.animation.Crossfade(if (buffering && enabled) null else playing, animationSpec = tween(200), label = "fab") { s ->
             if (s == null) CircularProgressIndicator(Modifier.size(size * 0.4f), color = fg, strokeWidth = 3.dp)
-            else Icon(if (s) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, tint = fg, modifier = Modifier.size(size * 0.5f))
+            else Icon(if (s) McIcons.pause else McIcons.play, null, tint = fg, modifier = Modifier.size(size * 0.5f))
         }
     }
 }
@@ -156,7 +163,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
             Modifier
                 .fillMaxWidth()
                 .height(Dims.miniPlayer)
-                .card(RoundedCornerShape(24.dp), x.card, x.shadow, x.border, 18.dp)
+                .card(RoundedCornerShape(Dims.radius), x.card, x.shadow, x.border, 18.dp)
                 .pressable(enabled = ep != null, pressedScale = 0.985f) { a.expand() },
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = 10.dp)) {
@@ -186,7 +193,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                     )
                 }
                 Box {
-                    RoundIconButton(Icons.AutoMirrored.Filled.QueueMusic, "播放列表", plain = true, tint = x.text, onClick = a.openQueue)
+                    RoundIconButton(McIcons.queue, "播放列表", plain = true, tint = x.text, onClick = a.openQueue)
                     if (queueSize > 0) {
                         Text(
                             "$queueSize", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
@@ -210,13 +217,15 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
 
 private fun playerAccent(c: ThemeColor?): Color {
     val candidates = listOfNotNull(c?.light, c?.original).mapNotNull { parseHex(it) }
-    return candidates.firstOrNull { it.luminance() > 0.28f } ?: Color(0xFF56BBE8)
+    // 兜底用暖灰（原来兜的是 WT 主蓝 #2A75FE，浅色改造后全站不再出现正蓝）
+    return candidates.firstOrNull { it.luminance() > 0.28f } ?: Color(0xFFA39C97)
 }
 
 private fun playerBackground(c: ThemeColor?): Brush {
-    val base = parseHex(c?.dark ?: "") ?: parseHex(c?.original ?: "") ?: Color(0xFF2A3542)
-    val top = lerp(base, Color(0xFF15171C), 0.55f)
-    return Brush.linearGradient(listOf(top, lerp(top, Color(0xFF111217), 0.5f), Color(0xFF111217)))
+    // 播放页底色：跟主界面同一套暖白玻璃（原来是 #1B1E20 深色面板，和浅色主题打架）
+    val base = parseHex(c?.light ?: "") ?: parseHex(c?.original ?: "") ?: Color(0xFFF1EEEB)
+    val top = lerp(base, Color(0xFFF1EEEB), 0.70f)
+    return Brush.linearGradient(listOf(top, lerp(top, Color(0xFFE9E4E0), 0.5f), Color(0xFFE9E4E0)))
 }
 
 @Composable
@@ -258,7 +267,7 @@ fun SeekBar(state: PlayerUi, accent: Color, track: Color, onSeek: (Long) -> Unit
 
 @Composable
 private fun PillAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, accent: Color, stacked: Boolean,
+    icon: Painter, text: String, accent: Color, stacked: Boolean,
     modifier: Modifier = Modifier, active: Boolean = false, label: (@Composable (Color) -> Unit)? = null, onClick: () -> Unit,
 ) {
     val fg = if (active) accent else Color.White.copy(alpha = 0.9f)
@@ -267,7 +276,7 @@ private fun PillAction(
         Icon(icon, null, tint = fg, modifier = Modifier.size(28.dp))
         if (label != null) label(fg) else Text(text, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    val m = modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(20.dp)).background(bg)
+    val m = modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(Dims.radius)).background(bg)
         .semantics { contentDescription = text }.pressable { onClick() }
     if (stacked) {
         Column(m.padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) { content() }
@@ -277,7 +286,7 @@ private fun PillAction(
 }
 
 @Composable
-private fun WhiteIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, desc: String, size: Dp, enabled: Boolean = true, alpha: Float = 1f, onClick: () -> Unit) {
+private fun WhiteIcon(icon: Painter, desc: String, size: Dp, enabled: Boolean = true, alpha: Float = 1f, onClick: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier.size(size.coerceAtLeast(Dims.touch)).clip(CircleShape).pressable(enabled, pressedScale = 0.88f) { onClick() },
@@ -307,7 +316,7 @@ fun FullPlayer(state: PlayerUi, sleepMinutesLeft: Int?, a: PlayerActions, modifi
             else -> 104.dp
         }
         Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp)) {
-            WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", 72.dp, onClick = a.collapse)
+            WhiteIcon(rememberVectorPainter(Icons.Filled.KeyboardArrowDown), "收起播放页", 72.dp, onClick = a.collapse)
             val cover = @Composable {
                 AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(400)) + scaleIn(initialScale = 0.92f)) togetherWith fadeOut(tween(250)) }, label = "bigCover") { e ->
                     Box(Modifier.pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
@@ -398,7 +407,7 @@ private fun PlayerControls(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (roomy) 28.dp * k else 40.dp * k, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
                     if (roomy) SpeedButton(state.speed, accent, a.cycleSpeed)
                     SkipButton(false, Color.White, 68.dp * k, ep != null, a.back)
-                    PlayFab(state.isPlaying, state.buffering, ep != null, 120.dp * k, accent, Color(0xFF111217), a.toggle)
+                    PlayFab(state.isPlaying, state.buffering, ep != null, 120.dp * k, accent, Color(0xFF0D0F11), a.toggle)
                     SkipButton(true, Color.White, 68.dp * k, ep != null, a.forward)
                     if (roomy) SleepButton(sleepMinutesLeft, accent, a.cycleSleep)
                 }
@@ -406,12 +415,12 @@ private fun PlayerControls(
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.Start) {
                         if (!roomy) { SpeedButton(state.speed, accent, a.cycleSpeed); SleepButton(sleepMinutesLeft, accent, a.cycleSleep) }
                         // 窄布局里点封面也能进简介，这里省掉
-                        else if (ep != null) QuietButton("简介", accent, onClick = a.openEpisode) { c -> Icon(Icons.Filled.Info, null, tint = c, modifier = Modifier.size(30.dp)) }
+                        else if (ep != null) QuietButton("简介", accent, onClick = a.openEpisode) { c -> Icon(rememberVectorPainter(Icons.Filled.Info), null, tint = c, modifier = Modifier.size(30.dp)) }
                     }
-                    PillAction(Icons.AutoMirrored.Filled.QueueMusic, "播放列表", accent, stacked = false, onClick = a.openQueue)
+                    PillAction(McIcons.queue, "播放列表", accent, stacked = false, onClick = a.openQueue)
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
                         if (ep != null && transcriptOn != null) QuietButton(if (transcriptOn) "收起文字稿" else "文字稿", accent, active = transcriptOn, onClick = a.toggleTranscript) { c ->
-                            Icon(Icons.AutoMirrored.Filled.Subject, null, tint = c, modifier = Modifier.size(30.dp))
+                            Icon(rememberVectorPainter(Icons.AutoMirrored.Filled.Subject), null, tint = c, modifier = Modifier.size(30.dp))
                         }
                     }
                 }
@@ -443,7 +452,7 @@ private fun SpeedButton(speed: Float, accent: Color, onClick: () -> Unit) =
 private fun SleepButton(minutesLeft: Int?, accent: Color, onClick: () -> Unit) =
     QuietButton(if (minutesLeft != null) "定时关闭，剩 $minutesLeft 分钟" else "定时关闭", accent, active = minutesLeft != null, onClick = onClick) { c ->
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(Icons.Filled.Bedtime, null, tint = c, modifier = Modifier.size(if (minutesLeft != null) 24.dp else 30.dp))
+            Icon(rememberVectorPainter(Icons.Filled.Bedtime), null, tint = c, modifier = Modifier.size(if (minutesLeft != null) 24.dp else 30.dp))
             androidx.compose.animation.AnimatedVisibility(minutesLeft != null) {
                 Text("${minutesLeft ?: 0}分", color = c, fontSize = 13.sp, fontWeight = FontWeight.Bold, style = NumberStyle)
             }
@@ -493,6 +502,17 @@ private fun TranscriptLines(lines: List<TranscriptLine>, positionMs: Long, accen
         val lead = (list.layoutInfo.viewportSize.height / 3).coerceAtLeast(0)
         list.animateScrollToItem(current, -lead)
     }
+    // 用句子时间轴当 key（撞了就 +1 去重）：换集/回滚时状态跟着句子走，不按 index 复用
+    val rowKeys = remember(lines) {
+        val out = LongArray(lines.size)
+        var last = Long.MIN_VALUE
+        for (i in lines.indices) {
+            val k = if (lines[i].startMs > last) lines[i].startMs else last + 1L
+            out[i] = k
+            last = k
+        }
+        out
+    }
     androidx.compose.foundation.lazy.LazyColumn(
         state = list,
         contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 48.dp),
@@ -504,18 +524,28 @@ private fun TranscriptLines(lines: List<TranscriptLine>, positionMs: Long, accen
                 drawRect(Brush.verticalGradient(0f to Color.Transparent, fade / size.height to Color.Black, 1f - fade / size.height to Color.Black, 1f to Color.Transparent), blendMode = androidx.compose.ui.graphics.BlendMode.DstIn)
             },
     ) {
-        items(lines.size) { i ->
+        items(lines.size, key = { rowKeys[it] }) { i ->
             val on = i == current
-            val alpha by animateFloatAsState(if (on) 1f else 0.42f, tween(350), label = "lineAlpha")
-            val scale by animateFloatAsState(if (on) 1f else 0.94f, tween(350), label = "lineScale")
+            // 已读行才用专辑色，未读行是中性灰（盖在模糊封面上，灰=透明白），当前行最实。
+            // 换句时颜色 350ms 渐变过去，不是跳一下；颜色不是排版输入，只重绘不重排。
+            val lineColor = animateColorAsState(
+                when {
+                    on -> Color.White
+                    i < current -> accent.copy(alpha = 0.80f)
+                    else -> Color.White.copy(alpha = 0.34f)
+                },
+                tween(350),
+                label = "lineColor",
+            )
+            val scale = animateFloatAsState(if (on) 1f else 0.94f, tween(350), label = "lineScale")
             Text(
                 lines[i].text,
-                color = Color.White,
+                color = lineColor.value,
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
                 modifier = Modifier.fillMaxWidth()
-                    .graphicsLayer { this.alpha = alpha; scaleX = scale; scaleY = scale; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f) }
-                    .clip(RoundedCornerShape(12.dp))
+                    .graphicsLayer { scaleX = scale.value; scaleY = scale.value; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f) }
+                    .clip(RoundedCornerShape(Dims.radiusTiny))
                     .pressable(pressedScale = 0.98f) { onSeek(lines[i].startMs) }
                     .padding(horizontal = 8.dp, vertical = 10.dp),
             )
