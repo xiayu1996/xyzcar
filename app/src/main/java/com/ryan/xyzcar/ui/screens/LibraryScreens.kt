@@ -313,14 +313,9 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         if (q.isNotEmpty()) BigButton("清空", secondary = true) { vm.repo.clearQueue(); changed() }
     }
     if (q.isEmpty()) {
-        EmptyBox("播放列表是空的，在单集旁点「加入播放列表」")
+        EmptyBox("暂无待播单集")
         return
     }
-    Text(
-        "共 ${q.size} 集 · 当前单集播完后从第一项开始自动播放",
-        style = MaterialTheme.typography.bodyMedium, color = Xyz.sub,
-        modifier = Modifier.padding(bottom = Dims.gap),
-    )
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
         itemsIndexed(q, key = { _, ep -> ep.eid }) { i, ep ->
             Box(Modifier.animateItem()) {

@@ -111,6 +111,22 @@ fun RecommendScreen(vm: AppViewModel) {
     LaunchedEffect(Unit) { cats.ensureLoaded() }
     val all = listOf(FOR_YOU) + cats.data.orEmpty()
     val x = Xyz
+    fun fetchBatch(prepend: Boolean) {
+        if (st.refreshing || st.loadingMore) return
+        if (prepend) st.refreshing = true else st.loadingMore = true
+        vm.viewModelScope.launch {
+            runCatching { vm.repo.refreshRecommendBatch() }
+                .onSuccess { batch ->
+                    if (batch.isNotEmpty()) {
+                        if (prepend) st.prepended = (batch + st.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                        else st.appended = (st.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                    }
+                }
+                .onFailure { vm.player.messages.value = errorText(it) }
+            st.refreshing = false
+            st.loadingMore = false
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
@@ -125,6 +141,12 @@ fun RecommendScreen(vm: AppViewModel) {
                 if (i >= 0) chipState.animateScrollToItem(maxOf(0, i - 1))
             }
             Spacer(Modifier.width(12.dp))
+            AnimatedVisibility(visible = st.selected.id == FOR_YOU.id, enter = fadeIn(tween(200)), exit = fadeOut(tween(150))) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RoundIconButton(Icons.Filled.Refresh, "换一批", plain = true, enabled = !st.refreshing && !st.loadingMore) { fetchBatch(prepend = true) }
+                    Spacer(Modifier.width(4.dp))
+                }
+            }
             val arrow by animateFloatAsState(if (vm.categoriesOpen) 180f else 0f, tween(300), label = "arrow")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -154,7 +176,7 @@ fun RecommendScreen(vm: AppViewModel) {
             label = "recommendBody",
             modifier = Modifier.weight(1f),
         ) { (id, sub) ->
-            if (id == FOR_YOU.id) ForYouBody(vm, st) else CategoryBody(vm, st, id, sub)
+            if (id == FOR_YOU.id) ForYouBody(vm, st) { fetchBatch(prepend = false) } else CategoryBody(vm, st, id, sub)
         }
     }
 }
@@ -225,47 +247,18 @@ internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Cat
 }
 
 @Composable
-private fun ForYouBody(vm: AppViewModel, st: RecommendState) {
+private fun ForYouBody(vm: AppViewModel, st: RecommendState, onLoadMore: () -> Unit) {
     val h = vm.loadHolder("tab:Recommend:all") { force -> vm.repo.recommend(force) }
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val list = (st.prepended + h.data.orEmpty() + st.appended).distinctBy { it.eid }.take(MAX_RECOMMEND)
-    val x = Xyz
-    fun fetchBatch(prepend: Boolean) {
-        if (st.refreshing || st.loadingMore) return
-        if (prepend) st.refreshing = true else st.loadingMore = true
-        vm.viewModelScope.launch {
-            runCatching { vm.repo.refreshRecommendBatch() }
-                .onSuccess { batch ->
-                    if (batch.isNotEmpty()) {
-                        if (prepend) st.prepended = (batch + st.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                        else st.appended = (st.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                    }
-                }
-                .onFailure { vm.player.messages.value = errorText(it) }
-            st.refreshing = false
-            st.loadingMore = false
-        }
-    }
     CardsBody(
         vm, list, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) },
-        header = {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    if (list.isNotEmpty()) "根据你的收听偏好推荐 · 共 ${list.size} 集" else "根据你的收听偏好推荐",
-                    style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.weight(1f),
-                )
-                BigButton(
-                    if (st.refreshing) "加载中…" else "换一批",
-                    tinted = true, icon = Icons.Filled.Refresh, enabled = !st.refreshing && !st.loadingMore,
-                ) { fetchBatch(prepend = true) }
-            }
-        },
         footer = if (list.isNotEmpty() && list.size < MAX_RECOMMEND) {
             {
                 BigButton(
-                    if (st.loadingMore) "加载中…" else "加载更多推荐",
+                    if (st.loadingMore) "加载中…" else "加载更多",
                     secondary = true, icon = Icons.Filled.Refresh, enabled = !st.loadingMore && !st.refreshing,
-                ) { fetchBatch(prepend = false) }
+                ) { onLoadMore() }
             }
         } else null,
     )

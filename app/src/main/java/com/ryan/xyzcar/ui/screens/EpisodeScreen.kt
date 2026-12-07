@@ -120,7 +120,6 @@ private fun NowPlayingSeek(vm: AppViewModel, eid: String) {
 fun Shownotes(vm: AppViewModel, ep: Episode) {
     Column {
         Text("节目简介", style = MaterialTheme.typography.titleLarge)
-        Text("点击时间戳可以跳到对应位置", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
         ShownotesView(vm, ep)
     }
