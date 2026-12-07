@@ -234,10 +234,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectPlayerPane(pane: com.ryan.xyzcar.ui.components.PlayerPane) {
         playerPane = pane
-        if (pane != com.ryan.xyzcar.ui.components.PlayerPane.Notes) {
+        if (pane == com.ryan.xyzcar.ui.components.PlayerPane.Cover || pane == com.ryan.xyzcar.ui.components.PlayerPane.Transcript) {
             app.local.transcriptOn = pane == com.ryan.xyzcar.ui.components.PlayerPane.Transcript
         }
     }
+
+    fun toggleQueue() = selectPlayerPane(
+        if (playerPane == com.ryan.xyzcar.ui.components.PlayerPane.Queue) com.ryan.xyzcar.ui.components.PlayerPane.Cover
+        else com.ryan.xyzcar.ui.components.PlayerPane.Queue,
+    )
+
+    fun toggleNotes() = selectPlayerPane(
+        if (playerPane == com.ryan.xyzcar.ui.components.PlayerPane.Notes) com.ryan.xyzcar.ui.components.PlayerPane.Cover
+        else com.ryan.xyzcar.ui.components.PlayerPane.Notes,
+    )
 
     fun toggleTranscript() = selectPlayerPane(
         if (playerPane == com.ryan.xyzcar.ui.components.PlayerPane.Transcript) com.ryan.xyzcar.ui.components.PlayerPane.Cover
@@ -404,6 +414,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onLoggedIn() {
         viewModelScope.launch {
+            repo.demo = false
             repo.finishLogin()?.let { DebugLog.kv("auth", "profile_after_login_failed", "error" to it.javaClass.simpleName) }
             addingFrom = null
             enterAccount()

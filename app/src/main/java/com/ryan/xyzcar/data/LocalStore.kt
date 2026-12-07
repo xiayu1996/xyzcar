@@ -96,8 +96,8 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         set(v) = prefs.edit().putInt("content_size", v.coerceIn(0, SIZE_SCALES.lastIndex)).remove("size_level").remove("ui_scale").apply()
 
     var transcriptOn: Boolean
-        get() = prefs.getBoolean("transcript_on", false)
-        set(v) = prefs.edit().putBoolean("transcript_on", v).apply()
+        get() = prefs.getBoolean("player_transcript_default", true)
+        set(v) = prefs.edit().putBoolean("player_transcript_default", v).apply()
 
     /** 文字稿字号：0 紧凑 / 1 标准 / 2 放大 */
     var transcriptSize: Int

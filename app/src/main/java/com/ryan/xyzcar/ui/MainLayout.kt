@@ -86,7 +86,8 @@ fun Tab.icon(selected: Boolean): ImageVector = when (this) {
 @Composable
 fun MainLayout(vm: AppViewModel) {
     val ps by vm.player.state.collectAsState()
-    val queueSize = remember(ps.episode?.eid, vm.queueVersion) { vm.repo.queue.size }
+    val queue = remember(ps.episode?.eid, vm.queueVersion) { vm.repo.queue }
+    val queueSize = queue.size
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
     LaunchedEffect(msg) {
@@ -110,10 +111,16 @@ fun MainLayout(vm: AppViewModel) {
             openQueue = { vm.playerExpanded = false; vm.push(Route.Queue) },
             expand = { vm.playerExpanded = true },
             collapse = { vm.playerExpanded = false },
+            toggleQueue = vm::toggleQueue,
+            toggleNotes = vm::toggleNotes,
             toggleTranscript = vm::toggleTranscript,
             selectPane = vm::selectPlayerPane,
             cycleTranscriptSize = vm::cycleTranscriptSize,
             retryTranscript = vm::retryTranscript,
+            playQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue(); vm.player.play(ep) },
+            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx); vm.bumpQueue() },
+            removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() },
+            clearQueue = { vm.repo.clearQueue(); vm.bumpQueue() },
         )
     }
     // 旋转、分屏改宽度时内容区整体搬家，不丢状态、不重放转场
@@ -178,6 +185,7 @@ fun MainLayout(vm: AppViewModel) {
                 FullPlayer(
                     state = if (fullEp != null && fullEp?.eid == curEp?.eid) ps.copy(episode = fullEp) else ps,
                     a = actions,
+                    queue = queue,
                     pane = vm.playerPane,
                     transcript = transcript,
                     transcriptSize = vm.transcriptSize,

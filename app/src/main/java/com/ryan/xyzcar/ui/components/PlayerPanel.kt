@@ -3,7 +3,17 @@ package com.ryan.xyzcar.ui.components
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -14,6 +24,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -33,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,16 +54,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Subtitles
-import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -78,12 +89,16 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -109,8 +124,9 @@ import kotlinx.coroutines.launch
 
 enum class PlayerPane(val label: String) {
     Cover("封面"),
-    Transcript("文字稿"),
+    Queue("列表"),
     Notes("简介"),
+    Transcript("文字稿"),
 }
 
 data class PlayerActions(
@@ -124,10 +140,16 @@ data class PlayerActions(
     val openPodcast: () -> Unit = {},
     val expand: () -> Unit = {},
     val collapse: () -> Unit = {},
+    val toggleQueue: () -> Unit = {},
+    val toggleNotes: () -> Unit = {},
     val toggleTranscript: () -> Unit = {},
     val selectPane: (PlayerPane) -> Unit = {},
     val cycleTranscriptSize: () -> Unit = {},
     val retryTranscript: () -> Unit = {},
+    val playQueueItem: (Episode) -> Unit = {},
+    val moveQueueTop: (Episode, Int) -> Unit = { _, _ -> },
+    val removeQueueItem: (Episode) -> Unit = {},
+    val clearQueue: () -> Unit = {},
 )
 
 /** null 表示文字稿没打开 */
@@ -148,23 +170,132 @@ private val TRANSCRIPT_LINE_SP = listOf(30.sp, 35.sp, 40.sp)
 
 /** 数字按图标尺寸换算、不跟系统字号缩放，免得放大字号后撑出圆圈 */
 @Composable
-private fun SkipIcon(seconds: Int, forward: Boolean, tint: Color, size: Dp) {
+private fun SkipIcon(seconds: Int, forward: Boolean, tint: Color, size: Dp, kick: Float = 0f) {
     val numSize = with(LocalDensity.current) { (size * 0.3f).toSp() }
+    val dir = if (forward) 1f else -1f
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
-        Icon(Icons.Filled.Replay, null, tint = tint, modifier = Modifier.fillMaxSize().graphicsLayer { if (forward) scaleX = -1f })
-        Text("$seconds", color = tint, fontSize = numSize, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = size * 0.09f))
+        Icon(
+            Icons.Filled.Replay,
+            null,
+            tint = tint,
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                scaleX = if (forward) -1f else 1f
+                rotationZ = dir * 32f * kick
+            },
+        )
+        Text(
+            "$seconds",
+            color = tint,
+            fontSize = numSize,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .padding(top = size * 0.09f)
+                .graphicsLayer {
+                    val s = 1f + 0.13f * kick
+                    scaleX = s
+                    scaleY = s
+                    translationX = dir * 3.5.dp.toPx() * kick
+                },
+        )
     }
 }
 
 @Composable
 private fun SkipButton(forward: Boolean, tint: Color, iconSize: Dp, enabled: Boolean, onClick: () -> Unit) {
     val seconds = if (forward) 30 else 15
+    val scope = rememberCoroutineScope()
+    val kick = remember { Animatable(0f) }
+    val halo = remember { Animatable(0f) }
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size((iconSize * 1.4f).coerceAtLeast(Dims.touch)).clip(CircleShape)
+        modifier = Modifier
+            .size((iconSize * 1.4f).coerceAtLeast(Dims.touch))
+            .clip(CircleShape)
             .semantics { contentDescription = if (forward) "前进 $seconds 秒" else "后退 $seconds 秒" }
-            .pressable(enabled, pressedScale = 0.88f) { onClick() },
-    ) { SkipIcon(seconds, forward, if (enabled) tint else tint.copy(alpha = 0.3f), iconSize) }
+            .pressable(enabled, pressedScale = 0.89f) {
+                scope.launch {
+                    kick.snapTo(1f)
+                    kick.animateTo(0f, spring(dampingRatio = 0.68f, stiffness = 420f))
+                }
+                scope.launch {
+                    halo.snapTo(1f)
+                    halo.animateTo(0f, tween(300, easing = FastOutSlowInEasing))
+                }
+                onClick()
+            },
+    ) {
+        if (halo.value > 0.01f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = halo.value * 0.18f }
+                    .background(Color.White, CircleShape),
+            )
+        }
+        SkipIcon(seconds, forward, if (enabled) tint else tint.copy(alpha = 0.3f), iconSize, kick.value)
+    }
+}
+
+/** 播放 ⇄ 暂停矢量形变图标：圆角三角与双竖条弹性分裂/聚拢 */
+@Composable
+private fun MorphPlayPauseIcon(playing: Boolean, tint: Color, modifier: Modifier) {
+    val t by animateFloatAsState(
+        targetValue = if (playing) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
+        label = "playPauseMorph",
+    )
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val c = t.coerceIn(0f, 1f)
+        // 轻微旋转带动形变节奏，静止态（0 或 1）角度归零
+        val twist = (1f - kotlin.math.abs(c * 2f - 1f)) * 12f
+        rotate(twist) {
+            when {
+                c <= 0.02f -> {
+                    val path = Path().apply {
+                        moveTo(w * 0.24f, h * 0.15f)
+                        lineTo(w * 0.84f, h * 0.50f)
+                        lineTo(w * 0.24f, h * 0.85f)
+                        close()
+                    }
+                    drawPath(path, tint)
+                    drawPath(path, tint, style = Stroke(width = w * 0.09f, join = StrokeJoin.Round, cap = StrokeCap.Round))
+                }
+                c >= 0.98f -> {
+                    val barW = w * 0.21f
+                    val barH = h * 0.68f
+                    val r = CornerRadius(barW * 0.42f)
+                    val top = (h - barH) / 2f
+                    drawRoundRect(tint, Offset(w * 0.21f, top), Size(barW, barH), r)
+                    drawRoundRect(tint, Offset(w * 0.58f, top), Size(barW, barH), r)
+                }
+                else -> {
+                    fun lx(a: Float, b: Float) = w * (a + (b - a) * c)
+                    fun ly(a: Float, b: Float) = h * (a + (b - a) * c)
+                    val left = Path().apply {
+                        moveTo(lx(0.24f, 0.21f), ly(0.15f, 0.16f))
+                        lineTo(lx(0.55f, 0.42f), ly(0.325f, 0.16f))
+                        lineTo(lx(0.55f, 0.42f), ly(0.675f, 0.84f))
+                        lineTo(lx(0.24f, 0.21f), ly(0.85f, 0.84f))
+                        close()
+                    }
+                    val right = Path().apply {
+                        moveTo(lx(0.54f, 0.58f), ly(0.32f, 0.16f))
+                        lineTo(lx(0.84f, 0.79f), ly(0.50f, 0.16f))
+                        lineTo(lx(0.84f, 0.79f), ly(0.50f, 0.84f))
+                        lineTo(lx(0.54f, 0.68f), ly(0.68f, 0.84f))
+                        close()
+                    }
+                    val joinStroke = Stroke(width = w * 0.07f, join = StrokeJoin.Round, cap = StrokeCap.Round)
+                    drawPath(left, tint)
+                    drawPath(left, tint, style = joinStroke)
+                    drawPath(right, tint)
+                    drawPath(right, tint, style = joinStroke)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -184,8 +315,30 @@ private fun PlayFab(
         animationSpec = tween(if (instantProgress) 0 else 450),
         label = "fabProgress",
     )
-    val ringColor = remember(bg) { lerp(bg, Color.White, 0.28f) }
+    // 缓冲持续超过 600ms 才切转圈，避免拖动进度条或瞬时抖动时闪烁
+    var showBuffering by remember { mutableStateOf(false) }
+    LaunchedEffect(buffering, enabled) {
+        if (buffering && enabled) {
+            delay(600)
+            showBuffering = true
+        } else {
+            showBuffering = false
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val pulse = remember { Animatable(0f) }
+    val bounce = remember { Animatable(1f) }
+    val ringColor = remember(bg) { lerp(bg, Color.White, 0.30f) }
     val hasRing = progress != null
+    val breath = if (hasRing && playing && enabled) {
+        rememberInfiniteTransition(label = "playBreath").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+            label = "breathVal",
+        ).value
+    } else 0f
+    val ringAlpha by animateFloatAsState(if (playing) 1f else 0.62f, tween(350), label = "ringAlpha")
     val strokeDp = (size * 0.042f).coerceIn(3.dp, 5.dp)
     val gapDp = (size * 0.055f).coerceIn(4.dp, 7.dp)
     val innerSize = if (hasRing) (size - (strokeDp + gapDp) * 2).coerceAtLeast(size * 0.72f) else size
@@ -197,7 +350,17 @@ private fun PlayFab(
                 val base = if (playing) "暂停" else "播放"
                 contentDescription = if (hasRing) "$base，进度 ${(animatedProgress * 100).toInt()}%" else base
             }
-            .pressable(enabled, pressedScale = 0.9f) { onClick() },
+            .pressable(enabled, pressedScale = 0.90f) {
+                scope.launch {
+                    pulse.snapTo(0f)
+                    pulse.animateTo(1f, tween(460, easing = FastOutSlowInEasing))
+                }
+                scope.launch {
+                    bounce.snapTo(0.92f)
+                    bounce.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = 420f))
+                }
+                onClick()
+            },
     ) {
         if (hasRing) {
             Canvas(Modifier.fillMaxSize()) {
@@ -205,8 +368,19 @@ private fun PlayFab(
                 val inset = strokePx / 2f + 1.dp.toPx()
                 val arcSize = Size(this.size.width - inset * 2f, this.size.height - inset * 2f)
                 val topLeft = Offset(inset, inset)
+                // 点击扩散光波
+                if (pulse.value in 0.01f..0.99f) {
+                    val p = pulse.value
+                    val r = (this.size.minDimension * 0.38f) + (this.size.minDimension * 0.16f * p)
+                    drawCircle(
+                        color = ringColor.copy(alpha = (1f - p) * 0.38f),
+                        radius = r,
+                        style = Stroke(width = (3.5.dp.toPx() * (1f - p * 0.6f))),
+                    )
+                }
+                // 轨道底环
                 drawArc(
-                    color = Color.White.copy(alpha = 0.16f),
+                    color = Color.White.copy(alpha = 0.14f),
                     startAngle = 0f,
                     sweepAngle = 360f,
                     useCenter = false,
@@ -216,17 +390,18 @@ private fun PlayFab(
                 )
                 val sweep = 360f * animatedProgress
                 if (enabled && sweep > 0.5f) {
+                    val glowAlpha = (0.18f + 0.14f * breath) * ringAlpha
                     drawArc(
-                        color = bg.copy(alpha = 0.24f),
+                        color = bg.copy(alpha = glowAlpha),
                         startAngle = -90f,
                         sweepAngle = sweep,
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
-                        style = Stroke(width = strokePx * 2.1f, cap = StrokeCap.Round),
+                        style = Stroke(width = strokePx * 2.4f, cap = StrokeCap.Round),
                     )
                     drawArc(
-                        color = ringColor,
+                        color = ringColor.copy(alpha = ringAlpha),
                         startAngle = -90f,
                         sweepAngle = sweep,
                         useCenter = false,
@@ -237,19 +412,30 @@ private fun PlayFab(
                 }
             }
         }
+        val discBrush = remember(bg, enabled) {
+            val base = if (enabled) bg else bg.copy(alpha = 0.35f)
+            Brush.verticalGradient(listOf(lerp(base, Color.White, 0.16f), base, lerp(base, Color.Black, 0.10f)))
+        }
         Box(
-            Modifier
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
                 .size(innerSize)
+                .graphicsLayer {
+                    val s = bounce.value * (1f + 0.014f * breath)
+                    scaleX = s
+                    scaleY = s
+                }
                 .clip(CircleShape)
-                .background(if (enabled) bg else bg.copy(alpha = 0.35f))
+                .background(discBrush)
                 .then(
-                    if (hasRing && enabled) Modifier.border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                    if (hasRing && enabled) Modifier.border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                     else Modifier,
                 ),
-        )
-        androidx.compose.animation.Crossfade(if (buffering && enabled) null else playing, animationSpec = tween(200), label = "fab") { s ->
-            if (s == null) CircularProgressIndicator(Modifier.size(innerSize * 0.42f), color = fg, strokeWidth = 3.dp)
-            else Icon(if (s) Icons.Filled.Pause else Icons.Filled.PlayArrow, null, tint = fg, modifier = Modifier.size(innerSize * 0.5f))
+        ) {
+            androidx.compose.animation.Crossfade(showBuffering, animationSpec = tween(220), label = "fabBuf") { buf ->
+                if (buf) CircularProgressIndicator(Modifier.size(innerSize * 0.42f), color = fg, strokeWidth = 3.dp)
+                else MorphPlayPauseIcon(playing = playing, tint = fg, modifier = Modifier.size(innerSize * 0.48f))
+            }
         }
     }
 }
@@ -323,10 +509,72 @@ private fun playerAccent(c: ThemeColor?): Color {
     return candidates.firstOrNull { it.luminance() > 0.28f } ?: Color(0xFF56BBE8)
 }
 
-private fun playerBackground(c: ThemeColor?): Brush {
-    val base = parseHex(c?.dark ?: "") ?: parseHex(c?.original ?: "") ?: Color(0xFF2A3542)
-    val top = lerp(base, Color(0xFF15171C), 0.55f)
-    return Brush.linearGradient(listOf(top, lerp(top, Color(0xFF111217), 0.5f), Color(0xFF111217)))
+/** 氛围背景：由服务端返回的封面三色（original / dark / light）合成多层柔光，切集平滑过渡 */
+@Composable
+private fun AmbientBackdrop(c: ThemeColor?, playing: Boolean, modifier: Modifier = Modifier) {
+    val rawDark = parseHex(c?.dark ?: "") ?: parseHex(c?.original ?: "") ?: Color(0xFF233240)
+    val rawOrig = parseHex(c?.original ?: "") ?: rawDark
+    val rawLight = parseHex(c?.light ?: "") ?: rawOrig
+
+    val base by animateColorAsState(lerp(rawDark, Color(0xFF0A0C10), 0.72f), tween(750), label = "bgBase")
+    val orbPrimary by animateColorAsState(lerp(rawOrig, rawDark, 0.32f), tween(750), label = "bgOrb1")
+    val orbHighlight by animateColorAsState(lerp(rawLight, rawOrig, 0.35f), tween(750), label = "bgOrb2")
+    val orbDeep by animateColorAsState(lerp(rawDark, Color(0xFF0E131B), 0.45f), tween(750), label = "bgOrb3")
+
+    val drift = if (playing) {
+        rememberInfiniteTransition(label = "bgDrift").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(14_000, easing = LinearEasing), RepeatMode.Reverse),
+            label = "driftPhase",
+        ).value
+    } else 0.5f
+
+    Canvas(modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        drawRect(base)
+        // 左上主光晕：呼应封面与标题
+        val c1 = Offset(w * (0.16f + 0.05f * drift), h * (0.20f + 0.04f * drift))
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(orbPrimary.copy(alpha = 0.52f), orbPrimary.copy(alpha = 0.16f), Color.Transparent),
+                center = c1,
+                radius = w * 0.58f,
+            ),
+            radius = w * 0.58f,
+            center = c1,
+        )
+        // 右中柔和背光：托起右侧磨砂玻璃卡片
+        val c2 = Offset(w * (0.78f - 0.04f * drift), h * (0.46f - 0.05f * drift))
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(orbHighlight.copy(alpha = 0.24f), orbPrimary.copy(alpha = 0.08f), Color.Transparent),
+                center = c2,
+                radius = w * 0.52f,
+            ),
+            radius = w * 0.52f,
+            center = c2,
+        )
+        // 底部深色暗角：保证底部图标与进度区对比清晰
+        val c3 = Offset(w * 0.35f, h * 0.95f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(orbDeep.copy(alpha = 0.42f), Color.Transparent),
+                center = c3,
+                radius = w * 0.55f,
+            ),
+            radius = w * 0.55f,
+            center = c3,
+        )
+        drawRect(
+            Brush.verticalGradient(
+                0f to Color.Black.copy(alpha = 0.10f),
+                0.55f to Color.Transparent,
+                1f to Color.Black.copy(alpha = 0.32f),
+            ),
+        )
+    }
 }
 
 @Composable
@@ -378,12 +626,20 @@ fun SeekBar(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val thumb by animateFloatAsState(if (dragging != null) 1.35f else 1f, label = "thumb")
+        val thumb by animateFloatAsState(if (dragging != null) 1.45f else 1f, spring(dampingRatio = 0.7f, stiffness = 420f), label = "thumb")
+        val barH by animateDpAsState(if (dragging != null) 10.dp else 7.dp, spring(dampingRatio = 0.75f, stiffness = 420f), label = "barH")
         Canvas(Modifier.fillMaxWidth().height(28.dp)) {
-            val h = 10.dp.toPx()
+            val h = barH.toPx()
             val y = (size.height - h) / 2
             drawRoundRect(track, Offset(0f, y), Size(size.width, h), CornerRadius(h / 2))
-            drawRoundRect(accent, Offset(0f, y), Size(size.width * shown, h), CornerRadius(h / 2))
+            if (shown > 0.001f) {
+                drawRoundRect(
+                    Brush.horizontalGradient(listOf(accent.copy(alpha = 0.85f), lerp(accent, Color.White, 0.22f))),
+                    Offset(0f, y),
+                    Size(size.width * shown, h),
+                    CornerRadius(h / 2),
+                )
+            }
             if (chapters.isNotEmpty() && state.durationMs > 0) {
                 val tickW = 2.dp.toPx()
                 chapters.forEach { ch ->
@@ -398,7 +654,11 @@ fun SeekBar(
                     }
                 }
             }
-            drawCircle(Color.White, 12.dp.toPx() * thumb, Offset(size.width * shown, size.height / 2))
+            val cx = size.width * shown
+            val cy = size.height / 2
+            val r = 9.dp.toPx() * thumb
+            drawCircle(accent.copy(alpha = 0.28f), r * 1.45f, Offset(cx, cy))
+            drawCircle(Color.White, r, Offset(cx, cy))
         }
     }
 }
@@ -488,71 +748,35 @@ private fun WhiteIcon(icon: ImageVector, desc: String, size: Dp, enabled: Boolea
     }
 }
 
-@Composable
-private fun PaneSwitcher(pane: PlayerPane, accent: Color, onSelect: (PlayerPane) -> Unit) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = Modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(Color.White.copy(alpha = 0.08f))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(22.dp))
-            .padding(4.dp),
-    ) {
-        PlayerPane.entries.forEach { p ->
-            val on = p == pane
-            val bg by animateColorAsState(if (on) accent.copy(alpha = 0.26f) else Color.Transparent, tween(220), label = "segBg")
-            val fg by animateColorAsState(if (on) accent else Color.White.copy(alpha = 0.72f), tween(220), label = "segFg")
-            val icon = when (p) {
-                PlayerPane.Cover -> Icons.Rounded.Album
-                PlayerPane.Transcript -> Icons.Outlined.Subtitles
-                PlayerPane.Notes -> Icons.Outlined.Info
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .heightIn(min = 56.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(bg)
-                    .pressable(!on, pressedScale = 0.94f) { onSelect(p) }
-                    .padding(horizontal = 18.dp),
-            ) {
-                Icon(icon, null, tint = fg, modifier = Modifier.size(22.dp))
-                Text(p.label, color = fg, style = MaterialTheme.typography.labelMedium, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium)
-            }
-        }
-    }
-}
-
-/** 横屏时控制在左（靠驾驶位一侧），右侧可平滑切换封面 / 文字稿 / 简介与章节 */
+/** 横屏时控制在左（靠驾驶位一侧），默认右侧展示文字稿，底部图标可平滑切换封面 / 待播列表 / 简介与章节 / 文字稿 */
 @Composable
 fun FullPlayer(
     state: PlayerUi,
     a: PlayerActions,
     modifier: Modifier = Modifier,
-    pane: PlayerPane = PlayerPane.Cover,
+    queue: List<Episode> = emptyList(),
+    pane: PlayerPane = PlayerPane.Transcript,
     transcript: TranscriptUi? = null,
     transcriptSize: Int = 1,
 ) {
     val ep = state.episode
-    val accent by animateColorAsState(playerAccent(ep?.color), tween(500), label = "playerAccent")
+    val accent by animateColorAsState(playerAccent(ep?.color), tween(600), label = "playerAccent")
     val chapters = remember(ep?.eid, ep?.shownotes, ep?.description) {
         if (ep == null) emptyList() else ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
     }
     BoxWithConstraints(
         modifier
             .fillMaxSize()
-            .background(playerBackground(ep?.color))
             .pointerInput(Unit) { detectTapGestures { } }, // 吃掉点击，不穿透到下面的页面
     ) {
+        AmbientBackdrop(ep?.color, state.isPlaying)
         val landscape = maxWidth > maxHeight * 1.15f && maxWidth >= 720.dp
         val winHeight = maxHeight
         val bigCover = landscape || maxHeight >= 860.dp
         val effectivePane = when {
-            ep == null -> PlayerPane.Cover
+            ep == null && pane != PlayerPane.Queue -> PlayerPane.Cover
             landscape -> pane
-            bigCover && pane == PlayerPane.Transcript -> PlayerPane.Transcript
+            bigCover && (pane == PlayerPane.Transcript || pane == PlayerPane.Queue) -> pane
             else -> PlayerPane.Cover
         }
         val coverSize = when {
@@ -563,74 +787,81 @@ fun FullPlayer(
         }
         val shortWin = !landscape && winHeight < 480.dp
         val padH = if (!landscape && maxWidth < 500.dp) 20.dp else 32.dp
-        val padV = if (shortWin || (!landscape && maxWidth < 500.dp)) 8.dp else 14.dp
+        val padV = if (shortWin || (!landscape && maxWidth < 500.dp)) 8.dp else 18.dp
         val collapseSize = if (shortWin) 56.dp else 72.dp
-        Column(Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val cover = @Composable {
+            AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(400)) + scaleIn(initialScale = 0.92f)) togetherWith fadeOut(tween(250)) }, label = "bigCover") { e ->
+                Box(Modifier.pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
+                    Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = if (bigCover) 22.dp else 14.dp)
+                }
+            }
+        }
+        val canTranscript = landscape || bigCover
+        if (landscape) {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(44.dp),
+            ) {
+                Column(Modifier.weight(0.95f).fillMaxHeight()) {
+                    WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, onClick = a.collapse)
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        PlayerControls(
+                            state = state,
+                            accent = accent,
+                            chapters = chapters,
+                            a = a,
+                            modifier = Modifier.fillMaxWidth(),
+                            showLeftThumb = effectivePane != PlayerPane.Cover,
+                            activePane = effectivePane,
+                            landscape = true,
+                            canTranscript = canTranscript,
+                        )
+                    }
+                }
+                AnimatedContent(
+                    effectivePane,
+                    Modifier.weight(1.05f).fillMaxHeight(),
+                    transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
+                    contentAlignment = Alignment.Center,
+                    label = "rightPane",
+                ) { p ->
+                    when (p) {
+                        PlayerPane.Cover -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { cover() }
+                        PlayerPane.Queue -> QueueCard(
+                            queue = queue,
+                            accent = accent,
+                            onPlay = a.playQueueItem,
+                            onTop = a.moveQueueTop,
+                            onRemove = a.removeQueueItem,
+                            onClear = a.clearQueue,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        PlayerPane.Transcript -> TranscriptCard(
+                            t = transcript ?: TranscriptUi.Loading,
+                            positionMs = state.positionMs,
+                            accent = accent,
+                            sizeLevel = transcriptSize,
+                            onSeek = a.seekTo,
+                            onCycleSize = a.cycleTranscriptSize,
+                            onRetry = a.retryTranscript,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        PlayerPane.Notes -> if (ep != null) NotesCard(
+                            ep = ep,
+                            chapters = chapters,
+                            positionMs = state.positionMs,
+                            accent = accent,
+                            onSeek = a.seekTo,
+                            onOpenEpisode = a.openEpisode,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV)) {
                 WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, onClick = a.collapse)
-                Spacer(Modifier.weight(1f))
-                if (landscape && ep != null) {
-                    PaneSwitcher(effectivePane, accent, a.selectPane)
-                }
-            }
-            val cover = @Composable {
-                AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(400)) + scaleIn(initialScale = 0.92f)) togetherWith fadeOut(tween(250)) }, label = "bigCover") { e ->
-                    Box(Modifier.pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
-                        Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = if (bigCover) 22.dp else 14.dp)
-                    }
-                }
-            }
-            val canTranscript = landscape || bigCover
-            if (landscape) {
-                Row(
-                    Modifier.weight(1f).fillMaxWidth().padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(44.dp),
-                ) {
-                    PlayerControls(
-                        state = state,
-                        accent = accent,
-                        chapters = chapters,
-                        a = a,
-                        modifier = Modifier.weight(0.95f),
-                        showLeftThumb = effectivePane != PlayerPane.Cover,
-                        activePane = effectivePane,
-                        landscape = true,
-                        canTranscript = canTranscript,
-                    )
-                    AnimatedContent(
-                        effectivePane,
-                        Modifier.weight(1.05f).fillMaxHeight(),
-                        transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
-                        contentAlignment = Alignment.Center,
-                        label = "rightPane",
-                    ) { p ->
-                        when (p) {
-                            PlayerPane.Cover -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { cover() }
-                            PlayerPane.Transcript -> TranscriptCard(
-                                t = transcript ?: TranscriptUi.Loading,
-                                positionMs = state.positionMs,
-                                accent = accent,
-                                sizeLevel = transcriptSize,
-                                onSeek = a.seekTo,
-                                onCycleSize = a.cycleTranscriptSize,
-                                onRetry = a.retryTranscript,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            PlayerPane.Notes -> if (ep != null) NotesCard(
-                                ep = ep,
-                                chapters = chapters,
-                                positionMs = state.positionMs,
-                                accent = accent,
-                                onSeek = a.seekTo,
-                                onOpenEpisode = a.openEpisode,
-                                onOpenPodcast = a.openPodcast,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-                }
-            } else {
                 // 窗口特别矮（分屏小窗）时可上下滑，不会把按钮挤出屏幕
                 val viewport = (winHeight - padV * 2 - collapseSize).coerceAtLeast(240.dp)
                 Column(
@@ -640,21 +871,33 @@ fun FullPlayer(
                 ) {
                     if (bigCover) {
                         AnimatedContent(
-                            effectivePane == PlayerPane.Transcript,
+                            effectivePane,
                             transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
                             contentAlignment = Alignment.Center,
-                            label = "coverOrTranscriptV",
-                        ) { on ->
-                            if (on) TranscriptCard(
-                                t = transcript ?: TranscriptUi.Loading,
-                                positionMs = state.positionMs,
-                                accent = accent,
-                                sizeLevel = transcriptSize,
-                                onSeek = a.seekTo,
-                                onCycleSize = a.cycleTranscriptSize,
-                                onRetry = a.retryTranscript,
-                                modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
-                            ) else cover()
+                            label = "coverOrPaneV",
+                        ) { p ->
+                            when (p) {
+                                PlayerPane.Queue -> QueueCard(
+                                    queue = queue,
+                                    accent = accent,
+                                    onPlay = a.playQueueItem,
+                                    onTop = a.moveQueueTop,
+                                    onRemove = a.removeQueueItem,
+                                    onClear = a.clearQueue,
+                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
+                                )
+                                PlayerPane.Transcript -> TranscriptCard(
+                                    t = transcript ?: TranscriptUi.Loading,
+                                    positionMs = state.positionMs,
+                                    accent = accent,
+                                    sizeLevel = transcriptSize,
+                                    onSeek = a.seekTo,
+                                    onCycleSize = a.cycleTranscriptSize,
+                                    onRetry = a.retryTranscript,
+                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
+                                )
+                                else -> cover()
+                            }
                         }
                     }
                     PlayerControls(
@@ -749,8 +992,13 @@ private fun PlayerControls(
                     exit = fadeOut(tween(180)) + shrinkHorizontally(tween(240)),
                 ) {
                     Row {
-                        Box(Modifier.pressable(ep != null, pressedScale = 0.96f) { a.selectPane(PlayerPane.Cover) }) {
-                            Cover(ep?.coverUrl.orEmpty(), 88.dp, title = ep?.podcastTitle.orEmpty(), color = ep?.color, radius = 14.dp)
+                        Box(
+                            Modifier
+                                .shadow(16.dp, RoundedCornerShape(16.dp), ambientColor = accent, spotColor = accent)
+                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
+                                .pressable(ep != null, pressedScale = 0.96f) { a.selectPane(PlayerPane.Cover) },
+                        ) {
+                            Cover(ep?.coverUrl.orEmpty(), 92.dp, title = ep?.podcastTitle.orEmpty(), color = ep?.color, radius = 16.dp)
                         }
                         Spacer(Modifier.width(16.dp))
                     }
@@ -841,12 +1089,13 @@ private fun PlayerControls(
                     )
                     IconAction(
                         icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
-                        desc = "播放列表",
+                        desc = "待播列表",
                         accent = accent,
                         width = btnWidth,
                         height = btnHeight,
+                        active = canTranscript && activePane == PlayerPane.Queue,
                         iconSize = 32.dp,
-                        onClick = a.openQueue,
+                        onClick = { if (canTranscript) a.toggleQueue() else a.openQueue() },
                     )
                     if (ep != null) {
                         IconAction(
@@ -856,10 +1105,7 @@ private fun PlayerControls(
                             width = btnWidth,
                             height = btnHeight,
                             active = landscape && activePane == PlayerPane.Notes,
-                            onClick = {
-                                if (landscape && activePane != PlayerPane.Notes) a.selectPane(PlayerPane.Notes)
-                                else a.openEpisode()
-                            },
+                            onClick = { if (landscape) a.toggleNotes() else a.openEpisode() },
                         )
                     }
                     if (ep != null && canTranscript) {
@@ -893,11 +1139,13 @@ fun currentLine(lines: List<TranscriptLine>, positionMs: Long): Int {
 
 @Composable
 private fun GlassPane(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val shape = RoundedCornerShape(28.dp)
     Box(
         modifier
-            .clip(RoundedCornerShape(28.dp))
-            .background(Color.White.copy(alpha = 0.06f))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(28.dp)),
+            .clip(shape)
+            .background(Color.Black.copy(alpha = 0.22f))
+            .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.03f))))
+            .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.18f), Color.White.copy(alpha = 0.05f))), shape),
     ) { content() }
 }
 
@@ -982,8 +1230,17 @@ private fun TranscriptLines(
         val idle = android.os.SystemClock.elapsedRealtime() - touchedAt
         if (manualBrowse && idle < 6_000) delay(6_000 - idle)
         manualBrowse = false
-        val lead = (list.layoutInfo.viewportSize.height / 4).coerceAtLeast(0)
-        list.animateScrollToItem(current, -lead)
+        val vh = list.layoutInfo.viewportSize.height
+        val targetOffset = (vh * 0.28f).toInt().coerceAtLeast(0)
+        val itemInfo = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == current }
+        if (itemInfo != null && vh > 0) {
+            val delta = (itemInfo.offset - targetOffset).toFloat()
+            if (kotlin.math.abs(delta) > 2f) {
+                list.animateScrollBy(delta, tween(durationMillis = 680, easing = FastOutSlowInEasing))
+            }
+        } else {
+            list.animateScrollToItem(current, -targetOffset)
+        }
     }
 
     val currentOffScreen by remember(list, current) {
@@ -998,21 +1255,12 @@ private fun TranscriptLines(
     val lineHeight = TRANSCRIPT_LINE_SP[lvl]
 
     Column(Modifier.fillMaxSize()) {
-        // 顶部工具栏：跟随状态 + 回到当前 + 字号切换
+        // 仅保留实际交互控件（回到当前 + 字号），不堆无意义标题或状态说明
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
         ) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(if (manualBrowse) Color.White.copy(alpha = 0.35f) else accent))
-            Text(
-                if (manualBrowse) "手动浏览 · 点句跳转" else "文字稿 · 跟随播放",
-                color = Color.White.copy(alpha = 0.72f),
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
             AnimatedVisibility(
                 visible = (manualBrowse || currentOffScreen) && current >= 0,
                 enter = fadeIn(tween(200)),
@@ -1049,15 +1297,14 @@ private fun TranscriptLines(
                     .pressable(pressedScale = 0.94f) { onCycleSize() }
                     .padding(horizontal = 14.dp),
             ) {
-                Icon(Icons.Filled.FormatSize, "文字稿字号", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.FormatSize, "字号", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
                 Text(TRANSCRIPT_SIZE_LABELS[lvl], color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelMedium)
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
         LazyColumn(
             state = list,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
+            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.weight(1f).fillMaxWidth()
                 .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -1074,34 +1321,73 @@ private fun TranscriptLines(
                 val line = lines[i]
                 val on = i == current
                 val past = current >= 0 && i < current
-                val bg by animateColorAsState(if (on) accent.copy(alpha = 0.17f) else Color.Transparent, tween(280), label = "lineBg")
-                val textAlpha by animateFloatAsState(when { on -> 1f; past -> 0.44f; else -> 0.72f }, tween(280), label = "lineAlpha")
+                val dist = if (current >= 0) kotlin.math.abs(i - current) else 0
+                val bg by animateColorAsState(
+                    if (on) accent.copy(alpha = 0.18f) else Color.Transparent,
+                    tween(380, easing = FastOutSlowInEasing),
+                    label = "lineBg",
+                )
+                val borderColor by animateColorAsState(
+                    if (on) accent.copy(alpha = 0.30f) else Color.Transparent,
+                    tween(380, easing = FastOutSlowInEasing),
+                    label = "lineBorder",
+                )
+                val targetAlpha = when {
+                    on -> 1f
+                    past && dist == 1 -> 0.42f
+                    past -> 0.28f
+                    dist == 1 -> 0.72f
+                    dist == 2 -> 0.54f
+                    else -> 0.40f
+                }
+                val textAlpha by animateFloatAsState(targetAlpha, tween(420, easing = FastOutSlowInEasing), label = "lineAlpha")
+                val focusScale by animateFloatAsState(
+                    if (on) 1.02f else 0.985f,
+                    spring(dampingRatio = 0.72f, stiffness = 260f),
+                    label = "lineScale",
+                )
+                val focusShift by animateDpAsState(
+                    if (on) 2.dp else 0.dp,
+                    spring(dampingRatio = 0.72f, stiffness = 260f),
+                    label = "lineShift",
+                )
+                val barHeight by animateDpAsState(
+                    if (on) 30.dp else 0.dp,
+                    spring(dampingRatio = 0.68f, stiffness = 280f),
+                    label = "barHeight",
+                )
                 Row(
                     verticalAlignment = Alignment.Top,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
+                        .graphicsLayer {
+                            scaleX = focusScale
+                            scaleY = focusScale
+                            translationX = focusShift.toPx()
+                        }
+                        .clip(RoundedCornerShape(18.dp))
                         .background(bg)
+                        .border(1.dp, borderColor, RoundedCornerShape(18.dp))
                         .pressable(pressedScale = 0.985f) {
                             manualBrowse = false
                             touchedAt = 0L
                             onSeek(line.startMs)
                         }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
                 ) {
-                    // 当前句左侧高亮指示条
+                    // 当前句左侧弹性展开指示条
                     Box(
                         Modifier
                             .padding(top = 4.dp, end = 12.dp)
                             .width(4.dp)
-                            .height(24.dp)
+                            .height(barHeight)
                             .clip(RoundedCornerShape(2.dp))
                             .background(if (on) accent else Color.Transparent),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             Fmt.clock(line.startMs),
-                            color = if (on) accent else Color.White.copy(alpha = 0.42f),
+                            color = if (on) accent else Color.White.copy(alpha = textAlpha * 0.55f),
                             style = MaterialTheme.typography.bodySmall.merge(NumberStyle),
                             fontSize = 15.sp,
                         )
@@ -1115,14 +1401,6 @@ private fun TranscriptLines(
                     }
                 }
             }
-            item {
-                Text(
-                    "* 文稿由小宇宙自动生成，点击任意一句可立即跳转",
-                    color = Color.White.copy(alpha = 0.42f),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                )
-            }
         }
     }
 }
@@ -1135,7 +1413,6 @@ private fun NotesCard(
     accent: Color,
     onSeek: (Long) -> Unit,
     onOpenEpisode: () -> Unit,
-    onOpenPodcast: () -> Unit,
     modifier: Modifier,
 ) {
     val activeIdx = remember(chapters, positionMs / 1000L) { ShownotesParser.currentChapter(chapters, positionMs) }
@@ -1148,28 +1425,9 @@ private fun NotesCard(
         Column(Modifier.fillMaxSize()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
             ) {
-                Text(
-                    if (chapters.isNotEmpty()) "章节与简介 · ${chapters.size} 个时间点" else "单集简介",
-                    color = Color.White.copy(alpha = 0.85f),
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                if (ep.pid.isNotEmpty()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .pressable(pressedScale = 0.94f) { onOpenPodcast() }
-                            .padding(horizontal = 14.dp),
-                    ) {
-                        Text("节目主页", color = Color.White.copy(alpha = 0.88f), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -1177,15 +1435,14 @@ private fun NotesCard(
                         .clip(RoundedCornerShape(50))
                         .background(accent.copy(alpha = 0.22f))
                         .pressable(pressedScale = 0.94f) { onOpenEpisode() }
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 16.dp),
                 ) {
                     Text("完整详情", color = accent, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
             LazyColumn(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
@@ -1236,6 +1493,131 @@ private fun NotesCard(
                     item {
                         Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
                             Text("这一集还没有简介", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.titleMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueCard(
+    queue: List<Episode>,
+    accent: Color,
+    onPlay: (Episode) -> Unit,
+    onTop: (Episode, Int) -> Unit,
+    onRemove: (Episode) -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier,
+) {
+    GlassPane(modifier) {
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    "接下来播放",
+                    color = Color.White.copy(alpha = 0.88f),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                AnimatedVisibility(visible = queue.isNotEmpty(), enter = fadeIn(tween(200)), exit = fadeOut(tween(150))) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .pressable(pressedScale = 0.94f) { onClear() }
+                            .padding(horizontal = 16.dp),
+                    ) {
+                        Text("清空", color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            if (queue.isEmpty()) {
+                Column(
+                    Modifier.fillMaxSize().padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.PlaylistPlay, null, tint = Color.White.copy(alpha = 0.28f), modifier = Modifier.size(56.dp))
+                    Text("暂无待播单集", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.titleMedium)
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    itemsIndexed(queue, key = { _, ep -> ep.eid }) { i, ep ->
+                        val nextUp = i == 0
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .animateItem()
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (nextUp) accent.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.04f))
+                                .then(
+                                    if (nextUp) Modifier.border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                                    else Modifier,
+                                )
+                                .pressable(pressedScale = 0.985f) { onPlay(ep) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Cover(ep.coverUrl, 56.dp, title = ep.podcastTitle, color = ep.color, radius = 10.dp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    ep.title,
+                                    color = Color.White.copy(alpha = 0.94f),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = if (nextUp) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    buildString {
+                                        append(ep.podcastTitle)
+                                        if (ep.durationSec > 0) append(" · ").append(Fmt.minutes(ep.durationSec))
+                                    },
+                                    color = if (nextUp) accent.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.52f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (i > 0) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .semantics { contentDescription = "移到最前" }
+                                            .pressable(pressedScale = 0.9f) { onTop(ep, i) },
+                                    ) {
+                                        Icon(Icons.Filled.VerticalAlignTop, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
+                                    }
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.08f))
+                                        .semantics { contentDescription = "移出待播列表" }
+                                        .pressable(pressedScale = 0.9f) { onRemove(ep) },
+                                ) {
+                                    Icon(Icons.Filled.Close, null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(22.dp))
+                                }
+                            }
                         }
                     }
                 }
