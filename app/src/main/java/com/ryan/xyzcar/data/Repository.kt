@@ -25,6 +25,8 @@ class Repository(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Any>>?) = size > MAX_CACHED
     }
     private val progressLock = Mutex()
+    /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
+    private val lastHistoryEid = HashMap<String, String>()
 
     @Suppress("UNCHECKED_CAST")
     private suspend fun <T : Any> cached(key: String, force: Boolean, load: suspend () -> T): T {
@@ -65,6 +67,7 @@ class Repository(
 
     suspend fun removeAccount(id: String) {
         progressLock.withLock { api.withAuthLock { tokens.remove(id) } }
+        synchronized(lastHistoryEid) { lastHistoryEid.remove(id) }
         local.dropAccount(id)
         memCache.clear()
         profileCache = null
@@ -87,6 +90,7 @@ class Repository(
 
     fun logout() {
         tokens.clear()
+        synchronized(lastHistoryEid) { lastHistoryEid.clear() }
         memCache.clear()
         profileCache = null
     }
@@ -143,12 +147,13 @@ class Repository(
         return LatestPlayed(ep, progress, ts)
     }
 
-    /** 列表接口有时不带 enclosure，播放前补齐 */
+    /** 列表接口有时不带 enclosure 或 pid，播放前补齐（缺 pid 会导致进度无法上报） */
     suspend fun ensurePlayable(ep: Episode): Episode {
         // 列表单集不带 shownotes（见 lite()），但播放用不到，不多等一次请求
-        if (ep.audioUrl.isNotEmpty() && ep.podcastTitle.isNotEmpty()) return ep
+        if (ep.audioUrl.isNotEmpty() && ep.podcastTitle.isNotEmpty() && ep.pid.isNotEmpty()) return ep
         val full = runCatching { episode(ep.eid) }.getOrNull() ?: return ep
         return full.copy(
+            pid = full.pid.ifEmpty { ep.pid },
             podcastTitle = full.podcastTitle.ifEmpty { ep.podcastTitle },
             coverUrl = full.coverUrl.ifEmpty { ep.coverUrl },
             progressSec = ep.progressSec,
@@ -172,9 +177,31 @@ class Repository(
 
     private val playedAtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
 
+    /** 同步暂存到本地待补发队列：保证服务销毁 / 进程被杀前也不会丢最后进度 */
+    fun stagePendingProgress(ep: Episode, progressSec: Int, account: String? = tokens.activeId) {
+        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null || account !in tokens.ids) return
+        val item = PendingProgress(ep.eid, ep.pid, progressSec, playedAtFmt.format(Instant.now()))
+        local.setPendingProgressOf(account, (local.pendingProgressOf(account).filter { it.eid != ep.eid } + item).takeLast(50))
+    }
+
+    /** 通知服务端写入 / 顶置收听历史，让移动端能立即看到最新播放的单集 */
+    suspend fun markPlayed(ep: Episode, account: String? = tokens.activeId) {
+        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId) return
+        val same = synchronized(lastHistoryEid) { lastHistoryEid[account] == ep.eid }
+        if (same) return
+        try {
+            api.markEpisodePlayed(ep.eid)
+            synchronized(lastHistoryEid) { lastHistoryEid[account] = ep.eid }
+            DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DebugLog.kv("sync", "history_err", "eid" to ep.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+        }
+    }
+
     /** [account] 是取到进度那一刻的账号；已经切走就记在它名下，切回来再补发 */
     suspend fun reportProgress(ep: Episode, progressSec: Int, account: String? = tokens.activeId) = progressLock.withLock {
-        if (ep.pid.isEmpty() || progressSec < 0 || account == null) return@withLock
+        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null) return@withLock
         val item = PendingProgress(ep.eid, ep.pid, progressSec, playedAtFmt.format(Instant.now()))
         if (account != tokens.activeId) {
             if (account !in tokens.ids) return@withLock
@@ -182,18 +209,35 @@ class Repository(
             return@withLock
         }
         val batch = (local.pendingProgress.filter { it.eid != ep.eid } + item).takeLast(50)
+        // 先落盘再发请求，避免中途取消或杀进程丢失进度
+        local.pendingProgress = batch
         try {
             api.updateProgress(batch)
             local.pendingProgress = emptyList()
+            DebugLog.kv("sync", "progress_ok", "count" to batch.size, "sec" to progressSec)
+            markPlayed(ep, account)
         } catch (e: Exception) {
-            local.pendingProgress = batch
+            if (e is CancellationException) throw e
+            DebugLog.kv("sync", "progress_err", "sec" to progressSec, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
         }
     }
 
     suspend fun flushPendingProgress() = progressLock.withLock {
+        if (demo) return@withLock
         val pending = local.pendingProgress
         if (pending.isEmpty() || !tokens.isLoggedIn) return@withLock
-        runCatching { api.updateProgress(pending) }.onSuccess { local.pendingProgress = emptyList() }
+        val account = tokens.activeId
+        try {
+            api.updateProgress(pending)
+            local.pendingProgress = emptyList()
+            DebugLog.kv("sync", "flush_ok", "count" to pending.size)
+            pending.lastOrNull()?.let { last ->
+                if (account != null) markPlayed(Episode(last.eid, last.pid, ""), account)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DebugLog.kv("sync", "flush_err", "count" to pending.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+        }
     }
 
     /** 合并服务端进度，用来区分未听 / 在听 / 已听完 */
@@ -266,17 +310,55 @@ class Repository(
     suspend fun editorPicks(key: JsonElement?): Page<Episode> = if (demo) Page(DemoData.editorPicks, null) else api.editorPicks(key)
     suspend fun newEpisodes(): List<Episode> = if (demo) DemoData.episodes else cached("pilot", false) { api.newEpisodesSquare() }
     suspend fun categories(): List<Category> = if (demo) DemoData.categories else cached("cats", false) { api.categories() }
-    /** 「推荐」页的「综合」即发现页的「为你推荐」 */
+    /** 发现页（公共广场）：去掉个性化「为你推荐」，按 榜单 → 编辑精选 → 专题/精选节目 排布，与推荐页零重叠 */
+    suspend fun discoverSquare(force: Boolean): List<DiscoverySection> {
+        val all = discovery(force)
+        val filtered = all.filterNot { it.topCategory.isEmpty() && it.podcasts.isEmpty() && it.title == "为你推荐" }
+        val tops = filtered.filter { it.topCategory.isNotEmpty() }
+        val picks = filtered.filter { it.topCategory.isEmpty() && it.title == "编辑精选" }
+        val rest = filtered.filter { it.topCategory.isEmpty() && it.title != "编辑精选" }
+        return tops + picks + rest
+    }
+
+    /** 推荐页「为你推荐」：首屏凑足至少 9 集（发现流 3 集 + 最多补拉 2 批换一批），走 5 分钟缓存 */
     suspend fun recommend(force: Boolean): List<Episode> =
-        discovery(force).firstOrNull { it.episodes.isNotEmpty() }?.episodes.orEmpty()
+        if (demo) DemoData.allEpisodes().take(12)
+        else cached("recommend:all", force) {
+            val out = LinkedHashMap<String, Episode>()
+            discovery(force).firstOrNull { it.topCategory.isEmpty() && it.title == "为你推荐" && it.episodes.isNotEmpty() }
+                ?.episodes?.forEach { out[it.eid] = it }
+            repeat(2) {
+                if (out.size >= RECOMMEND_TARGET) return@repeat
+                val batch = runCatching { api.refreshRecommend() }.getOrNull().orEmpty()
+                if (batch.isEmpty()) return@repeat
+                batch.forEach { out.putIfAbsent(it.eid, it) }
+            }
+            out.values.toList()
+        }
 
-    /** 「换一批」：只在用户点按钮时调用 */
-    suspend fun refreshRecommend(): List<Episode> = if (demo) DemoData.allEpisodes().shuffled().take(3) else api.refreshRecommend()
+    /** 「换一批 / 加载更多」：每次补拉最多 2 批（6 集），避免只多出 3 张卡留下半行空白 */
+    suspend fun refreshRecommendBatch(): List<Episode> {
+        if (demo) return DemoData.allEpisodes().shuffled().take(6)
+        val out = LinkedHashMap<String, Episode>()
+        repeat(2) {
+            val batch = if (it == 0) api.refreshRecommend() else runCatching { api.refreshRecommend() }.getOrDefault(emptyList())
+            batch.forEach { e -> out.putIfAbsent(e.eid, e) }
+        }
+        return out.values.toList()
+    }
 
-    /** [tab]：RECOMMEND 为你推荐 / HOT 近期热门 */
-    suspend fun categoryEpisodes(id: String, tab: String, force: Boolean = false): List<Episode> =
-        if (demo) DemoData.allEpisodes().let { all -> all.drop(id.hashCode().mod(maxOf(1, all.size - 6))).take(8) }
-        else cached("catEps:$id:$tab", force) { api.categoryEpisodes(id, tab) }
+    /** [tab]：RECOMMEND 为你推荐 / HOT 近期热门 / ALL 全部，支持翻页 */
+    suspend fun categoryEpisodes(id: String, tab: String, key: JsonElement? = null, force: Boolean = false): Page<Episode> =
+        if (demo) {
+            val all = DemoData.allEpisodes()
+            val offset = (id.hashCode() + tab.hashCode()).mod(maxOf(1, all.size))
+            val rotated = all.drop(offset) + all.take(offset)
+            Page(rotated.take(12), null)
+        } else if (key == null) {
+            cached("catEps:$id:$tab", force) { api.categoryEpisodes(id, tab, null) }
+        } else {
+            api.categoryEpisodes(id, tab, key)
+        }
 
     suspend fun categoryTabs(id: String): List<Category> =
         if (demo) listOf(Category("hot", "热门"), Category("new", "最新")) else cached("cattabs:$id", false) { api.categoryTabs(id) }
@@ -353,5 +435,6 @@ class Repository(
         const val CACHE_MS = 5 * 60 * 1000L
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
+        private const val RECOMMEND_TARGET = 9
     }
 }

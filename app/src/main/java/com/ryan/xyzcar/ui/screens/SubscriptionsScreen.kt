@@ -73,6 +73,8 @@ fun <T> AutoLoadGrid(
     h: PagedHolder<T>,
     state: LazyGridState,
     minCell: androidx.compose.ui.unit.Dp,
+    horizontalGap: androidx.compose.ui.unit.Dp = 28.dp,
+    verticalGap: androidx.compose.ui.unit.Dp = 0.dp,
     content: androidx.compose.foundation.lazy.grid.LazyGridScope.() -> Unit,
 ) {
     val nearEnd by remember(state) {
@@ -86,8 +88,9 @@ fun <T> AutoLoadGrid(
     LazyVerticalGrid(
         state = state,
         columns = GridCells.Adaptive(minCell),
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(horizontalGap),
+        verticalArrangement = Arrangement.spacedBy(verticalGap),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
         content()

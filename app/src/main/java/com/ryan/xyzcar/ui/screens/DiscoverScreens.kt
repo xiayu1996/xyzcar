@@ -34,7 +34,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
@@ -57,14 +56,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.Tab
 import com.ryan.xyzcar.ui.components.AutoLoadList
-import com.ryan.xyzcar.ui.components.ColorChip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
@@ -74,16 +71,10 @@ import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SectionTitle
 import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.pressable
-import com.ryan.xyzcar.ui.errorText
-import com.ryan.xyzcar.ui.theme.Chroma
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
-import kotlinx.coroutines.launch
 
-/** 「换一批」追加的推荐（只在点按钮时请求） */
 private class DiscoverExtra {
-    var refreshed by mutableStateOf<List<Episode>>(emptyList())
-    var refreshing by mutableStateOf(false)
     var topTab by mutableStateOf(0)
 }
 
@@ -105,89 +96,66 @@ fun SearchPill(modifier: Modifier = Modifier, onClick: () -> Unit) {
     }
 }
 
+/** 公共广场：榜单、编辑精选、发现专题与精选节目；个性化「为你推荐」与分类选听归属「推荐」页 */
 @Composable
 fun DiscoverScreen(vm: AppViewModel) {
-    val h = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discovery(force) }
+    val h = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discoverSquare(force) }
     val extra = vm.holder("tab:Discover:extra") { DiscoverExtra() }
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    val x = Xyz
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val narrow = maxWidth < Dims.narrow
         Column(Modifier.fillMaxSize()) {
-        ScreenHeader("发现", onBack = null) {
-            if (narrow) RoundIconButton(Icons.Filled.Search, "搜索") { vm.selectTab(Tab.Search) }
-            else SearchPill(Modifier.width(360.dp)) { vm.selectTab(Tab.Search) }
-        }
-        LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
-            item("entries") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item { ColorChip("分类", Chroma(x.accentFill, x.accentBorder, x.accentText), Icons.Filled.GridView) { vm.categoriesOpen = true; vm.selectTab(Tab.Recommend) } }
-                    item { ColorChip("编辑精选", x.peach) { vm.push(Route.EditorPicks) } }
-                    // 「新节目广场」接口 2026-11 起总返回空列表，入口隐藏
-                }
+            ScreenHeader("发现", onBack = null) {
+                RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
+                if (narrow) RoundIconButton(Icons.Filled.Search, "搜索") { vm.selectTab(Tab.Search) }
+                else SearchPill(Modifier.width(360.dp)) { vm.selectTab(Tab.Search) }
             }
-            val sections = h.data
-            val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
-            if (phase < 3) item("state") {
-                Swap(phase, Modifier.animateItem()) { p ->
-                    when (p) {
-                        0 -> SkeletonRows()
-                        1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
-                        else -> EmptyBox("暂时没有推荐内容")
+            LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
+                val sections = h.data
+                val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
+                if (phase < 3) item("state") {
+                    Swap(phase, Modifier.animateItem()) { p ->
+                        when (p) {
+                            0 -> SkeletonRows()
+                            1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
+                            else -> EmptyBox("暂时没有广场内容")
+                        }
                     }
                 }
-            }
-            val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
-            var topsShown = false
-            sections?.forEachIndexed { i, sec ->
-                if (sec.topCategory.isNotEmpty()) {
-                    if (!topsShown && tops.isNotEmpty()) {
-                        topsShown = true
-                        item("tops") {
-                            TopListsBlock(modifier = Modifier.animateItem(), tops = tops, selected = extra.topTab, onSelect = { extra.topTab = it }, playingEid = playingEid, onOpen = actions::open, onPlay = actions::play) { t ->
-                                vm.push(Route.TopListRoute(t.topCategory, t.title))
+                val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
+                var topsShown = false
+                sections?.forEachIndexed { i, sec ->
+                    if (sec.topCategory.isNotEmpty()) {
+                        if (!topsShown && tops.isNotEmpty()) {
+                            topsShown = true
+                            item("tops") {
+                                TopListsBlock(modifier = Modifier.animateItem(), tops = tops, selected = extra.topTab, onSelect = { extra.topTab = it }, playingEid = playingEid, onOpen = actions::open, onPlay = actions::play) { t ->
+                                    vm.push(Route.TopListRoute(t.topCategory, t.title))
+                                }
                             }
                         }
+                        return@forEachIndexed
                     }
-                    return@forEachIndexed
-                }
-                val isRecommend = i == 0 && sec.episodes.isNotEmpty()
-                item("sec-$i-title") { Box(Modifier.animateItem()) {
-                    when {
-                        isRecommend -> SectionTitle(sec.title, if (extra.refreshing) "加载中…" else "换一批") {
-                            if (extra.refreshing) return@SectionTitle
-                            extra.refreshing = true
-                            vm.viewModelScope.launch {
-                                runCatching { vm.repo.refreshRecommend() }
-                                    .onSuccess { if (it.isNotEmpty()) extra.refreshed = (it + extra.refreshed).distinctBy { e -> e.eid }.take(MAX_EXTRA) }
-                                    .onFailure { vm.player.messages.value = errorText(it) }
-                                extra.refreshing = false
-                            }
+                    item("sec-$i-title") {
+                        Box(Modifier.animateItem()) {
+                            if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
+                            else SectionTitle(sec.title)
                         }
-                        sec.title == "编辑精选" -> SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
-                        else -> SectionTitle(sec.title)
                     }
-                } }
-                if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
-                val eps = if (isRecommend) (extra.refreshed + sec.episodes).distinctBy { it.eid } else sec.episodes
-                if (eps.isNotEmpty()) {
-                    item("sec-$i-pager") {
-                        // contentKey 取首集：换一批后分页回到第一列
-                        AnimatedContent(eps, Modifier.animateItem(), contentKey = { it.firstOrNull()?.eid }, transitionSpec = { fadeIn(tween(350)) togetherWith fadeOut(tween(200)) }, label = "recPager") { list ->
-                            EpisodePager(list, playingEid, actions::open, actions::play)
+                    if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
+                    if (sec.episodes.isNotEmpty()) {
+                        item("sec-$i-pager") {
+                            Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
                         }
                     }
                 }
             }
-        }
         }
     }
 }
-
-private const val MAX_EXTRA = 27
 
 @Composable
 internal fun TopListsBlock(

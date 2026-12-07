@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -56,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +79,7 @@ import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.ErrorBox
+import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.card
 import com.ryan.xyzcar.ui.components.pressable
@@ -86,17 +89,19 @@ import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.tintOf
 import kotlinx.coroutines.launch
 
-/** 「综合」不是接口分类，用发现页的「为你推荐」 */
-private val ALL = Category("__all", "综合")
+/** 个性化推荐首页；其余为官方 19 个兴趣分类 */
+private val FOR_YOU = Category("__all", "为你推荐")
 
-/** 2026-11 实测接口的两个子 tab */
-private val SUB_TABS = listOf("RECOMMEND" to "为你推荐", "HOT" to "近期热门")
+private val SUB_TABS = listOf("RECOMMEND" to "为你推荐", "HOT" to "近期热门", "ALL" to "全部")
+private const val MAX_RECOMMEND = 36
 
 private class RecommendState {
-    var selected by mutableStateOf(ALL)
+    var selected by mutableStateOf(FOR_YOU)
     var subTab by mutableStateOf("RECOMMEND")
-    var extra by mutableStateOf<List<Episode>>(emptyList())
+    var prepended by mutableStateOf<List<Episode>>(emptyList())
+    var appended by mutableStateOf<List<Episode>>(emptyList())
     var refreshing by mutableStateOf(false)
+    var loadingMore by mutableStateOf(false)
 }
 
 @Composable
@@ -104,7 +109,7 @@ fun RecommendScreen(vm: AppViewModel) {
     val cats = vm.loadHolder("tab:Recommend:cats") { _ -> vm.repo.categories() }
     val st = vm.holder("tab:Recommend:state") { RecommendState() }
     LaunchedEffect(Unit) { cats.ensureLoaded() }
-    val all = listOf(ALL) + cats.data.orEmpty()
+    val all = listOf(FOR_YOU) + cats.data.orEmpty()
     val x = Xyz
 
     Column(Modifier.fillMaxSize()) {
@@ -149,7 +154,7 @@ fun RecommendScreen(vm: AppViewModel) {
             label = "recommendBody",
             modifier = Modifier.weight(1f),
         ) { (id, sub) ->
-            if (id == ALL.id) AllBody(vm, st) else CategoryBody(vm, st, id, sub)
+            if (id == FOR_YOU.id) ForYouBody(vm, st) else CategoryBody(vm, st, id, sub)
         }
     }
 }
@@ -220,32 +225,87 @@ internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Cat
 }
 
 @Composable
-private fun AllBody(vm: AppViewModel, st: RecommendState) {
+private fun ForYouBody(vm: AppViewModel, st: RecommendState) {
     val h = vm.loadHolder("tab:Recommend:all") { force -> vm.repo.recommend(force) }
     LaunchedEffect(Unit) { h.ensureLoaded() }
-    val list = (st.extra + h.data.orEmpty()).distinctBy { it.eid }
-    CardsBody(vm, list, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) }) {
-        BigButton(if (st.refreshing) "加载中…" else "换一批", tinted = true, icon = Icons.Filled.Refresh, enabled = !st.refreshing) {
-            st.refreshing = true
-            vm.viewModelScope.launch {
-                runCatching { vm.repo.refreshRecommend() }
-                    .onSuccess { st.extra = (it + st.extra).distinctBy { e -> e.eid } }
-                    .onFailure { vm.player.messages.value = errorText(it) }
-                st.refreshing = false
-            }
+    val list = (st.prepended + h.data.orEmpty() + st.appended).distinctBy { it.eid }.take(MAX_RECOMMEND)
+    val x = Xyz
+    fun fetchBatch(prepend: Boolean) {
+        if (st.refreshing || st.loadingMore) return
+        if (prepend) st.refreshing = true else st.loadingMore = true
+        vm.viewModelScope.launch {
+            runCatching { vm.repo.refreshRecommendBatch() }
+                .onSuccess { batch ->
+                    if (batch.isNotEmpty()) {
+                        if (prepend) st.prepended = (batch + st.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                        else st.appended = (st.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                    }
+                }
+                .onFailure { vm.player.messages.value = errorText(it) }
+            st.refreshing = false
+            st.loadingMore = false
         }
     }
+    CardsBody(
+        vm, list, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) },
+        header = {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    if (list.isNotEmpty()) "根据你的收听偏好推荐 · 共 ${list.size} 集" else "根据你的收听偏好推荐",
+                    style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.weight(1f),
+                )
+                BigButton(
+                    if (st.refreshing) "加载中…" else "换一批",
+                    tinted = true, icon = Icons.Filled.Refresh, enabled = !st.refreshing && !st.loadingMore,
+                ) { fetchBatch(prepend = true) }
+            }
+        },
+        footer = if (list.isNotEmpty() && list.size < MAX_RECOMMEND) {
+            {
+                BigButton(
+                    if (st.loadingMore) "加载中…" else "加载更多推荐",
+                    secondary = true, icon = Icons.Filled.Refresh, enabled = !st.loadingMore && !st.refreshing,
+                ) { fetchBatch(prepend = false) }
+            }
+        } else null,
+    )
 }
 
 @Composable
 private fun CategoryBody(vm: AppViewModel, st: RecommendState, id: String, sub: String) {
-    val h = vm.loadHolder("tab:Recommend:cat:$id:$sub") { force -> vm.repo.categoryEpisodes(id, sub, force) }
+    var forceFirst by remember(id, sub) { mutableStateOf(false) }
+    val h = vm.pagedHolder<Episode>("tab:Recommend:cat:$id:$sub", { it.eid }) { key ->
+        vm.repo.categoryEpisodes(id, sub, key, forceFirst).also { forceFirst = false }
+    }
     LaunchedEffect(id, sub) { h.ensureLoaded() }
-    CardsBody(vm, h.data.orEmpty(), h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) }, header = {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val playingEid by vm.player.playingEid.collectAsState()
+    val actions = EpisodeActions(vm)
+    val grid = remember(id, sub) { LazyGridState() }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        ) {
             SUB_TABS.forEach { (k, label) -> Chip(label, selected = sub == k) { st.subTab = k } }
+            Spacer(Modifier.weight(1f))
+            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) {
+                forceFirst = true; h.refresh()
+            }
         }
-    })
+        Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty()), Modifier.weight(1f)) { phase ->
+            when (phase) {
+                0 -> SkeletonRows()
+                1 -> ErrorBox(h.error.orEmpty()) { forceFirst = true; h.refresh() }
+                2 -> EmptyBox("这个分类下暂时没有内容")
+                else -> AutoLoadGrid(h, grid, 440.dp, verticalGap = 20.dp, horizontalGap = 20.dp) {
+                    items(h.items, key = { it.eid }) { ep ->
+                        RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

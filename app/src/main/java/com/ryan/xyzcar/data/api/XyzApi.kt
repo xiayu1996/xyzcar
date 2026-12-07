@@ -337,6 +337,20 @@ class XyzApi(
         exec(Call("POST", "/v1/playback-progress/update", body))
     }
 
+    /** 写入 / 顶置收听历史：仅更新 playback-progress 不会让移动端「收听历史 / 继续听」感知到新播放的单集 */
+    suspend fun markEpisodePlayed(eid: String) {
+        if (eid.isEmpty()) return
+        exec(
+            Call(
+                "POST", "/v1/episode-played/create",
+                buildJsonObject { put("eid", eid) },
+                abtest = "{}",
+                acceptLanguage = "zh-Hans-CN;q=1.0, zh-Hant-TW;q=0.9",
+                extraHeaders = mapOf("X-Online-Host" to "api.xiaoyuzhoufm.com"),
+            ),
+        )
+    }
+
     /** 官方「订阅 → 更新」：订阅节目的新单集，按发布时间倒序 */
     suspend fun inbox(loadMoreKey: JsonElement? = null): Page<Episode> {
         val body = buildJsonObject { put("limit", "20"); if (loadMoreKey != null && loadMoreKey !is JsonNull) put("loadMoreKey", loadMoreKey) }
@@ -415,10 +429,14 @@ class XyzApi(
 
     suspend fun categories(): List<Category> = XyzParser.parseCategories(exec(Call("POST", "/v1/category/list-all", abtest = null)))
 
-    /** tab：RECOMMEND 为你推荐 / HOT 近期热门 / ALL 全部；2026-11 实测一次 10 条，没有 loadMoreKey */
-    suspend fun categoryEpisodes(categoryId: String, tab: String = "RECOMMEND"): List<Episode> {
-        val body = buildJsonObject { put("categoryId", categoryId); put("tab", tab); put("omitSubscribed", false) }
-        return XyzParser.parseCategoryEpisodes(exec(Call("POST", "/v1/category/podcast/list-by-tab", body, abtest = null)))
+    /** tab：RECOMMEND 为你推荐 / HOT 近期热门 / ALL 全部；支持 loadMoreKey 翻页 */
+    suspend fun categoryEpisodes(categoryId: String, tab: String = "RECOMMEND", loadMoreKey: JsonElement? = null): Page<Episode> {
+        val body = buildJsonObject {
+            put("categoryId", categoryId); put("tab", tab); put("omitSubscribed", false)
+            if (loadMoreKey != null && loadMoreKey !is JsonNull) put("loadMoreKey", loadMoreKey)
+        }
+        val r = exec(Call("POST", "/v1/category/podcast/list-by-tab", body, abtest = null))
+        return Page(XyzParser.parseCategoryEpisodes(r), r["loadMoreKey"].nonNull())
     }
 
     /** 签名地址有效期很短，不缓存；CDN 只认小宇宙 App 的 UA（否则 403），只带 UA，不带 token 和设备号 */
