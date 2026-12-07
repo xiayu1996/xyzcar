@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.DirectionsCar
@@ -29,8 +30,15 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import com.ryan.xyzcar.ui.components.PlayerPane
+import com.ryan.xyzcar.ui.components.TranscriptUi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
@@ -125,8 +133,12 @@ class UiSnapshots {
     )
 
     private val noop = PlayerActions({}, {}, {}, {}, {}, {}, {})
-    private val playing = PlayerUi(
-        episode = DemoData.episodes.getOrElse(1) { DemoData.episodes.first() }, isPlaying = true, positionMs = 754_000, durationMs = 4_200_000, speed = 1.25f, connected = true,
+    private val sampleEpisode get() = DemoData.episodes.getOrElse(1) { DemoData.episodes.first() }.let { e ->
+        if (com.ryan.xyzcar.ui.ShownotesParser.chapters(e.shownotes.ifEmpty { e.description }).isNotEmpty()) e
+        else e.copy(shownotes = "<p>00:30 开场与背景介绍</p><p>12:05 核心话题展开</p><p>38:40 深度案例拆解</p><p>58:10 总结与延伸推荐</p><p>${e.description}</p>")
+    }
+    private val playing get() = PlayerUi(
+        episode = sampleEpisode, isPlaying = true, positionMs = 754_000, durationMs = 4_200_000, speed = 1.25f, connected = true,
     )
 
     /** 1920×900 @ 240dpi = 1280×600dp，海豹 08 实车窗口大小 */
@@ -153,19 +165,17 @@ class UiSnapshots {
 
     @Composable
     private fun Discover() {
-        val x = Xyz
-        ScreenHeader("发现", null) { SearchPill(Modifier.width(360.dp)) {} }
-        androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { ColorChip("分类", Chroma(x.accentFill, x.accentBorder, x.accentText)) {} }
-            item { ColorChip("编辑精选", x.peach) {} }
+        ScreenHeader("发现", null) {
+            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true) {}
+            SearchPill(Modifier.width(360.dp)) {}
         }
         androidx.compose.foundation.layout.Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) {
-            SectionTitle("为你推荐", "换一批") {}
-            EpisodePager(eps.take(9), playing.episode?.eid, {}, {})
             val tops = com.ryan.xyzcar.data.TOP_LIST_TITLES.map { (cat, title) ->
                 com.ryan.xyzcar.data.DiscoverySection(title, episodes = DemoData.topLists[cat].orEmpty().ifEmpty { eps }.take(15), topCategory = cat)
             }
             TopListsBlock(tops, 0, {}, playing.episode?.eid, {}, {}) {}
+            SectionTitle("编辑精选", "全部") {}
+            EpisodePager(DemoData.editorPicks.ifEmpty { eps }.take(15), playing.episode?.eid, {}, {})
         }
     }
 
@@ -182,8 +192,9 @@ class UiSnapshots {
                     val tops = com.ryan.xyzcar.data.TOP_LIST_TITLES.map { (cat, title) ->
                         com.ryan.xyzcar.data.DiscoverySection(title, episodes = DemoData.topLists[cat].orEmpty().ifEmpty { eps }.take(15), topCategory = cat)
                     }
-                    TopListsBlock(tops, 0, {}, playing.episode?.eid, {}, {}) {}
+                    TopListsBlock(tops, 1, {}, playing.episode?.eid, {}, {}) {}
                     SectionTitle("编辑精选", "全部") {}
+                    EpisodePager(DemoData.editorPicks.ifEmpty { eps }.take(6), playing.episode?.eid, {}, {})
                 }
             }
         }
@@ -196,15 +207,33 @@ class UiSnapshots {
 
     @Composable
     private fun Recommend() {
-        val cats = listOf(Category("all", "综合")) + DemoData.categories.map { it.copy(name = it.name.substringAfter(' ')) }
-        androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 16.dp)) {
-            items(cats.size) { i -> CategoryChip(cats[i], i == 0) {} }
+        val x = Xyz
+        val cats = listOf(Category("__all", "为你推荐")) + DemoData.categories.map { it.copy(name = it.name.substringAfter(' ')) }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+            androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
+                items(cats.size) { i -> CategoryChip(cats[i], i == 0) {} }
+            }
+            Spacer(Modifier.width(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(18.dp)).background(x.fill).padding(horizontal = 20.dp),
+            ) {
+                Text("全部分类", style = MaterialTheme.typography.labelLarge, color = x.text)
+                Icon(Icons.Filled.KeyboardArrowDown, null, tint = x.text, modifier = Modifier.size(30.dp))
+            }
         }
+        val list = eps.take(9)
         androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
             columns = androidx.compose.foundation.lazy.grid.GridCells.Adaptive(440.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            items(eps.take(4).size) { i -> RecommendCard(eps[i], i == 1, {}, {}) }
+            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("根据你的收听偏好推荐 · 共 ${list.size} 集", style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.weight(1f))
+                    BigButton("换一批", tinted = true, icon = Icons.Filled.Refresh) {}
+                }
+            }
+            items(list.size) { i -> RecommendCard(list[i], i == 1, {}, {}) }
         }
     }
 
@@ -275,11 +304,11 @@ class UiSnapshots {
                 Text("演示账号", style = MaterialTheme.typography.headlineLarge, color = Xyz.text)
                 Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = Xyz.sub)
                 Spacer(Modifier.height(16.dp))
+                MenuRow(Icons.Filled.PersonAdd, "添加账号", "扫码登录另一个小宇宙账号") {}
                 MenuRow(Icons.Filled.History, "收听历史") {}
+                MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") {}
                 MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") {}
-                InfoRow("版本", "v0.0.2")
-                InfoRow("源码地址", "github.com/xiayu1996/xyzcar", link = true) {}
-                InfoRow("许可协议", "PolyForm 非商用 1.0.0")
+                MenuRow(Icons.Filled.SystemUpdate, "检查更新", "当前 ${BuildConfigInfo.VERSION}") {}
             }
             Column(Modifier.weight(1f)) {
                 Text("外观", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(bottom = 14.dp))
@@ -315,9 +344,9 @@ class UiSnapshots {
                     MenuRow(Icons.Filled.History, "收听历史") {}
                     MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") {}
                     MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") {}
-                    MenuRow(Icons.Filled.SystemUpdate, "检查更新", "当前 v0.0.4") {}
+                    MenuRow(Icons.Filled.SystemUpdate, "检查更新", "当前 ${BuildConfigInfo.VERSION}") {}
                     MenuRow(Icons.AutoMirrored.Filled.Logout, "退出登录") {}
-                    InfoRow("版本", "v0.0.4")
+                    InfoRow("版本", BuildConfigInfo.VERSION)
                     InfoRow("源码地址", "github.com/xiayu1996/xyzcar", link = true) {}
                     InfoRow("许可协议", "PolyForm 非商用 1.0.0")
                 }
@@ -357,24 +386,33 @@ class UiSnapshots {
 
     @Test fun playerFull() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing, 15, noop) } }
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, pane = PlayerPane.Cover) } }
     }
 
     @Test fun playerTranscript() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing, 15, noop, transcript = com.ryan.xyzcar.ui.components.TranscriptUi.Ready(DemoData.transcript())) } }
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                FullPlayer(playing, noop, pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
+            }
+        }
+    }
+
+    @Test fun playerNotes() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(positionMs = 2_600_000), noop, pane = PlayerPane.Notes) } }
     }
 
     /** 分屏 1/2 */
     @Test fun playerSplit() {
         paparazzi.unsafeUpdateConfig(config(night = false, widthPx = 960))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing, 15, noop) } }
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing, noop, pane = PlayerPane.Cover) } }
     }
 
     /** 分屏 1/3 */
     @Test fun playerNarrow() {
         paparazzi.unsafeUpdateConfig(config(night = false, widthPx = 630))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing, null, noop) } }
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, pane = PlayerPane.Cover) } }
     }
 
     /** 分屏 1/3 */
@@ -384,7 +422,7 @@ class UiSnapshots {
             Column(Modifier.fillMaxSize()) {
                 Column(Modifier.weight(1f).padding(horizontal = 16.dp)) { ContentScale(SIZE_SCALES[SIZE_DEFAULT]) { Column {
                     ScreenHeader("发现", null) { RoundIconButton(Icons.Filled.Search, "搜索") {} }
-                    SectionTitle("为你推荐")
+                    SectionTitle("最热榜", "完整榜单") {}
                     eps.take(5).forEach { EpisodeRow(it, {}, {}) }
                 } } }
                 MiniPlayer(playing, 3, noop, Modifier.padding(horizontal = 12.dp))

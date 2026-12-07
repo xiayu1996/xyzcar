@@ -41,7 +41,7 @@ adb shell am start -n com.ryan.xyzcar/.MainActivity --ez demo true
 ## 界面截图（不需要模拟器）
 
 ```bash
-./gradlew recordPaparazziDebug   # 输出到 app/src/test/snapshots/images/
+./gradlew recordPaparazziDebug   # 录制到 app/src/test/snapshots/images/ 并自动同步到 docs/screenshots/
 ```
 
 用公开内容快照和本地封面在电脑上渲染主要界面（横屏 / 分屏窄屏、浅色 / 深色、特大字号、全屏播放页），当前效果打开 `docs/screenshots/index.html` 查看。没有快照时自动用合成数据。

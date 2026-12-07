@@ -9,23 +9,24 @@ figure{margin:0;background:var(--card);border-radius:12px;overflow:hidden;box-sh
 img{width:100%;display:block;background:#000}figcaption{padding:10px 14px}figcaption b{display:block}figcaption span{color:var(--muted);font-size:13px}
 @media (max-width:480px){.grid{grid-template-columns:1fr}}
 </style></head><body><main><h1>小宇宙车机版 · 界面截图</h1>
-<p>本地渲染（Paparazzi，不需要模拟器），用真实公开内容和真实封面。车机横屏按 1280×720dp 渲染。这些图是用 App 的同一套组件拼出的页面，不是运行中 App 的截屏；转场动画只能在真机上看。</p>
-<div class="grid"><figure><img src="discoverLight.png" loading="lazy" alt="发现"><figcaption><b>发现</b><span>浅色。搜索条、入口色块（分类 / 编辑精选）、「为你推荐」横向分页，换一批的新内容排在最前</span></figcaption></figure>
-<figure><img src="discoverTopLists.png" loading="lazy" alt="发现 · 榜单"><figcaption><b>发现 · 榜单</b><span>最热 / 锋芒 / 新星在标题处切换，每个榜 15 集横向分页，右侧进完整榜单</span></figcaption></figure>
+<p>本地渲染（Paparazzi，不需要模拟器），用真实公开内容和真实封面。车机横屏按海豹 08 实车窗口 1280×600dp 渲染；运行 <code>./gradlew recordPaparazziDebug</code> 时自动同步到此目录。</p>
+<div class="grid"><figure><img src="discoverLight.png" loading="lazy" alt="发现"><figcaption><b>发现（广场）</b><span>浅色。搜索条、刷新按钮，聚焦公共广场：最热 / 锋芒 / 新星榜单（各 15 集横向分页）与编辑精选</span></figcaption></figure>
+<figure><img src="discoverTopLists.png" loading="lazy" alt="发现 · 榜单切换"><figcaption><b>发现 · 榜单切换</b><span>切到锋芒榜与下方编辑精选，每个榜 15 集横向分页，右侧进完整榜单</span></figcaption></figure>
 <figure><img src="discoverDark.png" loading="lazy" alt="发现 · 深色"><figcaption><b>发现 · 深色</b><span>深色模式；切换外观时颜色渐变过渡</span></figcaption></figure>
-<figure><img src="recommendLight.png" loading="lazy" alt="推荐"><figcaption><b>推荐</b><span>分类胶囊 + 按节目封面取色的单集卡片（分类接口实测可用）</span></figcaption></figure>
+<figure><img src="recommendLight.png" loading="lazy" alt="推荐"><figcaption><b>推荐</b><span>「为你推荐」首屏多卡铺满 + 换一批 / 加载更多，支持 19 个官方分类与分页浏览</span></figcaption></figure>
 <figure><img src="recommendDark.png" loading="lazy" alt="推荐 · 深色"><figcaption><b>推荐 · 深色</b><span>卡片底色随深色模式压暗</span></figcaption></figure>
 <figure><img src="updatesLight.png" loading="lazy" alt="订阅 · 更新"><figcaption><b>订阅 · 更新</b><span>订阅节目的新单集，默认只看「未听 + 在听」；在听显示剩余时间和进度环</span></figcaption></figure>
 <figure><img src="updatesDarkLargest.png" loading="lazy" alt="订阅 · 深色 · 特大"><figcaption><b>订阅 · 深色 · 特大</b><span>显示大小调到「特大」时不裁切</span></figcaption></figure>
 <figure><img src="searchResultsLight.png" loading="lazy" alt="搜索结果"><figcaption><b>搜索结果</b><span>左边相关节目、右边单集，关键词高亮；付费单集置灰</span></figcaption></figure>
-<figure><img src="meLight.png" loading="lazy" alt="我的"><figcaption><b>我的</b><span>账号、收听历史、车机信息、关于；外观三选一、显示大小刻度滑杆</span></figcaption></figure>
-<figure><img src="meFullPage.png" loading="lazy" alt="我的 · 整页"><figcaption><b>我的 · 整页</b><span>左栏账号与菜单，右栏外观、显示大小、车机测试</span></figcaption></figure>
+<figure><img src="meLight.png" loading="lazy" alt="我的"><figcaption><b>我的</b><span>多账号管理、收听历史、播放列表、车机信息、检查更新；外观三选一、显示大小刻度滑杆</span></figcaption></figure>
+<figure><img src="meFullPage.png" loading="lazy" alt="我的 · 整页"><figcaption><b>我的 · 整页</b><span>左栏账号与菜单（动态显示当前版本），右栏外观、显示大小、自动续播与车机测试</span></figcaption></figure>
 <figure><img src="diagnosticsFullPage.png" loading="lazy" alt="车机信息 · 整页"><figcaption><b>车机信息 · 整页</b><span>导出按钮 + 几行摘要；原始数据只进导出的报告</span></figcaption></figure>
-<figure><img src="playerFull.png" loading="lazy" alt="全屏播放页"><figcaption><b>全屏播放页</b><span>点迷你播放条从底部滑出；倍速 · 后退 · 播放 · 前进 · 定时一行，下面固定三个位置：简介 · 播放列表 · 文字稿；进度条可点可拖</span></figcaption></figure>
-<figure><img src="playerTranscript.png" loading="lazy" alt="全屏播放页 · 文字稿"><figcaption><b>全屏播放页 · 文字稿</b><span>文字稿代替封面，当前句高亮，播放时自动滚动；点任意一句跳到那里</span></figcaption></figure>
-<figure><img src="playerSplit.png" loading="lazy" alt="播放页 · 分屏 1/2"><figcaption><b>播放页 · 分屏 1/2</b><span>封面在上、控制在下</span></figcaption></figure>
+<figure><img src="playerFull.png" loading="lazy" alt="全屏播放页"><figcaption><b>全屏播放页</b><span>顶部切换封面 / 文字稿 / 简介；播放键外环平滑映射进度（一圈 = 100%）；底部纯图标操作栏（仅非 1x 显示倍速数值）</span></figcaption></figure>
+<figure><img src="playerTranscript.png" loading="lazy" alt="全屏播放页 · 文字稿"><figcaption><b>全屏播放页 · 文字稿</b><span>左侧淡入小封面，右侧半透明文稿卡片带时间戳、当前句主题色高亮条、字号切换与「回到当前」</span></figcaption></figure>
+<figure><img src="playerNotes.png" loading="lazy" alt="全屏播放页 · 简介与章节"><figcaption><b>全屏播放页 · 简介与章节</b><span>横屏右侧直接查看章节时间戳与单集简介，点击章节即跳，顶部可进完整详情或节目主页</span></figcaption></figure>
+<figure><img src="playerSplit.png" loading="lazy" alt="播放页 · 分屏 1/2"><figcaption><b>播放页 · 分屏 1/2</b><span>封面与控制自适应紧凑排布</span></figcaption></figure>
 <figure><img src="autoNextBanner.png" loading="lazy" alt="自动续播提示条"><figcaption><b>自动续播提示条</b><span>单集剩 15 秒时预告下一集，可点「不要自动播」；自动接上后 10 秒内可「换一集」</span></figcaption></figure>
-<figure><img src="playerNarrow.png" loading="lazy" alt="播放页 · 分屏 1/3"><figcaption><b>播放页 · 分屏 1/3</b><span>放不下五个时只留中间三个，倍速和定时移到下面一行</span></figcaption></figure>
+<figure><img src="playerNarrow.png" loading="lazy" alt="播放页 · 分屏 1/3"><figcaption><b>播放页 · 分屏 1/3</b><span>窄屏下小封面并排标题与紧凑控制胶囊</span></figcaption></figure>
 <figure><img src="narrowSplitLight.png" loading="lazy" alt="分屏 1/3"><figcaption><b>分屏 1/3</b><span>窄屏时改用底部导航</span></figcaption></figure>
 <figure><img src="queueLight.png" loading="lazy" alt="播放列表"><figcaption><b>播放列表</b><span>移到最前 / 移出</span></figcaption></figure>
 <figure><img src="queueLightLargest.png" loading="lazy" alt="播放列表 · 特大"><figcaption><b>播放列表 · 特大</b><span>按钮换到第二行，标题不被挤</span></figcaption></figure>
