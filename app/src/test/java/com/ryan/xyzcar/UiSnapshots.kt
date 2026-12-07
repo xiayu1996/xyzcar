@@ -214,6 +214,8 @@ class UiSnapshots {
                 items(cats.size) { i -> CategoryChip(cats[i], i == 0) {} }
             }
             Spacer(Modifier.width(12.dp))
+            RoundIconButton(Icons.Filled.Refresh, "换一批", plain = true) {}
+            Spacer(Modifier.width(4.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(18.dp)).background(x.fill).padding(horizontal = 20.dp),
@@ -227,12 +229,6 @@ class UiSnapshots {
             columns = androidx.compose.foundation.lazy.grid.GridCells.Adaptive(440.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("根据你的收听偏好推荐 · 共 ${list.size} 集", style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.weight(1f))
-                    BigButton("换一批", tinted = true, icon = Icons.Filled.Refresh) {}
-                }
-            }
             items(list.size) { i -> RecommendCard(list[i], i == 1, {}, {}) }
         }
     }
@@ -386,21 +382,26 @@ class UiSnapshots {
 
     @Test fun playerFull() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, pane = PlayerPane.Cover) } }
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, queue = eps.take(4), pane = PlayerPane.Cover) } }
+    }
+
+    @Test fun playerQueue() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, queue = eps.filter { it.eid != sampleEpisode.eid }.take(5), pane = PlayerPane.Queue) } }
     }
 
     @Test fun playerTranscript() {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot {
             XyzCarTheme(ThemeMode.Light) {
-                FullPlayer(playing, noop, pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
+                FullPlayer(playing, noop, queue = eps.take(4), pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
             }
         }
     }
 
     @Test fun playerNotes() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(positionMs = 2_600_000), noop, pane = PlayerPane.Notes) } }
+        shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(positionMs = 2_600_000), noop, queue = eps.take(4), pane = PlayerPane.Notes) } }
     }
 
     /** 分屏 1/2 */
