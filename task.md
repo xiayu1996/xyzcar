@@ -665,3 +665,15 @@
 - [x] 图标全面去重并统一到顶部切换器：倍速 `Speed`、播放列表 `PlaylistPlay`、简介 `Info`（圆形 i）、文字稿 `Subtitles`（字幕框），各功能轮廓一目了然
 - [x] `recordPaparazziDebug`（自动同步 `docs/screenshots/`）+ `testDebugUnitTest` + `assembleDebug` 全部通过，逐张复查 5 张播放页截图确认无裁切与挤压
 - [ ] 未提交、未打 tag、版本号未改
+
+
+## 2026-12-07 记录 041 · 发布 v0.1.0
+
+用户决定：
+
+- [x] 记录 039–040 的改动提交并以 `v0.1.0` 发版
+
+本次改动：
+
+- [x] 按功能拆分为 4 个提交（全屏播放页与文字稿重构、发现与推荐解耦分页、播放进度与收听历史同步、截图自动同步与文档）
+- [x] 版本号升至 `0.1.0`（`versionCode = 8`），重录 `meFullPage` 截图并跑通 CI 同款单测，推 `main` 与 `v0.1.0` 标签触发 GitHub / Gitee 发布
