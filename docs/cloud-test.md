@@ -12,7 +12,7 @@
 
 ## 用哪个包
 
-上传最新的调试包 **`dist/xyzcar-0.0.1-debug.apk`**，不要传 release 包。
+上传最新的调试包（如 `app/build/outputs/apk/debug/app-debug.apk` 或 `dist/xyzcar-<版本>-debug.apk`），不要传 release 包。
 
 调试包在 Test Lab 设备上会自动进入演示模式（检测系统设置 `firebase.test.lab`）：
 
@@ -38,15 +38,15 @@ release 包没有演示模式，自动测试只会停在登录页。
 
 1. 在 Firebase 控制台左侧菜单进入 **Test Lab**（在「运行」或「DevOps 与互动」分组下）。
 2. 点「运行测试」→「Robo」。
-3. 上传最新调试包（如 `dist/xyzcar-0.0.1-debug.apk`）。
+3. 上传最新调试包（如 `dist/xyzcar-<版本>-debug.apk`）。
 4. 设备选「自定义」，建议选两项（共占 2 次额度）：
 
    | 机型 | 系统 | 方向 | 语言 |
    |---|---|---|---|
-   | 平板虚拟设备（如 Pixel Tablet） | Android 13 或 14 | 横向 | 中文（简体） |
+   | 平板虚拟设备（如 Pixel Tablet / MediumTablet） | Android 13 或 14 | 横向 | 中文（简体） |
    | 同上 | 同上 | 纵向 | 中文（简体） |
 
-   DiLink 6.0 是 Android 12 左右的系统，列表里有 API 31/32 的平板虚拟设备时，优先选它。
+   实车海豹 08 EV（DiLink 150）为 Android 14（API 34），列表里有 API 32–34 的平板虚拟设备时优先选用。
 5. 高级选项里把测试时长设为 5 分钟左右，省额度。
 6. 点「开始测试」，等 5–10 分钟。
 
@@ -56,12 +56,12 @@ release 包没有演示模式，自动测试只会停在登录页。
 
 - **测试问题 / 崩溃**：有没有 `com.ryan.xyzcar` 的 crash 或 ANR。
 - **屏幕截图**：确认横屏和竖屏下这些页面的布局，是否有文字截断或按钮被挤出屏幕：
-  - 发现页、榜单、分类
+  - 发现页（榜单、编辑精选）、推荐页（为你推荐与分类）
+  - 订阅与节目详情
   - 搜索
-  - 历史
-  - 播放队列
+  - 全屏播放页（封面 / 文字稿 / 简介）与播放列表
   - 单集详情
-  - 设置
+  - 我的（外观、显示大小、车机信息）
 - **视频**：看 Robo 的点击路径。
 - **Robo 爬取图**：看哪些页面没被点到。没覆盖到的页面，可以在控制台录一个 Robo 脚本补上。
 
@@ -90,4 +90,4 @@ gcloud config set storage/sliced_object_download_threshold 0
 - 设备：`MediumTablet.arm` API 32，中文，横 + 竖（占 2 次额度）；可用 `TESTLAB_MODEL` / `TESTLAB_API` 覆盖
 - 结果下载到 `.testlab/<时间>/`（已 gitignore）：每台设备的截图、`logcat`、录屏、`sitemap.png`
 - 只跑横屏：`TESTLAB_ORIENTATIONS=landscape`（占 1 次额度）
-- 先按脚本操作再自由探索：`TESTLAB_ROBO_SCRIPT=docs/testlab/update-flow.json`（我的 → 检查更新 → 下载 → 允许安装 → 安装）。验证更新流程时要把调试包的 versionName 临时改低于最新发行版
+- 先按脚本操作再自由探索：`TESTLAB_ROBO_SCRIPT=docs/testlab/diagnostics.json`（我的 → 车机信息 → 保存报告文件 / 手机扫码下载 / 导出媒体中心安装包）

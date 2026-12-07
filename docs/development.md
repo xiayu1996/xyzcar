@@ -27,6 +27,7 @@ adb shell am start -n com.ryan.xyzcar/.MainActivity --ez demo true
 ./scripts/login-check.sh check    # 之后复查：用保存的登录态再跑一遍（不用再扫码）
 ./scripts/login-check.sh show     # 只读：列出发现页各区块、编辑精选、三个榜单的前几条，并检查音频能否访问
 ./scripts/login-check.sh dump     # 只读：导出公开内容快照，给 debug 演示模式和界面截图用
+XYZ_PROBE=<文件> ./scripts/login-check.sh probe  # 只读：按列表探测接口，原始返回存 .logincheck/probe/
 ```
 
 - `check` 每次运行会主动刷新一次 token（用来验证刷新链路），不要频繁跑。
@@ -63,7 +64,7 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 补发某个已有 tag 到 Gitee：Actions → release → Run workflow，填 tag。
 
 ```bash
-git tag v0.0.2 && git push origin v0.0.2
+git tag v<版本> && git push origin v<版本>
 ```
 
 仓库 Secrets：`SIGNING_KEYSTORE_BASE64`、`SIGNING_STORE_PASSWORD`、`SIGNING_KEY_ALIAS`、`SIGNING_KEY_PASSWORD`、`GITEE_TOKEN`（Gitee 私人令牌，`projects` 权限）。

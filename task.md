@@ -677,3 +677,13 @@
 
 - [x] 按功能拆分为 4 个提交（全屏播放页与文字稿重构、发现与推荐解耦分页、播放进度与收听历史同步、截图自动同步与文档）
 - [x] 版本号升至 `0.1.0`（`versionCode = 8`），重录 `meFullPage` 截图并跑通 CI 同款单测，推 `main` 与 `v0.1.0` 标签触发 GitHub / Gitee 发布
+
+
+## 2026-12-07 记录 042 · 清理过期文档并同步项目文档
+
+本次改动：
+
+- [x] 删除已失效的 Test Lab 旧更新流程脚本 `docs/testlab/update-flow.json`（硬编码 `v0.0.2` 及已移除的系统「允许安装」页）
+- [x] 重写 `docs/PRD.md`，移除开发前旧假设（DiLink 6.0、短信登录、旧三栏草图、未勾 M0 清单），同步为 `v0.1.0` 实车规格、当前架构与功能清单
+- [x] 更新 `docs/cloud-test.md`（修正 APK 路径示例、Android 14 目标系统、核查页面清单与 `diagnostics.json` 脚本引用）、`docs/development.md`（补 `probe` 命令与通用 tag 示例）、`README.md`（同步播放键外环进度与纯图标栏描述）、`CLAUDE.md`（移除过期的 `0.0.x` 限制，同步生效于软链 `AGENTS.md`）
+- [x] 仅做文档清理提交，不发版、不打 tag

@@ -17,7 +17,7 @@
 1. 所有切换（页面、Tab、筛选、面板、主题）带顺滑动画。
 2. 能自己验证的先自己验证（只读接口探测、开源项目、网上检索），再找用户讨论。
 3. `task.md` 只追加新记录，不改已有记录。
-4. 车机实测前版本保持 `0.0.x`；versionName 与 versionCode 同步递增，发布只靠推 `v<versionName>` 标签。
+4. versionName 与 versionCode 同步递增，发布只靠推 `v<versionName>` 标签。
 5. 提交遵守 `.claude/rules/git-commit.md`。
 6. 推送 GitHub 前检查私人信息。
 
