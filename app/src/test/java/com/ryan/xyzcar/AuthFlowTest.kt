@@ -39,21 +39,32 @@ class AuthFlowTest {
     }
     private var qrResponses = ArrayDeque<MockResponse>()
 
+    private val recordedBodies = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     @Before fun setUp() {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/v1/subscription/list" ->
-                    if (request.getHeader("x-jike-access-token") == "new-access") MockResponse().setBody("""{"data":[]}""")
-                    else MockResponse().setResponseCode(401).setBody("{}")
-                "/app_auth_tokens.refresh" -> {
-                    refreshCalls.incrementAndGet()
-                    Thread.sleep(100) // 让并发请求真的撞在一起
-                    refreshResponse()
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                recordedBodies[path] = request.body.readUtf8()
+                return when (path) {
+                    "/v1/subscription/list" ->
+                        if (request.getHeader("x-jike-access-token") == "new-access") MockResponse().setBody("""{"data":[]}""")
+                        else MockResponse().setResponseCode(401).setBody("{}")
+                    "/app_auth_tokens.refresh" -> {
+                        refreshCalls.incrementAndGet()
+                        Thread.sleep(100) // 让并发请求真的撞在一起
+                        refreshResponse()
+                    }
+                    "/v1/auth/qrcode/create" -> MockResponse().setBody("""{"id":"q1","url":"https://h5.example/oauth?qrcode_id=q1"}""")
+                    "/v1/auth/qrcode/login" -> qrResponses.removeFirstOrNull() ?: MockResponse().setBody("""{"status":"WAITTING"}""")
+                    "/v1/playback-progress/update" -> MockResponse().setBody("{}")
+                    "/v1/episode-played/create" -> MockResponse().setBody("""{"data":{}}""")
+                    "/v1/category/podcast/list-by-tab" -> MockResponse().setBody(
+                        """{"data":[{"podcast":{"pid":"p1","title":"播客1"},"episode":{"eid":"e1","title":"单集1","duration":900}}],"loadMoreKey":10}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
                 }
-                "/v1/auth/qrcode/create" -> MockResponse().setBody("""{"id":"q1","url":"https://h5.example/oauth?qrcode_id=q1"}""")
-                "/v1/auth/qrcode/login" -> qrResponses.removeFirstOrNull() ?: MockResponse().setBody("""{"status":"WAITTING"}""")
-                else -> MockResponse().setResponseCode(404)
             }
         }
         server.start()
@@ -155,5 +166,30 @@ class AuthFlowTest {
         val a = api(t)
         try { a.pollLoginQr("q1"); fail() } catch (e: ApiException) { assertTrue(e.message!!.contains("服务繁忙")) }
         assertEquals(XyzApi.QrState.EXPIRED, a.pollLoginQr("q1"))
+    }
+
+    @Test fun syncProgressAndPlayedHistoryPayloads() = runBlocking {
+        val t = MemTokens().apply { accessToken = "new-access" }
+        val a = api(t)
+        a.updateProgress(listOf(com.ryan.xyzcar.data.PendingProgress("e42", "p9", 615, "2026-12-07T05:00:00.000Z")))
+        a.markEpisodePlayed("e42")
+        val progBody = recordedBodies["/v1/playback-progress/update"].orEmpty()
+        assertTrue(progBody.contains("\"eid\":\"e42\""))
+        assertTrue(progBody.contains("\"pid\":\"p9\""))
+        assertTrue(progBody.contains("\"progress\":615"))
+        assertTrue(progBody.contains("\"playedAt\":\"2026-12-07T05:00:00.000Z\""))
+        val histBody = recordedBodies["/v1/episode-played/create"].orEmpty()
+        assertTrue(histBody.contains("\"eid\":\"e42\""))
+    }
+
+    @Test fun categoryEpisodesSupportsPagination() = runBlocking {
+        val t = MemTokens().apply { accessToken = "new-access" }
+        val a = api(t)
+        val page = a.categoryEpisodes("cat1", "ALL", kotlinx.serialization.json.JsonPrimitive(10))
+        assertEquals(listOf("e1"), page.items.map { it.eid })
+        assertEquals("10", page.loadMoreKey?.toString())
+        val reqBody = recordedBodies["/v1/category/podcast/list-by-tab"].orEmpty()
+        assertTrue(reqBody.contains("\"loadMoreKey\":10"))
+        assertTrue(reqBody.contains("\"tab\":\"ALL\""))
     }
 }

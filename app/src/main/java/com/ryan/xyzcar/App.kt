@@ -29,6 +29,8 @@ class App : Application(), ImageLoaderFactory {
     lateinit var api: XyzApi
     lateinit var repo: Repository
     lateinit var updater: Updater
+    /** 存活于整个应用进程，用于服务销毁时完成最后一次进度上报 */
+    val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()

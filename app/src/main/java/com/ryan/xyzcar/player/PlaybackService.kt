@@ -39,8 +39,12 @@ class PlaybackService : MediaSessionService() {
     private lateinit var exo: ExoPlayer
     private val scope = MainScope()
     private var tickJob: Job? = null
+    private var seekReportJob: Job? = null
     private var lastReportAt = 0L
     private var lastSaveAt = 0L
+    /** 追踪当前正在播放的单集与位置：切集时 exo.currentMediaItem 已是新单集，靠它把上一集最后进度报出去 */
+    private var trackedEpisode: Episode? = null
+    private var trackedPositionMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -81,6 +85,8 @@ class PlaybackService : MediaSessionService() {
 
         // 启动即恢复上次的单集（不自动播放），车机媒体卡片能立刻显示
         app.local.lastPlayed?.let { last ->
+            trackedEpisode = last.episode
+            trackedPositionMs = last.positionMs
             exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
             exo.prepare()
         }
@@ -91,10 +97,13 @@ class PlaybackService : MediaSessionService() {
     /** 先在旧账号名下存续播点；上报最多等 5 秒，失败留在旧账号的待补发里 */
     suspend fun detachAccount() {
         val app = App.instance
-        val ep = currentEpisode()
-        val pos = exo.currentPosition.coerceAtLeast(0)
+        val ep = currentEpisode() ?: trackedEpisode
+        val pos = if (currentEpisode() != null) exo.currentPosition.coerceAtLeast(0) else trackedPositionMs
         val account = app.tokens.activeId
         if (ep != null) app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
+        seekReportJob?.cancel()
+        trackedEpisode = null
+        trackedPositionMs = 0L
         exo.pause()
         exo.clearMediaItems() // 之后的播放回调拿不到单集，不会再记到任何账号
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
@@ -103,6 +112,8 @@ class PlaybackService : MediaSessionService() {
 
     fun attachAccount() {
         App.instance.local.lastPlayed?.let { last ->
+            trackedEpisode = last.episode
+            trackedPositionMs = last.positionMs
             exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
             exo.prepare()
         }
@@ -112,13 +123,13 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        saveAndReport(force = true)
+        flushOnExit()
         if (!exo.playWhenReady || exo.mediaItemCount == 0) stopSelf()
     }
 
     override fun onDestroy() {
         if (current === this) current = null
-        saveAndReport(force = true)
+        flushOnExit()
         session?.run {
             player.release()
             release()
@@ -126,6 +137,20 @@ class PlaybackService : MediaSessionService() {
         session = null
         scope.cancel()
         super.onDestroy()
+    }
+
+    /** 服务销毁 / 划掉任务时先同步落盘，再用进程级协程上报，避免被 scope.cancel() 打断 */
+    private fun flushOnExit() {
+        if (!::exo.isInitialized) return
+        val ep = currentEpisode() ?: trackedEpisode ?: return
+        val pos = (if (currentEpisode() != null) exo.currentPosition else trackedPositionMs).coerceAtLeast(0)
+        val app = App.instance
+        app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
+        if (pos <= 0) return
+        val sec = (pos / 1000).toInt()
+        val account = app.tokens.activeId
+        app.repo.stagePendingProgress(ep, sec, account)
+        app.ioScope.launch { runCatching { app.repo.reportProgress(ep, sec, account) } }
     }
 
     private val listener = object : Player.Listener {
@@ -138,6 +163,14 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             if (isPlaying) {
+                currentEpisode()?.let { ep ->
+                    val app = App.instance
+                    val account = app.tokens.activeId
+                    trackedEpisode = ep
+                    trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
+                    // 开始出声立即写收听历史，确保移动端「收听历史 / 继续听」能感知到
+                    scope.launch { runCatching { app.repo.markPlayed(ep, account) } }
+                }
                 tickJob = scope.launch {
                     while (isActive) {
                         delay(1_000)
@@ -154,7 +187,7 @@ class PlaybackService : MediaSessionService() {
                 val ep = currentEpisode() ?: return
                 val dur = (exo.duration.takeIf { it > 0 } ?: (ep.durationSec * 1000L)) / 1000
                 val account = App.instance.tokens.activeId
-                scope.launch { runCatching { App.instance.repo.reportProgress(ep, dur.toInt(), account) } }
+                App.instance.ioScope.launch { runCatching { App.instance.repo.reportProgress(ep, dur.toInt(), account) } }
                 // 恢复到「已播完」位置也会触发 ENDED：只有一直在播时才接着播，避免自己出声
                 if (!exo.playWhenReady) return
                 if (App.instance.local.queue.isNotEmpty()) playNextInQueue() else continueAfter(ep)
@@ -165,7 +198,33 @@ class PlaybackService : MediaSessionService() {
             App.instance.local.speed = params.speed
         }
 
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+            val ep = currentEpisode() ?: return
+            val pos = newPosition.positionMs.coerceAtLeast(0)
+            trackedEpisode = ep
+            trackedPositionMs = pos
+            // 暂停或播放中拖动进度条 / 快进快退：防抖 1.5 秒后立即同步给服务端
+            seekReportJob?.cancel()
+            seekReportJob = scope.launch {
+                delay(1_500)
+                saveAndReport(force = true)
+            }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val next = mediaItem?.let { episodeOf(it) }
+            val prev = trackedEpisode
+            val prevPos = trackedPositionMs
+            if (prev != null && prev.eid != next?.eid && prevPos > 0) {
+                val app = App.instance
+                val account = app.tokens.activeId
+                val sec = (prevPos / 1000).toInt()
+                app.repo.stagePendingProgress(prev, sec, account)
+                app.ioScope.launch { runCatching { app.repo.reportProgress(prev, sec, account) } }
+            }
+            trackedEpisode = next
+            trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
             lastSaveAt = 0
             saveAndReport(force = false)
         }
@@ -218,7 +277,7 @@ class PlaybackService : MediaSessionService() {
             val pick = plan?.let { com.ryan.xyzcar.data.NextPicker.Pick(it.next, it.reason) }
                 ?: kotlinx.coroutines.withTimeoutOrNull(10_000) { runCatching { app.repo.pickNext(ep, emptySet()) }.getOrNull() }
                 ?: return@launch
-            // 期间切了账号、点了别的、暂停或定时关闭到点，都不接着播
+            // 期间切了账号、点了别的或暂停，都不接着播
             if (app.tokens.activeId != account || exo.playbackState != Player.STATE_ENDED || !exo.playWhenReady) return@launch
             playAuto(pick, setOf(ep.eid), ep)
         }
@@ -262,6 +321,8 @@ class PlaybackService : MediaSessionService() {
         if (!::exo.isInitialized) return
         val ep = currentEpisode() ?: return
         val pos = exo.currentPosition.coerceAtLeast(0)
+        trackedEpisode = ep
+        trackedPositionMs = pos
         val now = System.currentTimeMillis()
         val app = App.instance
         if (force || now - lastSaveAt >= 5_000) {
@@ -272,7 +333,7 @@ class PlaybackService : MediaSessionService() {
         if (pos > 0 && (force || now - lastReportAt >= REPORT_INTERVAL_MS)) {
             lastReportAt = now
             val account = app.tokens.activeId
-            scope.launch { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
+            app.ioScope.launch { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
         }
     }
 
