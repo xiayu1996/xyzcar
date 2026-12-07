@@ -52,31 +52,6 @@ class PlayerConnection(private val context: Context) {
     val currentEid: StateFlow<String?> = _state.map { it.episode?.eid }
         .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, _state.value.episode?.eid)
 
-    /** elapsedRealtime 毫秒，null 表示没开 */
-    val sleepEndsAt = MutableStateFlow<Long?>(null)
-    private var sleepJob: kotlinx.coroutines.Job? = null
-
-    fun cycleSleep() {
-        val left = sleepEndsAt.value?.let { (it - android.os.SystemClock.elapsedRealtime()) / 60_000 }
-        val next = when {
-            left == null -> 15
-            left < 15 -> 30
-            left < 30 -> 60
-            else -> null
-        }
-        sleepJob?.cancel()
-        if (next == null) { sleepEndsAt.value = null; messages.value = "已关闭定时"; return }
-        val end = android.os.SystemClock.elapsedRealtime() + next * 60_000L
-        sleepEndsAt.value = end
-        messages.value = "$next 分钟后暂停播放"
-        sleepJob = scope.launch {
-            delay(next * 60_000L)
-            controller?.pause()
-            sleepEndsAt.value = null
-            refresh()
-        }
-    }
-
     val messages = MutableStateFlow<String?>(null)
 
     init {
@@ -150,7 +125,6 @@ class PlayerConnection(private val context: Context) {
         _state.value = app.local.lastPlayed?.let {
             PlayerUi(episode = it.episode, positionMs = it.positionMs, durationMs = it.episode.durationSec * 1000L, speed = app.local.speed, connected = controller != null)
         } ?: PlayerUi(speed = app.local.speed, connected = controller != null)
-        sleepJob?.cancel(); sleepEndsAt.value = null
         scope.launch { delay(300); refresh(); syncWithServer() }
     }
 

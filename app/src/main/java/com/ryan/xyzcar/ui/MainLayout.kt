@@ -1,5 +1,6 @@
 package com.ryan.xyzcar.ui
 
+import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptUi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -85,7 +86,6 @@ fun Tab.icon(selected: Boolean): ImageVector = when (this) {
 @Composable
 fun MainLayout(vm: AppViewModel) {
     val ps by vm.player.state.collectAsState()
-    val sleepEnd by vm.player.sleepEndsAt.collectAsState()
     val queueSize = remember(ps.episode?.eid, vm.queueVersion) { vm.repo.queue.size }
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
@@ -106,11 +106,14 @@ fun MainLayout(vm: AppViewModel) {
             seekTo = vm.player::seekTo,
             cycleSpeed = vm.player::cycleSpeed,
             openEpisode = { vm.player.state.value.episode?.let { vm.playerExpanded = false; vm.push(Route.EpisodeDetail(it)) } },
+            openPodcast = { vm.player.state.value.episode?.pid?.takeIf { it.isNotEmpty() }?.let { vm.openPodcast(it) } },
             openQueue = { vm.playerExpanded = false; vm.push(Route.Queue) },
             expand = { vm.playerExpanded = true },
             collapse = { vm.playerExpanded = false },
-            cycleSleep = vm.player::cycleSleep,
             toggleTranscript = vm::toggleTranscript,
+            selectPane = vm::selectPlayerPane,
+            cycleTranscriptSize = vm::cycleTranscriptSize,
+            retryTranscript = vm::retryTranscript,
         )
     }
     // 旋转、分屏改宽度时内容区整体搬家，不丢状态、不重放转场
@@ -151,22 +154,34 @@ fun MainLayout(vm: AppViewModel) {
             enter = slideInVertically(tween(420, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(300)),
             exit = slideOutVertically(tween(360, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(300)),
         ) {
-            // 暂停时播放状态不刷新，剩余分钟自己每 10 秒算一次
-            val left by androidx.compose.runtime.produceState<Int?>(null, sleepEnd) {
-                while (true) {
-                    value = sleepEnd?.let { ((it - android.os.SystemClock.elapsedRealtime()) / 60_000L + 1).toInt().coerceAtLeast(1) }
-                    if (sleepEnd == null) break
-                    kotlinx.coroutines.delay(10_000)
-                }
-            }
             Box(Modifier.fillMaxSize()) {
-                val trEid = ps.episode?.eid
-                val transcript by androidx.compose.runtime.produceState<TranscriptUi?>(null, vm.transcriptOn, trEid) {
-                    if (!vm.transcriptOn || trEid == null) { value = null; return@produceState }
+                val curEp = ps.episode
+                val trEid = curEp?.eid
+                // 补齐完整 shownotes 用于章节刻度与右侧简介面板（走 5 分钟缓存，不重复请求）
+                val fullEp by androidx.compose.runtime.produceState(curEp, trEid) {
+                    value = curEp
+                    if (trEid != null && curEp.shownotes.isEmpty()) {
+                        runCatching { vm.repo.episode(trEid) }.onSuccess { full ->
+                            if (full.eid == trEid) value = full.copy(
+                                podcastTitle = full.podcastTitle.ifEmpty { curEp.podcastTitle },
+                                coverUrl = full.coverUrl.ifEmpty { curEp.coverUrl },
+                                color = full.color ?: curEp.color,
+                            )
+                        }
+                    }
+                }
+                val transcript by androidx.compose.runtime.produceState<TranscriptUi?>(null, vm.playerPane, trEid, vm.transcriptRetry) {
+                    if (vm.playerPane != PlayerPane.Transcript || trEid == null) { value = null; return@produceState }
                     value = TranscriptUi.Loading
                     value = vm.loadTranscript(trEid)
                 }
-                FullPlayer(ps, left, actions, transcript = transcript)
+                FullPlayer(
+                    state = if (fullEp != null && fullEp?.eid == curEp?.eid) ps.copy(episode = fullEp) else ps,
+                    a = actions,
+                    pane = vm.playerPane,
+                    transcript = transcript,
+                    transcriptSize = vm.transcriptSize,
+                )
                 AutoNextBanner(
                     ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
                     // 让开左上角的「收起」按钮（播放页左右边距 32 + 按钮 72）

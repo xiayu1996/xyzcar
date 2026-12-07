@@ -226,18 +226,47 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** 全屏播放页不进路由栈，返回键先关它 */
     var playerExpanded by mutableStateOf(false)
 
-    var transcriptOn by mutableStateOf(app.local.transcriptOn)
+    var playerPane by mutableStateOf(
+        if (app.local.transcriptOn) com.ryan.xyzcar.ui.components.PlayerPane.Transcript
+        else com.ryan.xyzcar.ui.components.PlayerPane.Cover,
+    )
         private set
-    fun toggleTranscript() { transcriptOn = !transcriptOn; app.local.transcriptOn = transcriptOn }
+
+    fun selectPlayerPane(pane: com.ryan.xyzcar.ui.components.PlayerPane) {
+        playerPane = pane
+        if (pane != com.ryan.xyzcar.ui.components.PlayerPane.Notes) {
+            app.local.transcriptOn = pane == com.ryan.xyzcar.ui.components.PlayerPane.Transcript
+        }
+    }
+
+    fun toggleTranscript() = selectPlayerPane(
+        if (playerPane == com.ryan.xyzcar.ui.components.PlayerPane.Transcript) com.ryan.xyzcar.ui.components.PlayerPane.Cover
+        else com.ryan.xyzcar.ui.components.PlayerPane.Transcript,
+    )
+
+    var transcriptSize by mutableStateOf(app.local.transcriptSize)
+        private set
+    fun cycleTranscriptSize() {
+        transcriptSize = (transcriptSize + 1) % 3
+        app.local.transcriptSize = transcriptSize
+    }
+
+    var transcriptRetry by mutableStateOf(0)
+        private set
+    fun retryTranscript() { transcriptRetry++ }
 
     suspend fun loadTranscript(eid: String): com.ryan.xyzcar.ui.components.TranscriptUi = try {
         val lines = repo.transcript(eid)
-        if (lines.isEmpty()) com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集没有文字稿")
+        if (lines.isEmpty()) com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集没有文字稿", retryable = false)
         else com.ryan.xyzcar.ui.components.TranscriptUi.Ready(lines)
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         if (e is AuthExpiredException) onAuthExpired()
-        com.ryan.xyzcar.ui.components.TranscriptUi.None(if (e is com.ryan.xyzcar.data.api.ApiException) "这一集暂时没有文字稿" else errorText(e))
+        val apiErr = e is com.ryan.xyzcar.data.api.ApiException
+        com.ryan.xyzcar.ui.components.TranscriptUi.None(
+            if (apiErr) "这一集暂时没有文字稿" else errorText(e),
+            retryable = !apiErr,
+        )
     }
 
     /** 「发现」页的「分类」入口也会打开它 */

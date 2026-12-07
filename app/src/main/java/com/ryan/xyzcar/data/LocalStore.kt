@@ -99,6 +99,11 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getBoolean("transcript_on", false)
         set(v) = prefs.edit().putBoolean("transcript_on", v).apply()
 
+    /** 文字稿字号：0 紧凑 / 1 标准 / 2 放大 */
+    var transcriptSize: Int
+        get() = prefs.getInt("transcript_size", 1).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("transcript_size", v.coerceIn(0, 2)).apply()
+
     /** 失败后隔一小时再试，不在每次回到前台时都重试 */
     var lastUpdateFailure: Long
         get() = prefs.getLong("last_update_failure", 0L)

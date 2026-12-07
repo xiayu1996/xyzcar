@@ -136,6 +136,17 @@ class ParsingTest {
         assertEquals(listOf(30, 725, 3723), ts.map { it.seconds })
     }
 
+    @Test
+    fun shownotesChaptersAndCurrent() {
+        val html = "<p>本期聊聊车机体验</p><p>00:30 - 开场引入</p><p>12:05：核心设计</p><p>1:02:03 结尾总结</p><p>12:05 重复时间戳忽略</p>"
+        val chs = ShownotesParser.chapters(html)
+        assertEquals(listOf(30 to "开场引入", 725 to "核心设计", 3723 to "结尾总结"), chs.map { it.seconds to it.label })
+        assertEquals(-1, ShownotesParser.currentChapter(chs, 10_000))
+        assertEquals(0, ShownotesParser.currentChapter(chs, 30_000))
+        assertEquals(1, ShownotesParser.currentChapter(chs, 800_000))
+        assertEquals(2, ShownotesParser.currentChapter(chs, 4_000_000))
+    }
+
     // 以下样例结构照 2026-11 实测，内容是编的
 
     @Test
