@@ -7,15 +7,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.ui.AppViewModel
+import com.ryan.xyzcar.ui.CarDisplayScale
 import com.ryan.xyzcar.ui.MainLayout
 import com.ryan.xyzcar.ui.screens.LoginScreen
 import com.ryan.xyzcar.ui.theme.XyzCarTheme
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
+    private var configEpoch by mutableIntStateOf(0)
 
     override fun onStart() {
         super.onStart()
@@ -35,11 +40,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        configEpoch++
         DebugLog.log("window", "multi_window_changed ${CarLab.window(this)}")
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        configEpoch++
         DebugLog.log("window", "config_changed ${CarLab.window(this)}")
     }
 
@@ -52,14 +59,16 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         setContent {
-            XyzCarTheme(vm.themeMode) {
-                // 根节点用 Surface，保证深色模式下默认文字是浅色
-                androidx.compose.material3.Surface(
-                    color = androidx.compose.material3.MaterialTheme.colorScheme.background,
-                    contentColor = androidx.compose.material3.MaterialTheme.colorScheme.onBackground,
-                ) {
-                    androidx.compose.animation.Crossfade(vm.loggedIn, animationSpec = androidx.compose.animation.core.tween(300), label = "auth") { inApp ->
-                        if (inApp) MainLayout(vm) else LoginScreen(vm)
+            CarDisplayScale(vm.chromeScale, configEpoch) {
+                XyzCarTheme(vm.themeMode) {
+                    // 根节点用 Surface，保证深色模式下默认文字是浅色
+                    androidx.compose.material3.Surface(
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.background,
+                        contentColor = androidx.compose.material3.MaterialTheme.colorScheme.onBackground,
+                    ) {
+                        androidx.compose.animation.Crossfade(vm.loggedIn, animationSpec = androidx.compose.animation.core.tween(300), label = "auth") { inApp ->
+                            if (inApp) MainLayout(vm) else LoginScreen(vm)
+                        }
                     }
                 }
             }

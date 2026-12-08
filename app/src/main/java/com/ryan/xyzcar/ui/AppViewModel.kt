@@ -147,10 +147,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     fun bumpQueue() { queueVersion++ }
 
-    /** 5 档，只缩放内容区 */
+    /** 5 档显示大小：全局联动，内容区与外框按比例协同缩放 */
     var sizeLevel by mutableStateOf(app.local.sizeLevel)
         private set
-    val uiScale: Float get() = com.ryan.xyzcar.data.SIZE_SCALES[sizeLevel]
+    val chromeScale: Float get() = com.ryan.xyzcar.data.CHROME_SCALES[sizeLevel]
+    val uiScale: Float get() = com.ryan.xyzcar.data.SIZE_SCALES[sizeLevel] / chromeScale
     fun updateSize(level: Int) { sizeLevel = level; app.local.sizeLevel = level }
 
     var themeMode by mutableStateOf(com.ryan.xyzcar.ui.theme.ThemeMode.of(app.local.themeMode))

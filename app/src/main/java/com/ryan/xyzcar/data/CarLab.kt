@@ -15,13 +15,13 @@ object CarLab {
     private val VOLATILE = Regex("getScreenAreaInfoForMulti|getLockActivityForMulti|getAppAreaIdForMulti")
 
     fun snapshot(ctx: Context, version: String): List<Pair<String, String>> {
-        val dm = ctx.resources.displayMetrics
+        val info = com.ryan.xyzcar.ui.readDisplayInfo(ctx)
         val env = listOf(
             "env.app" to version,
             "env.android" to "${Build.VERSION.RELEASE}/${Build.VERSION.SDK_INT}",
             "env.build" to Build.DISPLAY,
             "env.model" to "${Build.MANUFACTURER} ${Build.MODEL}",
-            "env.display" to "${dm.widthPixels}x${dm.heightPixels}px density=${dm.density}",
+            "env.display" to "full=${info.displayWidthPx}x${info.displayHeightPx}px win=${info.windowWidthPx}x${info.windowHeightPx}px density=${info.systemDensity} auto=${"%.2f".format(Locale.US, info.autoDensity)} font=${info.fontScale} dpi=${info.xdpi.toInt()}x${info.ydpi.toInt()}",
             "env.prop.ro.byd.ui.splitscreen" to sysProp("ro.byd.ui.splitscreen"),
             "env.prop.ro.build.ui_platformized" to sysProp("ro.build.ui_platformized"),
             "env.launcher.label" to launcherLabels(ctx),

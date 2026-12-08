@@ -12,8 +12,13 @@ data class LastPlayed(val episode: Episode, val positionMs: Long, val speed: Flo
 @Serializable
 data class PendingProgress(val eid: String, val pid: String, val progressSec: Int, val playedAt: String)
 
-/** 只缩放内容区（导航、迷你播放条、全屏播放页不缩放）；车机实测 1.0 卡片太大，「标准」取 0.8 */
-val SIZE_SCALES = listOf(0.68f, 0.74f, 0.8f, 0.9f, 1.0f)
+/**
+ * 5 档显示大小：以海豹 08 当前默认观感为「标准」（索引 2），支持向下紧凑与向上放大。
+ * - [CHROME_SCALES] 作用于全局（导航栏、迷你播放条、全屏播放页、登录页、弹窗）
+ * - [SIZE_SCALES] 为内容区相对整屏基准的总倍率（内容区默认 0.80×，放大时文字图标同步变大）
+ */
+val CHROME_SCALES = listOf(0.86f, 0.93f, 1.00f, 1.10f, 1.22f)
+val SIZE_SCALES = listOf(0.68f, 0.74f, 0.80f, 0.94f, 1.10f)
 val SIZE_LABELS = listOf("较小", "小", "标准", "大", "特大")
 const val SIZE_DEFAULT = 2
 

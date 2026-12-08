@@ -14,6 +14,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.text.HtmlCompat
 import com.ryan.xyzcar.data.Episode
@@ -25,16 +27,18 @@ fun ShownotesView(vm: AppViewModel, ep: Episode, modifier: Modifier = Modifier) 
     val text = remember(ep.eid, ep.shownotes, ep.description) { buildShownotes(vm, ep) }
     val fg = MaterialTheme.colorScheme.onSurface.toArgb()
     val link = MaterialTheme.colorScheme.primary.toArgb()
+    // AndroidView 不读取 Compose 的 LocalDensity，必须手动换算成像素以跟随自动适配与显示大小
+    val textSizePx = with(LocalDensity.current) { 24.sp.toPx() }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                 setLineSpacing(0f, 1.35f)
                 movementMethod = LinkMovementMethod.getInstance()
             }
         },
         update = { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             tv.setTextColor(fg)
             tv.setLinkTextColor(link)
             tv.text = text
