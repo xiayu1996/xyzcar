@@ -751,3 +751,29 @@
 
 - [x] 按功能拆分为 3 个提交（右侧待播列表面板与氛围光晕 / 按钮微动效 / 默认文字稿、全应用冗余文案清理、新增 `playerQueue` 与全套截图同步）
 - [x] 版本号升至 `0.1.1`（`versionCode = 9`），重录含版本号截图并跑通全量单测与 Release Kotlin 编译，推 `main` 与 `v0.1.1` 标签触发 GitHub / Gitee 发布
+
+
+## 2026-12-08 记录 047 · 多车型分辨率自动密度适配与全局响应式布局改造
+
+起因：GitHub Issue #3（3K 车机即使拉到特大档字号和图标仍偏小）及小鹏 P7 实车分屏截图（`2400×1200 @ 160dpi` 导致字号缩水且分屏强排双列）指向共性问题：不同车机固件 `densityDpi` 差异极大，且原「显示大小」只缩内容区、上限锁死 `1.0f`，加上部分组件存在绝对宽度硬编码。
+
+本次改动：
+
+- [x] 根级自动密度归一化（`DisplayScale.kt` + `MainActivity.kt`）：API 30+ 读 `WindowManager.maximumWindowMetrics`、API 26–29 读 `defaultDisplay.getRealSize`，按海豹 08 整屏基准 `1280×720 dp` 自动计算 `min(longPx/1280, shortPx/720)`（钳制 `0.80..4.0`），分屏不缩水、旋转屏恒定、带鱼屏短边保护；同步在 `CarLab.snapshot()` 与「车机信息」页补充整屏分辨率、系统密度与适配密度诊断字段
+- [x] 「显示大小」升级为全局 5 档并支持向上放大（`LocalStore.kt`、`AppViewModel.kt`、`MainLayout.kt`）：标准档与海豹 08 现有一致（外框 `1.00×`、内容区 `0.80×`），5 档外框 `0.86–1.22×` 与内容区 `0.68–1.10×` 协同平滑缩放，不再新增冗余开关
+- [x] 修复绕过 `LocalDensity` 与高频硬编码布局隐患：
+  - `ShownotesView.kt` 改按 `LocalDensity.current` 换算 `COMPLEX_UNIT_PX` 实时同步缩放；`Components.kt` 占位首字按密度换算、`EpisodeRow` 窄宽（`< 460dp`）收紧封面与触控留白
+  - `PlayerPanel.kt`：`FullPlayer` 横屏宽高联合缩放 + 超矮窗（`< 460dp`）紧凑档 + 准方形大窗放宽 `bigCover >= 680dp` + 超宽屏居中 `widthIn(max = 1520.dp)`；`MiniPlayer` 窄宽收紧
+  - 其余屏幕弹性化：`CarLabUi.kt` 扫码弹窗窄屏改竖排、`MeScreen.kt` 两栏比例化与 `TickSlider` 标签防重叠、`LibraryScreens.kt` 搜索两栏比例化、`DiscoverScreens.kt` 搜索框按比例与 `EpisodePager` 兼容超宽 3 列、`RecommendScreen.kt` 卡片窄屏降封面与分类面板可滚动、`PodcastScreen.kt` / `EpisodeScreen.kt` 窄屏头图降档、`LoginScreen.kt` 二维码自适应、`MainLayout.kt` 中等分屏缩窄侧栏与窄底栏适配
+- [x] 新增 `DisplayScaleTest.kt` 覆盖多车型分辨率与档位单调性；`UiSnapshots.kt` 新增 `xpengP7Split`、`car3kUpdates`、`playerFullLargest`、`playerUltrawide`、`playerSquare` 5 张快照并逐张人工复核，全量单测、Paparazzi 录制、Debug 与 Release 编译均通过
+- [ ] 未提交、未发版（待用户实车或审阅确认）
+
+
+## 2026-12-08 记录 048 · Firebase Test Lab 三机型云端回归验证
+
+测试矩阵：`matrix-31m6vx01h8kyf`（3 台设备均 Passed，0 崩溃 / 0 ANR），覆盖昨日上线功能（发现广场与推荐分页、默认文字稿、右侧待播列表、章节简介、氛围背景、按钮形变）与本次多车型密度适配、`ShownotesView` 字号同步：
+
+- [x] `gts8uwifi`（Galaxy Tab S8 Ultra 14.6" 3K 真机，API 33）：`full=2960x1848px density=2.00 → auto=2.31`，单集详情 `ShownotesView` 原生 `TextView` 字号与 Compose 一致，推荐 6 卡首屏、发现榜单、全屏播放页（文字稿 / 待播列表 / 章节简介）与我的两栏均正常
+- [x] `MediumTablet.arm`（2.5K 16:10，API 34）：`full=2560x1600px density=2.00 → auto=2.00`，Android 14 底部任务栏 `safeDrawingPadding()` 避让精准，真实音频播放与文字稿自动跟随正常
+- [x] `AndroidTablet270dpi.arm`（2.22:1 超宽，API 30）：`full=1600x720px density=1.69 → auto=1.00`，成功拦截高 DPI 矮窗撑爆问题，列表与全屏播放页完整无裁切
+- [x] 三方车机 Paparazzi 截图已独立归档至 `docs/screenshots/third-party/`

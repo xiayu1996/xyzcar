@@ -59,9 +59,11 @@ import com.android.resources.ScreenOrientation
 import com.ryan.xyzcar.data.DemoData
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.player.PlayerUi
+import com.ryan.xyzcar.data.CHROME_SCALES
 import com.ryan.xyzcar.data.SIZE_DEFAULT
 import com.ryan.xyzcar.data.SIZE_SCALES
 import com.ryan.xyzcar.ui.BottomNav
+import com.ryan.xyzcar.ui.CarDisplayScale
 import com.ryan.xyzcar.ui.ContentScale
 import com.ryan.xyzcar.ui.NavRail
 import com.ryan.xyzcar.ui.Tab
@@ -150,13 +152,27 @@ class UiSnapshots {
     )
 
     @Composable
-    private fun Landscape(tab: Tab?, scale: Float = SIZE_SCALES[SIZE_DEFAULT], content: @Composable () -> Unit) = androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
-        Row(Modifier.fillMaxSize().background(Xyz.bg)) {
-            NavRail(tab) {}
-            Column(Modifier.weight(1f).fillMaxHeight().padding(end = 24.dp, bottom = 16.dp)) {
-                Column(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, top = 12.dp)) { ContentScale(scale) { Column { content() } } }
-                Spacer(Modifier.height(12.dp))
-                MiniPlayer(playing, 3, noop)
+    private fun Landscape(
+        tab: Tab?,
+        level: Int = SIZE_DEFAULT,
+        displayWidthPx: Int = 1920,
+        displayHeightPx: Int = 1080,
+        content: @Composable () -> Unit,
+    ) {
+        val chrome = CHROME_SCALES[level]
+        val contentRel = SIZE_SCALES[level] / chrome
+        CarDisplayScale(chrome, displayWidthPx = displayWidthPx, displayHeightPx = displayHeightPx) {
+            androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
+                Row(Modifier.fillMaxSize().background(Xyz.bg)) {
+                    NavRail(tab) {}
+                    Column(Modifier.weight(1f).fillMaxHeight().padding(end = 24.dp, bottom = 16.dp)) {
+                        Column(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, top = 12.dp)) {
+                            ContentScale(contentRel) { Column { content() } }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        MiniPlayer(playing, 3, noop)
+                    }
+                }
             }
         }
     }
@@ -269,7 +285,39 @@ class UiSnapshots {
 
     @Test fun updatesDarkLargest() {
         paparazzi.unsafeUpdateConfig(config(night = true))
-        shot { XyzCarTheme(ThemeMode.Dark) { Landscape(Tab.Subscriptions, SIZE_SCALES.last()) { Updates() } } }
+        shot { XyzCarTheme(ThemeMode.Dark) { Landscape(Tab.Subscriptions, SIZE_SCALES.lastIndex) { Updates() } } }
+    }
+
+    /** 小鹏 P7（2400×1200 @ 160dpi）右侧 2/3 分屏窗口（1600×1050）：自动归一化后不再缩成蚂蚁且收成舒适单列 */
+    @Test fun xpengP7Split() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 1600, screenHeight = 1050, xdpi = 160, ydpi = 160,
+                density = ResDensity.MEDIUM, softButtons = false,
+                orientation = ScreenOrientation.LANDSCAPE, nightMode = NightMode.NOTNIGHT,
+            ),
+        )
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                Landscape(Tab.Subscriptions, displayWidthPx = 2400, displayHeightPx = 1200) { Updates() }
+            }
+        }
+    }
+
+    /** 3K 车机（2880×1620 @ 160dpi，窗口 2880×1440）：自动归一化到海豹 08 基准 */
+    @Test fun car3kUpdates() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 2880, screenHeight = 1440, xdpi = 160, ydpi = 160,
+                density = ResDensity.MEDIUM, softButtons = false,
+                orientation = ScreenOrientation.LANDSCAPE, nightMode = NightMode.NOTNIGHT,
+            ),
+        )
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                Landscape(Tab.Subscriptions, displayWidthPx = 2880, displayHeightPx = 1620) { Updates() }
+            }
+        }
     }
 
     @Test fun searchResultsLight() {
@@ -385,6 +433,52 @@ class UiSnapshots {
         shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, queue = eps.take(4), pane = PlayerPane.Cover) } }
     }
 
+    /** 海豹 08「特大」档全屏播放页（1.22× → 1049×492dp）：验证矮横屏缩放无裁切 */
+    @Test fun playerFullLargest() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot {
+            CarDisplayScale(CHROME_SCALES.last(), displayWidthPx = 1920, displayHeightPx = 1080) {
+                XyzCarTheme(ThemeMode.Light) {
+                    FullPlayer(playing, noop, queue = eps.take(4), pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
+                }
+            }
+        }
+    }
+
+    /** 超宽带鱼屏（3840×1080 @ 160dpi，窗口 3840×960）：短边保护 + 最大宽居中 */
+    @Test fun playerUltrawide() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 3840, screenHeight = 960, xdpi = 160, ydpi = 160,
+                density = ResDensity.MEDIUM, softButtons = false,
+                orientation = ScreenOrientation.LANDSCAPE, nightMode = NightMode.NOTNIGHT,
+            ),
+        )
+        shot {
+            CarDisplayScale(CHROME_SCALES[SIZE_DEFAULT], displayWidthPx = 3840, displayHeightPx = 1080) {
+                XyzCarTheme(ThemeMode.Light) {
+                    FullPlayer(playing, noop, queue = eps.take(4), pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
+                }
+            }
+        }
+    }
+
+    /** 准方形大窗（900×780dp）：验证不再误落为矮分屏小窗，可正常显示文字稿 */
+    @Test fun playerSquare() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 1350, screenHeight = 1170, xdpi = 240, ydpi = 240,
+                density = ResDensity.HIGH, softButtons = false,
+                orientation = ScreenOrientation.LANDSCAPE, nightMode = NightMode.NOTNIGHT,
+            ),
+        )
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                FullPlayer(playing, noop, queue = eps.take(4), pane = PlayerPane.Transcript, transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = 1)
+            }
+        }
+    }
+
     @Test fun playerQueue() {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, queue = eps.filter { it.eid != sampleEpisode.eid }.take(5), pane = PlayerPane.Queue) } }
@@ -465,6 +559,6 @@ class UiSnapshots {
     /** 放大到特大时排序按钮换到第二行，标题不被挤 */
     @Test fun queueLightLargest() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { Landscape(null, SIZE_SCALES.last()) { Queue() } } }
+        shot { XyzCarTheme(ThemeMode.Light) { Landscape(null, SIZE_SCALES.lastIndex) { Queue() } } }
     }
 }

@@ -113,16 +113,26 @@ val syncScreenshots by tasks.registering {
     doLast {
         val srcDir = file("src/test/snapshots/images")
         val dstDir = rootProject.file("docs/screenshots")
+        val thirdPartyDir = File(dstDir, "third-party")
         if (!srcDir.isDirectory) return@doLast
         dstDir.mkdirs()
+        thirdPartyDir.mkdirs()
         val prefix = "com.ryan.xyzcar_UiSnapshots_"
-        val kept = mutableSetOf<String>()
+        val thirdPartyFiles = setOf("xpengP7Split.png", "car3kUpdates.png", "playerUltrawide.png", "playerSquare.png")
+        val keptMain = mutableSetOf<String>()
+        val keptThirdParty = mutableSetOf<String>()
         srcDir.listFiles { f -> f.name.startsWith(prefix) && f.name.endsWith(".png") }?.forEach { f ->
             val outName = f.name.removePrefix(prefix)
-            f.copyTo(File(dstDir, outName), overwrite = true)
-            kept += outName
+            if (outName in thirdPartyFiles) {
+                f.copyTo(File(thirdPartyDir, outName), overwrite = true)
+                keptThirdParty += outName
+            } else {
+                f.copyTo(File(dstDir, outName), overwrite = true)
+                keptMain += outName
+            }
         }
-        dstDir.listFiles { f -> f.name.endsWith(".png") && f.name !in kept }?.forEach { it.delete() }
+        dstDir.listFiles { f -> f.isFile && f.name.endsWith(".png") && f.name !in keptMain }?.forEach { it.delete() }
+        thirdPartyDir.listFiles { f -> f.isFile && f.name.endsWith(".png") && f.name !in keptThirdParty }?.forEach { it.delete() }
     }
 }
 tasks.matching { it.name == "recordPaparazziDebug" }.configureEach { finalizedBy(syncScreenshots) }

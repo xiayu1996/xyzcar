@@ -3,7 +3,7 @@
 :root{--bg:#f5f4f2;--fg:#161517;--muted:rgba(60,60,67,.6);--card:#fff}
 @media (prefers-color-scheme:dark){:root{--bg:#0b0b0c;--fg:#f2f2f2;--muted:rgba(235,235,245,.6);--card:#161618}}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,"PingFang SC",sans-serif}
-main{max-width:1400px;margin:0 auto;padding:24px 16px}h1{font-size:24px;margin:0 0 4px}p{color:var(--muted);margin:0 0 20px}
+main{max-width:1400px;margin:0 auto;padding:24px 16px}h1{font-size:24px;margin:0 0 4px}h2{font-size:19px;margin:32px 0 12px}p{color:var(--muted);margin:0 0 20px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:20px}
 figure{margin:0;background:var(--card);border-radius:12px;overflow:hidden;box-shadow:0 5px 40px rgba(0,0,0,.08)}
 img{width:100%;display:block;background:#000}figcaption{padding:10px 14px}figcaption b{display:block}figcaption span{color:var(--muted);font-size:13px}
@@ -16,12 +16,13 @@ img{width:100%;display:block;background:#000}figcaption{padding:10px 14px}figcap
 <figure><img src="recommendLight.png" loading="lazy" alt="推荐"><figcaption><b>推荐</b><span>「为你推荐」首屏多卡铺满 + 换一批 / 加载更多，支持 19 个官方分类与分页浏览</span></figcaption></figure>
 <figure><img src="recommendDark.png" loading="lazy" alt="推荐 · 深色"><figcaption><b>推荐 · 深色</b><span>卡片底色随深色模式压暗</span></figcaption></figure>
 <figure><img src="updatesLight.png" loading="lazy" alt="订阅 · 更新"><figcaption><b>订阅 · 更新</b><span>订阅节目的新单集，默认只看「未听 + 在听」；在听显示剩余时间和进度环</span></figcaption></figure>
-<figure><img src="updatesDarkLargest.png" loading="lazy" alt="订阅 · 深色 · 特大"><figcaption><b>订阅 · 深色 · 特大</b><span>显示大小调到「特大」时不裁切</span></figcaption></figure>
+<figure><img src="updatesDarkLargest.png" loading="lazy" alt="订阅 · 深色 · 特大"><figcaption><b>订阅 · 深色 · 特大</b><span>显示大小调到「特大」时全局联动放大且不裁切</span></figcaption></figure>
 <figure><img src="searchResultsLight.png" loading="lazy" alt="搜索结果"><figcaption><b>搜索结果</b><span>左边相关节目、右边单集，关键词高亮；付费单集置灰</span></figcaption></figure>
 <figure><img src="meLight.png" loading="lazy" alt="我的"><figcaption><b>我的</b><span>多账号管理、收听历史、播放列表、车机信息、检查更新；外观三选一、显示大小刻度滑杆</span></figcaption></figure>
 <figure><img src="meFullPage.png" loading="lazy" alt="我的 · 整页"><figcaption><b>我的 · 整页</b><span>左栏账号与菜单（动态显示当前版本），右栏外观、显示大小、自动续播与车机测试</span></figcaption></figure>
 <figure><img src="diagnosticsFullPage.png" loading="lazy" alt="车机信息 · 整页"><figcaption><b>车机信息 · 整页</b><span>导出按钮 + 几行摘要；原始数据只进导出的报告</span></figcaption></figure>
 <figure><img src="playerFull.png" loading="lazy" alt="全屏播放页"><figcaption><b>全屏播放页</b><span>播放键外环平滑映射进度（一圈 = 100%）；底部居中纯图标操作栏（仅非 1x 显示倍速数值），可一键切换右侧封面 / 列表 / 简介 / 文字稿</span></figcaption></figure>
+<figure><img src="playerFullLargest.png" loading="lazy" alt="全屏播放页 · 特大档"><figcaption><b>全屏播放页 · 特大档</b><span>海豹 08 调到「特大」时自动按宽高联合缩放，底部操作栏完整不裁切</span></figcaption></figure>
 <figure><img src="playerQueue.png" loading="lazy" alt="全屏播放页 · 待播列表"><figcaption><b>全屏播放页 · 待播列表</b><span>右侧玻璃面板直接管理待播队列（点击即播、置顶、移出、清空），无需跳离播放页</span></figcaption></figure>
 <figure><img src="playerTranscript.png" loading="lazy" alt="全屏播放页 · 文字稿"><figcaption><b>全屏播放页 · 文字稿</b><span>左侧淡入小封面，右侧纯净文稿卡片带时间戳、当前句高亮条、字号切换与「回到当前」</span></figcaption></figure>
 <figure><img src="playerNotes.png" loading="lazy" alt="全屏播放页 · 简介与章节"><figcaption><b>全屏播放页 · 简介与章节</b><span>横屏右侧直接查看章节时间戳与单集简介，点击章节即跳，右上角可进完整详情</span></figcaption></figure>
@@ -32,4 +33,9 @@ img{width:100%;display:block;background:#000}figcaption{padding:10px 14px}figcap
 <figure><img src="queueLight.png" loading="lazy" alt="播放列表"><figcaption><b>播放列表</b><span>移到最前 / 移出</span></figcaption></figure>
 <figure><img src="queueLightLargest.png" loading="lazy" alt="播放列表 · 特大"><figcaption><b>播放列表 · 特大</b><span>按钮换到第二行，标题不被挤</span></figcaption></figure>
 <figure><img src="loginLight.png" loading="lazy" alt="登录 · 等待扫码"><figcaption><b>登录 · 等待扫码</b><span>横屏浅色</span></figcaption></figure>
-<figure><img src="loginDarkScannedPortrait.png" loading="lazy" alt="登录 · 已扫码"><figcaption><b>登录 · 已扫码</b><span>竖屏深色</span></figcaption></figure></div></main></body></html>
+<figure><img src="loginDarkScannedPortrait.png" loading="lazy" alt="登录 · 已扫码"><figcaption><b>登录 · 已扫码</b><span>竖屏深色</span></figcaption></figure></div>
+<h2>三方车机分辨率适配（<code>third-party/</code>）</h2>
+<div class="grid"><figure><img src="third-party/xpengP7Split.png" loading="lazy" alt="小鹏 P7 · 2/3 分屏"><figcaption><b>小鹏 P7（2400×1200 @ 160dpi）· 2/3 分屏</b><span>按整屏物理像素自动归一化密度，文字与图标清晰可读且自动收成单列</span></figcaption></figure>
+<figure><img src="third-party/car3kUpdates.png" loading="lazy" alt="3K 车机 · 订阅更新"><figcaption><b>3K 车机（2880×1620 @ 160dpi）</b><span>自动对齐海豹 08 视觉基准，不再出现高分屏字体过小</span></figcaption></figure>
+<figure><img src="third-party/playerUltrawide.png" loading="lazy" alt="全屏播放页 · 超宽带鱼屏"><figcaption><b>超宽带鱼屏（3840×1080 @ 160dpi）</b><span>短边保护 + 最大宽度居中约束，不压扁也不过度拉伸</span></figcaption></figure>
+<figure><img src="third-party/playerSquare.png" loading="lazy" alt="全屏播放页 · 准方形大窗"><figcaption><b>准方形大窗（900×780dp）</b><span>准方形宽分屏不再误判为矮小窗，可正常展开文字稿与待播列表</span></figcaption></figure></div></main></body></html>
