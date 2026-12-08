@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -309,6 +310,7 @@ private fun PlayFab(
     onClick: () -> Unit,
     progress: Float? = null,
     instantProgress: Boolean = false,
+    minTouch: Dp = Dims.touch,
 ) {
     val animatedProgress by animateFloatAsState(
         targetValue = (progress ?: 0f).coerceIn(0f, 1f),
@@ -345,7 +347,7 @@ private fun PlayFab(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(size.coerceAtLeast(Dims.touch))
+            .size(size.coerceAtLeast(minTouch))
             .semantics {
                 val base = if (playing) "暂停" else "播放"
                 contentDescription = if (hasRing) "$base，进度 ${(animatedProgress * 100).toInt()}%" else base
@@ -448,6 +450,10 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
     val accent = MaterialTheme.colorScheme.primary
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = maxWidth >= 760.dp
+        val tight = maxWidth < 400.dp
+        val fabSize = if (tight) 54.dp else 60.dp
+        val coverSize = if (tight) 52.dp else 60.dp
+        val qTouch = if (tight) 58.dp else Dims.touch
         Box(
             Modifier
                 .fillMaxWidth()
@@ -455,15 +461,15 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                 .card(RoundedCornerShape(24.dp), x.card, x.shadow, x.border, 18.dp)
                 .pressable(enabled = ep != null, pressedScale = 0.985f) { a.expand() },
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = if (tight) 6.dp else 10.dp)) {
                 if (wide) SkipButton(false, x.text, 44.dp, ep != null, a.back)
-                PlayFab(state.isPlaying, state.buffering, ep != null, 60.dp, accent, MaterialTheme.colorScheme.onPrimary, a.toggle)
+                PlayFab(state.isPlaying, state.buffering, ep != null, fabSize, accent, MaterialTheme.colorScheme.onPrimary, a.toggle, minTouch = qTouch)
                 if (wide) SkipButton(true, x.text, 44.dp, ep != null, a.forward)
-                Spacer(Modifier.width(if (wide) 14.dp else 10.dp))
+                Spacer(Modifier.width(if (wide) 14.dp else if (tight) 8.dp else 10.dp))
                 AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(300)) + scaleIn(initialScale = 0.9f)) togetherWith fadeOut(tween(200)) }, label = "miniCover") { e ->
-                    Cover(e?.coverUrl.orEmpty(), 60.dp, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = 10.dp)
+                    Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = 10.dp)
                 }
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(if (tight) 10.dp else 14.dp))
                 Column(Modifier.weight(1f)) {
                     AnimatedContent(ep?.title, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) }, label = "miniTitle") { title ->
                         Text(
@@ -482,7 +488,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                     )
                 }
                 Box {
-                    RoundIconButton(Icons.AutoMirrored.Filled.QueueMusic, "播放列表", plain = true, tint = x.text, onClick = a.openQueue)
+                    RoundIconButton(Icons.AutoMirrored.Filled.QueueMusic, "播放列表", size = qTouch, minTouch = qTouch, plain = true, tint = x.text, onClick = a.openQueue)
                     if (queueSize > 0) {
                         Text(
                             "$queueSize", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
@@ -585,6 +591,7 @@ fun SeekBar(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
     chapters: List<ShownotesParser.Chapter> = emptyList(),
+    hitHeight: Dp = Dims.progressHit,
     onDraggingMs: ((Long?) -> Unit)? = null,
 ) {
     var dragging by remember { mutableStateOf<Float?>(null) }
@@ -595,7 +602,7 @@ fun SeekBar(
     Box(
         modifier
             .fillMaxWidth()
-            .height(Dims.progressHit)
+            .height(hitHeight)
             .semantics { contentDescription = "播放进度 ${Fmt.clock(state.positionMs)}" }
             .pointerInput(enabled, dur) {
                 if (!enabled) return@pointerInput
@@ -739,10 +746,10 @@ private fun SpeedAction(
 }
 
 @Composable
-private fun WhiteIcon(icon: ImageVector, desc: String, size: Dp, enabled: Boolean = true, alpha: Float = 1f, onClick: () -> Unit) {
+private fun WhiteIcon(icon: ImageVector, desc: String, size: Dp, enabled: Boolean = true, alpha: Float = 1f, minTouch: Dp = Dims.touch, onClick: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size(size.coerceAtLeast(Dims.touch)).clip(CircleShape).pressable(enabled, pressedScale = 0.88f) { onClick() },
+        modifier = Modifier.size(size.coerceAtLeast(minTouch)).clip(CircleShape).pressable(enabled, pressedScale = 0.88f) { onClick() },
     ) {
         Icon(icon, desc, tint = Color.White.copy(alpha = if (enabled) alpha else 0.3f), modifier = Modifier.size(size * 0.66f))
     }
@@ -771,8 +778,10 @@ fun FullPlayer(
     ) {
         AmbientBackdrop(ep?.color, state.isPlaying)
         val landscape = maxWidth > maxHeight * 1.15f && maxWidth >= 720.dp
+        val winWidth = maxWidth
         val winHeight = maxHeight
-        val bigCover = landscape || maxHeight >= 860.dp
+        // 准方形大窗（如 900×780）也允许展开大图与右侧面板，不落入矮分屏小窗
+        val bigCover = landscape || maxHeight >= 680.dp
         val effectivePane = when {
             ep == null && pane != PlayerPane.Queue -> PlayerPane.Cover
             landscape -> pane
@@ -780,15 +789,25 @@ fun FullPlayer(
             else -> PlayerPane.Cover
         }
         val coverSize = when {
-            landscape -> min(maxHeight * 0.60f, maxWidth * 0.34f)
-            bigCover -> min(maxWidth * 0.62f, maxHeight * 0.34f)
+            landscape -> min(maxHeight * 0.60f, min(maxWidth, 1520.dp) * 0.34f)
+            bigCover -> min(maxWidth * 0.58f, maxHeight * 0.32f)
             maxWidth < 500.dp -> 76.dp
             else -> 92.dp
         }
-        val shortWin = !landscape && winHeight < 480.dp
+        val shortWin = winHeight < 520.dp
+        val ultraShort = winHeight < 460.dp
         val padH = if (!landscape && maxWidth < 500.dp) 20.dp else 32.dp
-        val padV = if (shortWin || (!landscape && maxWidth < 500.dp)) 8.dp else 18.dp
-        val collapseSize = if (shortWin) 56.dp else 72.dp
+        val padV = when {
+            ultraShort -> 6.dp
+            shortWin || (!landscape && maxWidth < 500.dp) -> 10.dp
+            else -> 18.dp
+        }
+        val collapseSize = when {
+            ultraShort -> 48.dp
+            shortWin -> 56.dp
+            else -> 72.dp
+        }
+        val collapseTouch = if (shortWin) collapseSize else Dims.touch
         val cover = @Composable {
             AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(400)) + scaleIn(initialScale = 0.92f)) togetherWith fadeOut(tween(250)) }, label = "bigCover") { e ->
                 Box(Modifier.pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
@@ -798,70 +817,77 @@ fun FullPlayer(
         }
         val canTranscript = landscape || bigCover
         if (landscape) {
-            Row(
-                Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(44.dp),
-            ) {
-                Column(Modifier.weight(0.95f).fillMaxHeight()) {
-                    WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, onClick = a.collapse)
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        PlayerControls(
-                            state = state,
-                            accent = accent,
-                            chapters = chapters,
-                            a = a,
-                            modifier = Modifier.fillMaxWidth(),
-                            showLeftThumb = effectivePane != PlayerPane.Cover,
-                            activePane = effectivePane,
-                            landscape = true,
-                            canTranscript = canTranscript,
-                        )
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Row(
+                    Modifier.widthIn(max = 1520.dp).fillMaxSize().padding(horizontal = padH, vertical = padV),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (winWidth < 900.dp) 28.dp else 44.dp),
+                ) {
+                    Column(Modifier.weight(0.95f).fillMaxHeight()) {
+                        WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, minTouch = collapseTouch, onClick = a.collapse)
+                        Box(
+                            Modifier.weight(1f).fillMaxWidth().then(if (shortWin) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PlayerControls(
+                                state = state,
+                                accent = accent,
+                                chapters = chapters,
+                                a = a,
+                                modifier = Modifier.fillMaxWidth(),
+                                showLeftThumb = effectivePane != PlayerPane.Cover,
+                                activePane = effectivePane,
+                                landscape = true,
+                                canTranscript = canTranscript,
+                                compactHeight = shortWin,
+                                availHeight = winHeight,
+                            )
+                        }
                     }
-                }
-                AnimatedContent(
-                    effectivePane,
-                    Modifier.weight(1.05f).fillMaxHeight(),
-                    transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
-                    contentAlignment = Alignment.Center,
-                    label = "rightPane",
-                ) { p ->
-                    when (p) {
-                        PlayerPane.Cover -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { cover() }
-                        PlayerPane.Queue -> QueueCard(
-                            queue = queue,
-                            accent = accent,
-                            onPlay = a.playQueueItem,
-                            onTop = a.moveQueueTop,
-                            onRemove = a.removeQueueItem,
-                            onClear = a.clearQueue,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        PlayerPane.Transcript -> TranscriptCard(
-                            t = transcript ?: TranscriptUi.Loading,
-                            positionMs = state.positionMs,
-                            accent = accent,
-                            sizeLevel = transcriptSize,
-                            onSeek = a.seekTo,
-                            onCycleSize = a.cycleTranscriptSize,
-                            onRetry = a.retryTranscript,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        PlayerPane.Notes -> if (ep != null) NotesCard(
-                            ep = ep,
-                            chapters = chapters,
-                            positionMs = state.positionMs,
-                            accent = accent,
-                            onSeek = a.seekTo,
-                            onOpenEpisode = a.openEpisode,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                    AnimatedContent(
+                        effectivePane,
+                        Modifier.weight(1.05f).fillMaxHeight(),
+                        transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
+                        contentAlignment = Alignment.Center,
+                        label = "rightPane",
+                    ) { p ->
+                        when (p) {
+                            PlayerPane.Cover -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { cover() }
+                            PlayerPane.Queue -> QueueCard(
+                                queue = queue,
+                                accent = accent,
+                                onPlay = a.playQueueItem,
+                                onTop = a.moveQueueTop,
+                                onRemove = a.removeQueueItem,
+                                onClear = a.clearQueue,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            PlayerPane.Transcript -> TranscriptCard(
+                                t = transcript ?: TranscriptUi.Loading,
+                                positionMs = state.positionMs,
+                                accent = accent,
+                                sizeLevel = transcriptSize,
+                                onSeek = a.seekTo,
+                                onCycleSize = a.cycleTranscriptSize,
+                                onRetry = a.retryTranscript,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            PlayerPane.Notes -> if (ep != null) NotesCard(
+                                ep = ep,
+                                chapters = chapters,
+                                positionMs = state.positionMs,
+                                accent = accent,
+                                onSeek = a.seekTo,
+                                onOpenEpisode = a.openEpisode,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
                 }
             }
         } else {
             Column(Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV)) {
-                WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, onClick = a.collapse)
+                WhiteIcon(Icons.Filled.KeyboardArrowDown, "收起播放页", collapseSize, minTouch = collapseTouch, onClick = a.collapse)
                 // 窗口特别矮（分屏小窗）时可上下滑，不会把按钮挤出屏幕
                 val viewport = (winHeight - padV * 2 - collapseSize).coerceAtLeast(240.dp)
                 Column(
@@ -912,6 +938,7 @@ fun FullPlayer(
                         landscape = false,
                         canTranscript = canTranscript,
                         compactHeight = shortWin,
+                        availHeight = winHeight,
                     )
                 }
             }
@@ -932,6 +959,7 @@ private fun PlayerControls(
     landscape: Boolean = true,
     canTranscript: Boolean = true,
     compactHeight: Boolean = false,
+    availHeight: Dp = 600.dp,
 ) {
     val ep = state.episode
     var draggingMs by remember(ep?.eid) { mutableStateOf<Long?>(null) }
@@ -998,17 +1026,17 @@ private fun PlayerControls(
                                 .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
                                 .pressable(ep != null, pressedScale = 0.96f) { a.selectPane(PlayerPane.Cover) },
                         ) {
-                            Cover(ep?.coverUrl.orEmpty(), 92.dp, title = ep?.podcastTitle.orEmpty(), color = ep?.color, radius = 16.dp)
+                            Cover(ep?.coverUrl.orEmpty(), if (compactHeight) 74.dp else 92.dp, title = ep?.podcastTitle.orEmpty(), color = ep?.color, radius = 14.dp)
                         }
-                        Spacer(Modifier.width(16.dp))
+                        Spacer(Modifier.width(if (compactHeight) 12.dp else 16.dp))
                     }
                 }
                 Box(Modifier.weight(1f)) { titleBlock() }
             }
         }
 
-        // 有章节时间戳时展示当前所在章节（窄分屏省出高度给播放控制），点击可切到右侧简介目录
-        if (!tight && chapters.isNotEmpty() && activeChapterIdx >= 0) {
+        // 有章节时间戳时展示当前所在章节（窄/矮分屏省出高度给播放控制），点击可切到右侧简介目录
+        if (!tight && !compactHeight && chapters.isNotEmpty() && activeChapterIdx >= 0) {
             val ch = chapters[activeChapterIdx]
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1027,7 +1055,12 @@ private fun PlayerControls(
         }
 
         Column {
-            SeekBar(state, accent, Color.White.copy(alpha = 0.18f), a.seekTo, chapters = chapters) { draggingMs = it }
+            val seekH = when {
+                availHeight < 460.dp -> 42.dp
+                compactHeight -> 52.dp
+                else -> Dims.progressHit
+            }
+            SeekBar(state, accent, Color.White.copy(alpha = 0.18f), a.seekTo, chapters = chapters, hitHeight = seekH) { draggingMs = it }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 val num = MaterialTheme.typography.bodyLarge.merge(NumberStyle)
                 Text(
@@ -1043,17 +1076,23 @@ private fun PlayerControls(
         }
 
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val k = (maxWidth / 560.dp).coerceIn(if (compactHeight) 0.56f else if (tight) 0.64f else 0.72f, 1f)
+            val ultraShort = availHeight < 460.dp
+            val k = minOf(maxWidth / 560.dp, availHeight / 580.dp).coerceIn(if (compactHeight) 0.56f else if (tight) 0.64f else 0.72f, 1f)
             val actionCount = 2 + (if (ep != null) 1 else 0) + (if (ep != null && canTranscript) 1 else 0)
             val actionGap = if (compactHeight) 12.dp else 16.dp
-            val btnHeight = if (compactHeight) 52.dp else 60.dp
+            val btnHeight = when {
+                ultraShort -> 46.dp
+                compactHeight -> 52.dp
+                else -> 60.dp
+            }
             val btnWidth = ((maxWidth - actionGap * (actionCount - 1)) / actionCount).coerceIn(64.dp, 84.dp)
             val fabBase = when {
+                ultraShort -> 88.dp
                 compactHeight -> 98.dp
                 tight -> 114.dp
                 else -> 124.dp
             }
-            Column(verticalArrangement = Arrangement.spacedBy(if (compactHeight) 10.dp else 14.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (ultraShort) 8.dp else if (compactHeight) 10.dp else 14.dp)) {
                 // 车机主控三件套：对称居中，外环平滑映射播放进度（一圈 = 100%）
                 Row(
                     Modifier.fillMaxWidth(),

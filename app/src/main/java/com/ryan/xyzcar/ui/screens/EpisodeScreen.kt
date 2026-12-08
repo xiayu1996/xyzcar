@@ -14,6 +14,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -59,24 +60,28 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
             ScreenHeader("单集详情", onBack)
             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }) {
-                            Cover(ep.coverUrl, 168.dp, title = ep.podcastTitle, color = ep.color)
-                        }
-                        Spacer(Modifier.width(24.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(ep.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(8.dp))
-                            if (ep.podcastTitle.isNotEmpty()) {
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val compact = maxWidth < 520.dp
+                        val coverSize = if (compact) 112.dp else 168.dp
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }) {
+                                Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color)
+                            }
+                            Spacer(Modifier.width(if (compact) 16.dp else 24.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(ep.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(8.dp))
+                                if (ep.podcastTitle.isNotEmpty()) {
+                                    Text(
+                                        ep.podcastTitle, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }.padding(vertical = 6.dp),
+                                    )
+                                }
                                 Text(
-                                    ep.podcastTitle, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold, maxLines = 1,
-                                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }.padding(vertical = 6.dp),
+                                    listOf(Fmt.minutes(ep.durationSec), Fmt.date(ep.pubDate)).filter { it.isNotEmpty() }.joinToString(" · "),
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Text(
-                                listOf(Fmt.minutes(ep.durationSec), Fmt.date(ep.pubDate)).filter { it.isNotEmpty() }.joinToString(" · "),
-                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
                     }
                 }

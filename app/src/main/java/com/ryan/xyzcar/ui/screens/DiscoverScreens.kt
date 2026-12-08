@@ -106,12 +106,13 @@ fun DiscoverScreen(vm: AppViewModel) {
     val actions = EpisodeActions(vm)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val narrow = maxWidth < Dims.narrow
+        val screenW = maxWidth
+        val narrow = screenW < Dims.narrow
         Column(Modifier.fillMaxSize()) {
             ScreenHeader("发现", onBack = null) {
                 RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
                 if (narrow) RoundIconButton(Icons.Filled.Search, "搜索") { vm.selectTab(Tab.Search) }
-                else SearchPill(Modifier.width(360.dp)) { vm.selectTab(Tab.Search) }
+                else SearchPill(Modifier.width((screenW * 0.34f).coerceIn(200.dp, 360.dp))) { vm.selectTab(Tab.Search) }
             }
             LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
                 val sections = h.data
@@ -220,7 +221,11 @@ fun EpisodePager(eps: List<Episode>, playingEid: String?, onOpen: (Episode) -> U
     val state = rememberLazyListState()
     val gap = 28.dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val perScreen = if (maxWidth >= 880.dp) 2 else 1
+        val perScreen = when {
+            maxWidth >= 1760.dp -> 3
+            maxWidth >= 880.dp -> 2
+            else -> 1
+        }
         val colWidth = (maxWidth - gap * (perScreen - 1)) / perScreen
         Column {
             LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state), horizontalArrangement = Arrangement.spacedBy(gap)) {

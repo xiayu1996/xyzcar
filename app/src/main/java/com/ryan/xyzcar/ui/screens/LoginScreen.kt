@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -98,13 +99,14 @@ fun LoginScreen(vm: AppViewModel) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LoginContent(qr: LoginQr?, state: QrState, error: String?, onRefresh: () -> Unit, onDemo: (() -> Unit)?, onCancel: (() -> Unit)? = null) {
-    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
+        val qrSize = minOf(300.dp, (maxWidth - 64.dp).coerceAtLeast(160.dp), (maxHeight - 80.dp).coerceAtLeast(160.dp))
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(48.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(if (maxWidth < 720.dp) 24.dp else 48.dp, Alignment.CenterHorizontally),
             verticalArrangement = Arrangement.spacedBy(24.dp),
-            modifier = Modifier.widthIn(max = 1000.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(32.dp),
+            modifier = Modifier.widthIn(max = 1000.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(if (maxWidth < 500.dp) 20.dp else 32.dp),
         ) {
-            QrBox(qr, state, 300.dp, onRefresh)
+            QrBox(qr, state, qrSize, onRefresh)
             Column(
                 verticalArrangement = Arrangement.spacedBy(20.dp),
                 modifier = Modifier.widthIn(min = 280.dp, max = 460.dp).align(Alignment.CenterVertically),

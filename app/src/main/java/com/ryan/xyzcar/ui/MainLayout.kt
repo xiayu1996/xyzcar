@@ -124,7 +124,7 @@ fun MainLayout(vm: AppViewModel) {
         )
     }
     // 旋转、分屏改宽度时内容区整体搬家，不丢状态、不重放转场
-    // 「显示大小」只缩放内容区；导航和播放条保持车机触控尺寸
+    // 根级 CarDisplayScale 已施加整屏归一化与外框倍率，这里叠加内容区相对比例
     val content = remember { movableContentOf { ContentScale(vm.uiScale) { ContentArea(vm) } } }
 
     val contentWithSnackbar = @Composable { m: Modifier ->
@@ -138,6 +138,7 @@ fun MainLayout(vm: AppViewModel) {
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
         val narrow = maxWidth < Dims.narrow
+        val medium = maxWidth < 780.dp
         if (narrow) {
             Column(Modifier.fillMaxSize()) {
                 contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
@@ -147,8 +148,8 @@ fun MainLayout(vm: AppViewModel) {
             }
         } else {
             Row(Modifier.fillMaxSize()) {
-                NavRail(vm.currentTab, vm::selectTab)
-                Column(Modifier.weight(1f).fillMaxHeight().padding(end = 24.dp, bottom = 16.dp)) {
+                NavRail(vm.currentTab, compact = medium, onTab = vm::selectTab)
+                Column(Modifier.weight(1f).fillMaxHeight().padding(end = if (medium) 14.dp else 24.dp, bottom = 16.dp)) {
                     contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, top = 12.dp))
                     Spacer(Modifier.height(12.dp))
                     AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext)
@@ -192,8 +193,8 @@ fun MainLayout(vm: AppViewModel) {
                 )
                 AutoNextBanner(
                     ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
-                    // 让开左上角的「收起」按钮（播放页左右边距 32 + 按钮 72）
-                    Modifier.align(Alignment.TopCenter).padding(start = 120.dp, end = 32.dp, top = 16.dp).widthIn(max = 720.dp),
+                    // 让开左上角的「收起」按钮
+                    Modifier.align(Alignment.TopCenter).padding(start = if (narrow) 80.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp).widthIn(max = 720.dp),
                 )
             }
         }
@@ -208,7 +209,7 @@ fun ContentScale(scale: Float, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp, showLabel: Boolean, onClick: () -> Unit) {
+private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp, showLabel: Boolean, iconSize: Dp = 34.dp, onClick: () -> Unit) {
     val x = Xyz
     val fg by animateColorAsState(if (selected) x.accent else x.sub, tween(250), label = "navFg")
     val bg by animateColorAsState(if (selected) x.accentFill else Color.Transparent, tween(250), label = "navBg")
@@ -221,19 +222,20 @@ private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp,
             .semantics { this.selected = selected }
             .pressable(pressedScale = 0.92f) { onClick() },
     ) {
-        Box(Modifier.clip(RoundedCornerShape(14.dp)).background(bg).padding(horizontal = 14.dp, vertical = 6.dp)) {
-            Icon(tab.icon(selected), contentDescription = tab.label, tint = fg, modifier = Modifier.size(34.dp))
+        Box(Modifier.clip(RoundedCornerShape(14.dp)).background(bg).padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Icon(tab.icon(selected), contentDescription = tab.label, tint = fg, modifier = Modifier.size(iconSize))
         }
         if (showLabel) {
             Spacer(Modifier.height(2.dp))
-            Text(tab.label, style = MaterialTheme.typography.labelMedium, color = fg, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+            Text(tab.label, style = MaterialTheme.typography.labelMedium, color = fg, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
         }
     }
 }
 
 @Composable
-fun NavRail(selected: Tab?, onTab: (Tab) -> Unit) {
-    BoxWithConstraints(Modifier.width(Dims.railWidth).fillMaxHeight().padding(vertical = 16.dp, horizontal = 8.dp)) {
+fun NavRail(selected: Tab?, compact: Boolean = false, onTab: (Tab) -> Unit) {
+    val railW = if (compact) 92.dp else Dims.railWidth
+    BoxWithConstraints(Modifier.width(railW).fillMaxHeight().padding(vertical = 16.dp, horizontal = if (compact) 6.dp else 8.dp)) {
         val count = Tab.entries.size
         val gap = 6.dp
         val itemH = ((maxHeight - gap * (count - 1)) / count).coerceIn(Dims.touch, 104.dp)
@@ -243,14 +245,19 @@ fun NavRail(selected: Tab?, onTab: (Tab) -> Unit) {
             Modifier.fillMaxSize().then(if (fits) Modifier else Modifier.verticalScroll(rememberScrollState())),
             verticalArrangement = Arrangement.spacedBy(gap, Alignment.CenterVertically),
         ) {
-            Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.fillMaxWidth(), itemH, showLabel) { onTab(t) } }
+            Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.fillMaxWidth(), itemH, showLabel, iconSize = if (compact) 30.dp else 34.dp) { onTab(t) } }
         }
     }
 }
 
 @Composable
 fun BottomNav(selected: Tab?, onTab: (Tab) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.weight(1f), 76.dp, true) { onTab(t) } }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+        val tight = maxWidth < 400.dp
+        val h = if (tight) 68.dp else 76.dp
+        val icon = if (tight) 28.dp else 34.dp
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.weight(1f), h, true, iconSize = icon) { onTab(t) } }
+        }
     }
 }

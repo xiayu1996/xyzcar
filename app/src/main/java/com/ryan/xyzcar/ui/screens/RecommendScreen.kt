@@ -41,7 +41,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -216,8 +218,11 @@ private fun CategoryIcon(c: Category, size: androidx.compose.ui.unit.Dp) {
 internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Category) -> Unit) {
     val x = Xyz
     BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        val cols = (maxWidth / 150.dp).toInt().coerceIn(3, 8)
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val cols = (maxWidth / 150.dp).toInt().coerceIn(2, 8)
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+        ) {
             all.chunked(cols).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     row.forEach { c ->
@@ -337,48 +342,52 @@ private fun CardsBody(
 internal fun RecommendCard(ep: Episode, playing: Boolean, onOpen: () -> Unit, onPlay: () -> Unit, modifier: Modifier = Modifier) {
     val x = Xyz
     val bg = tintOf(ep.color, x)
-    Column(
+    BoxWithConstraints(
         modifier
             .fillMaxWidth()
             .card(RoundedCornerShape(24.dp), bg, x.shadow, null, 10.dp)
-            .pressable(pressedScale = 0.98f) { onOpen() }
-            .padding(18.dp),
+            .pressable(pressedScale = 0.98f) { onOpen() },
     ) {
-        Row {
-            Column(Modifier.weight(1f).heightIn(min = 112.dp)) {
-                Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(6.dp))
-                val desc = ep.description.replace(Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
-                if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Spacer(Modifier.width(18.dp))
-            Cover(ep.coverUrl, 112.dp, title = ep.podcastTitle, color = ep.color, radius = 16.dp)
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // 播放胶囊放左下：靠驾驶位一侧
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .heightIn(min = Dims.touch)
-                    .clip(RoundedCornerShape(50))
-                    .background(x.card.copy(alpha = if (x.dark) 0.6f else 0.85f))
-                    .pressable(!ep.paid, pressedScale = 0.92f) { onPlay() }
-                    .padding(horizontal = 20.dp),
-            ) {
-                AnimatedContent(playing, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "cardPlay") { p ->
-                    Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "暂停" else "播放", tint = x.accent, modifier = Modifier.size(32.dp))
+        val compact = maxWidth < 380.dp
+        val coverSize = if (compact) 84.dp else 112.dp
+        val pad = if (compact) 14.dp else 18.dp
+        Column(Modifier.fillMaxWidth().padding(pad)) {
+            Row {
+                Column(Modifier.weight(1f).heightIn(min = coverSize)) {
+                    Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(6.dp))
+                    val desc = ep.description.replace(Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
+                    if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(if (ep.paid) "付费" else Fmt.minutes(ep.durationSec).ifEmpty { "播放" }, style = MaterialTheme.typography.labelLarge, color = x.text)
+                Spacer(Modifier.width(if (compact) 12.dp else 18.dp))
+                Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color, radius = 16.dp)
             }
-            Spacer(Modifier.width(14.dp))
-            Text(ep.podcastTitle, style = MaterialTheme.typography.bodyMedium, color = x.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            if (ep.playCount > 0) {
-                Spacer(Modifier.width(12.dp))
-                Icon(Icons.Outlined.Headphones, null, tint = x.sub, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(Fmt.count(ep.playCount), style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1)
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // 播放胶囊放左下：靠驾驶位一侧
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .heightIn(min = if (compact) 60.dp else Dims.touch)
+                        .clip(RoundedCornerShape(50))
+                        .background(x.card.copy(alpha = if (x.dark) 0.6f else 0.85f))
+                        .pressable(!ep.paid, pressedScale = 0.92f) { onPlay() }
+                        .padding(horizontal = if (compact) 16.dp else 20.dp),
+                ) {
+                    AnimatedContent(playing, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "cardPlay") { p ->
+                        Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "暂停" else "播放", tint = x.accent, modifier = Modifier.size(if (compact) 28.dp else 32.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (ep.paid) "付费" else Fmt.minutes(ep.durationSec).ifEmpty { "播放" }, style = MaterialTheme.typography.labelLarge, color = x.text)
+                }
+                Spacer(Modifier.width(14.dp))
+                Text(ep.podcastTitle, style = MaterialTheme.typography.bodyMedium, color = x.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (ep.playCount > 0) {
+                    Spacer(Modifier.width(12.dp))
+                    Icon(Icons.Outlined.Headphones, null, tint = x.sub, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(Fmt.count(ep.playCount), style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1)
+                }
             }
         }
     }

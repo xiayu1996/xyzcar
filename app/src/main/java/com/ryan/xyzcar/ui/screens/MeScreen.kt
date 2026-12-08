@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -104,11 +105,12 @@ const val DISCLAIMER = "非官方第三方客户端，仅供个人学习交流�
 
 @Composable
 fun MeScreen(vm: AppViewModel) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         if (maxWidth >= Dims.wide) {
-            Row(horizontalArrangement = Arrangement.spacedBy(48.dp), modifier = Modifier.fillMaxSize()) {
-                Column(Modifier.width(520.dp).fillMaxHeight().verticalScroll(rememberScrollState())) { AccountColumn(vm) }
-                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) { SettingsColumn(vm) }
+            val gap = if (maxWidth < 1120.dp) 28.dp else 48.dp
+            Row(horizontalArrangement = Arrangement.spacedBy(gap), modifier = Modifier.widthIn(max = 1520.dp).fillMaxSize()) {
+                Column(Modifier.weight(0.42f).fillMaxHeight().verticalScroll(rememberScrollState())) { AccountColumn(vm) }
+                Column(Modifier.weight(0.58f).fillMaxHeight().verticalScroll(rememberScrollState())) { SettingsColumn(vm) }
             }
         } else {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -312,7 +314,7 @@ private fun SettingsColumn(vm: AppViewModel) {
         }
     }
     Text("显示大小", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 6.dp))
-    Text("调整内容区的文字和封面大小，左侧导航和播放条保持不变", style = MaterialTheme.typography.bodyMedium, color = x.sub)
+    Text("调整文字、图标和界面的整体大小", style = MaterialTheme.typography.bodyMedium, color = x.sub)
     TickSlider(vm.sizeLevel, SIZE_LABELS, vm::updateSize)
     Text(
         "示例：vol.275 桃酥辣条干脆面",
@@ -397,8 +399,10 @@ internal fun TickSlider(value: Int, labels: List<String>, onChange: (Int) -> Uni
     val x = Xyz
     val n = labels.size
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        val totalW = maxWidth
         val pad = 28.dp
-        val track = maxWidth - pad * 2
+        val track = totalW - pad * 2
+        val labelW = (totalW / n).coerceIn(36.dp, 64.dp)
         fun indexAt(px: Float, widthPx: Float, padPx: Float) = (((px - padPx) / (widthPx - padPx * 2)) * (n - 1)).let { Math.round(it) }.coerceIn(0, n - 1)
         val thumbX by animateDpAsState(pad + track * (value.toFloat() / (n - 1)), spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow), label = "thumb")
         Column {
@@ -434,7 +438,7 @@ internal fun TickSlider(value: Int, labels: List<String>, onChange: (Int) -> Uni
                     Text(
                         l, fontSize = (15 + i * 2).sp,
                         color = if (i == value) x.accentText else x.sub, fontWeight = if (i == value) FontWeight.Bold else FontWeight.Normal,
-                        modifier = Modifier.align(Alignment.CenterStart).offset(x = pad + track * (i.toFloat() / (n - 1)) - 24.dp).width(48.dp),
+                        modifier = Modifier.align(Alignment.CenterStart).offset(x = pad + track * (i.toFloat() / (n - 1)) - labelW / 2).width(labelW),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 1,
                     )
                 }
@@ -455,6 +459,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?) {
     val x = Xyz
     val ctx = LocalContext.current
     val conf = LocalConfiguration.current
+    val disp = remember(conf) { com.ryan.xyzcar.ui.readDisplayInfo(ctx) }
     val music by androidx.compose.runtime.produceState<String?>(null) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
@@ -466,6 +471,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?) {
         "App 版本" to BuildConfigInfo.VERSION,
         "车机系统" to android.os.Build.DISPLAY,
         "Android" to "${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）",
+        "整屏与密度" to "${disp.displayWidthPx} × ${disp.displayHeightPx} px · 系统 ${"%.2f".format(disp.systemDensity)} → 适配 ${"%.2f".format(disp.autoDensity)}",
         "当前窗口" to "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.activity()?.isInMultiWindowMode == true) "，分屏中" else "",
         "小迪默认音乐" to (music ?: "…"),
     )

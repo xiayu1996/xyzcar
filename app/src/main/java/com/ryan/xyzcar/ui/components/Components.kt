@@ -21,6 +21,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -131,10 +133,11 @@ fun Cover(url: String, size: Dp, modifier: Modifier = Modifier, title: String = 
             .background(tint),
     ) {
         if (url.isEmpty() && title.isNotEmpty()) {
+            val initialSize = with(LocalDensity.current) { (size * 0.42f).toSp() }
             Text(
                 title.take(1),
                 color = if (tint.luminance() > 0.5f) Color(0xCC000000) else Color.White.copy(alpha = 0.92f),
-                fontSize = (size.value * 0.42f).sp,
+                fontSize = initialSize,
                 fontWeight = FontWeight.Black,
             )
         }
@@ -154,6 +157,7 @@ fun RoundIconButton(
     icon: ImageVector,
     description: String,
     size: Dp = Dims.touch,
+    minTouch: Dp = Dims.touch,
     primary: Boolean = false,
     enabled: Boolean = true,
     plain: Boolean = false,
@@ -177,7 +181,7 @@ fun RoundIconButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(size.coerceAtLeast(Dims.touch))
+            .size(size.coerceAtLeast(minTouch))
             .clip(CircleShape)
             .background(bg)
             .pressable(enabled, pressedScale = 0.9f, onClick = onClick),
@@ -192,6 +196,7 @@ fun PlayButton(
     progress: Float?,
     onClick: () -> Unit,
     size: Dp = 68.dp,
+    minTouch: Dp = Dims.touch,
     enabled: Boolean = true,
     description: String = if (playing) "暂停" else "播放",
 ) {
@@ -201,7 +206,7 @@ fun PlayButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(size.coerceAtLeast(Dims.touch))
+            .size(size.coerceAtLeast(minTouch))
             .alpha(if (enabled) 1f else 0.4f)
             .pressable(enabled, pressedScale = 0.88f, onClick = onClick),
     ) {
@@ -394,44 +399,52 @@ fun EpisodeRow(
 ) {
     val x = Xyz
     com.ryan.xyzcar.ui.theme.Accented(ep.color) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(Dims.radius))
-                .pressable(pressedScale = 0.98f) { onOpen() }
-                .alpha(if (ep.paid) 0.55f else 1f)
-                .padding(vertical = 10.dp, horizontal = 4.dp),
-        ) {
-            // 播放键放行首，靠驾驶位一侧
-            val ring = if (ep.durationSec > 0 && ep.progressSec > 0) ep.progressSec.toFloat() / ep.durationSec else null
-            PlayButton(playing = playing, progress = ring, onClick = onPlay, enabled = !ep.paid)
-            Spacer(Modifier.width(10.dp))
-            Cover(ep.coverUrl, coverSize, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
-            Spacer(Modifier.width(Dims.gap))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    highlight(ep.title, highlightWords, x.accentText),
-                    style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AnimatedVisibility(playing, enter = fadeIn(), exit = fadeOut()) {
-                        Row {
-                            Icon(Icons.Filled.GraphicEq, "正在播放", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                            Spacer(Modifier.width(6.dp))
-                        }
-                    }
-                    val (meta, strong) = episodeMeta(ep, showPodcast)
+        BoxWithConstraints(modifier.fillMaxWidth()) {
+            val compact = maxWidth < 460.dp
+            val effectiveCover = if (compact) coverSize.coerceAtMost(72.dp) else coverSize
+            val playSize = if (compact) 56.dp else 68.dp
+            val touch = if (compact) 58.dp else Dims.touch
+            val gapAfterPlay = if (compact) 6.dp else 10.dp
+            val gapAfterCover = if (compact) 10.dp else Dims.gap
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Dims.radius))
+                    .pressable(pressedScale = 0.98f) { onOpen() }
+                    .alpha(if (ep.paid) 0.55f else 1f)
+                    .padding(vertical = if (compact) 8.dp else 10.dp, horizontal = 4.dp),
+            ) {
+                // 播放键放行首，靠驾驶位一侧
+                val ring = if (ep.durationSec > 0 && ep.progressSec > 0) ep.progressSec.toFloat() / ep.durationSec else null
+                PlayButton(playing = playing, progress = ring, onClick = onPlay, size = playSize, minTouch = touch, enabled = !ep.paid)
+                Spacer(Modifier.width(gapAfterPlay))
+                Cover(ep.coverUrl, effectiveCover, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
+                Spacer(Modifier.width(gapAfterCover))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        meta, style = MaterialTheme.typography.bodyMedium,
-                        color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        highlight(ep.title, highlightWords, x.accentText),
+                        style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AnimatedVisibility(playing, enter = fadeIn(), exit = fadeOut()) {
+                            Row {
+                                Icon(Icons.Filled.GraphicEq, "正在播放", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                        }
+                        val (meta, strong) = episodeMeta(ep, showPodcast)
+                        Text(
+                            meta, style = MaterialTheme.typography.bodyMedium,
+                            color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            }
-            if (onEnqueue != null && !ep.paid) {
-                Spacer(Modifier.width(4.dp))
-                RoundIconButton(Icons.AutoMirrored.Filled.PlaylistAdd, "加入播放列表", plain = true, tint = x.sub, onClick = onEnqueue)
+                if (onEnqueue != null && !ep.paid) {
+                    Spacer(Modifier.width(4.dp))
+                    RoundIconButton(Icons.AutoMirrored.Filled.PlaylistAdd, "加入播放列表", size = touch, minTouch = touch, plain = true, tint = x.sub, onClick = onEnqueue)
+                }
             }
         }
     }

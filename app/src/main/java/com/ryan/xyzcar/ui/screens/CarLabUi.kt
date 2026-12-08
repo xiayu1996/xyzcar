@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import com.ryan.xyzcar.ui.components.BigButton
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -22,7 +23,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -168,22 +172,47 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
         onClose()
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp),
-            modifier = Modifier.padding(24.dp).clip(RoundedCornerShape(24.dp)).background(Color.White).padding(28.dp),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.width(360.dp)) {
-                Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = Color(0xFF161517))
-                Text("手机和车机要在同一个网络：车机连手机热点，或手机连车机热点。扫码后用浏览器打开，把页面内容或文件发给开发者。", style = MaterialTheme.typography.bodyMedium, color = Color(0xFF5C5B61))
-                s.urls.forEach { Text(it, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = Color(0xFF161517)) }
-                Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = Color(0xFF5C5B61))
-                OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth().heightIn(min = Dims.touch)) { Text("关闭") }
+        val matrix = remember(s) { qrMatrix(s.urls.first(), ErrorCorrectionLevel.M, margin = 2) }
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+            val sideBySide = maxWidth >= 740.dp
+            val qrSize = if (sideBySide) {
+                minOf(320.dp, (maxWidth - 140.dp) * 0.44f, (maxHeight - 80.dp).coerceAtLeast(180.dp))
+            } else {
+                minOf(260.dp, (maxWidth - 72.dp).coerceAtLeast(160.dp), (maxHeight * 0.42f).coerceAtLeast(160.dp))
             }
-            val matrix = remember(s) { qrMatrix(s.urls.first(), ErrorCorrectionLevel.M, margin = 2) }
-            Canvas(Modifier.size(320.dp)) {
-                val cell = minOf(size.width, size.height) / matrix.width
-                for (yy in 0 until matrix.height) for (xx in 0 until matrix.width) {
-                    if (matrix[xx, yy]) drawRect(Color.Black, Offset(xx * cell, yy * cell), Size(cell + 0.5f, cell + 0.5f))
+            val infoCol: @Composable (Modifier) -> Unit = { m ->
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = m) {
+                    Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = Color(0xFF161517))
+                    Text("手机和车机要在同一个网络：车机连手机热点，或手机连车机热点。扫码后用浏览器打开，把页面内容或文件发给开发者。", style = MaterialTheme.typography.bodyMedium, color = Color(0xFF5C5B61))
+                    s.urls.forEach { Text(it, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = Color(0xFF161517)) }
+                    Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = Color(0xFF5C5B61))
+                    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth().heightIn(min = Dims.touch)) { Text("关闭") }
+                }
+            }
+            val qrCanvas: @Composable () -> Unit = {
+                Canvas(Modifier.size(qrSize)) {
+                    val cell = minOf(size.width, size.height) / matrix.width
+                    for (yy in 0 until matrix.height) for (xx in 0 until matrix.width) {
+                        if (matrix[xx, yy]) drawRect(Color.Black, Offset(xx * cell, yy * cell), Size(cell + 0.5f, cell + 0.5f))
+                    }
+                }
+            }
+            if (sideBySide) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp),
+                    modifier = Modifier.clip(RoundedCornerShape(24.dp)).background(Color.White).padding(28.dp),
+                ) {
+                    infoCol(Modifier.widthIn(min = 260.dp, max = 380.dp))
+                    qrCanvas()
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp),
+                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color.White)
+                        .verticalScroll(rememberScrollState()).padding(24.dp),
+                ) {
+                    qrCanvas()
+                    infoCol(Modifier.fillMaxWidth())
                 }
             }
         }

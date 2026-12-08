@@ -224,12 +224,13 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                             }
                         }
                         if (maxWidth >= Dims.wide && result.podcasts.isNotEmpty()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
-                                LazyColumn(Modifier.width(440.dp)) {
+                            val gap = if (maxWidth < 1120.dp) 20.dp else 32.dp
+                            Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                                LazyColumn(Modifier.weight(0.38f)) {
                                     item { SectionTitle("相关节目", "更多") { st.tab = SearchTab.Podcasts } }
                                     items(result.podcasts, key = { "p-${it.pid}" }) { p -> PodcastRow(p, words) { vm.push(Route.PodcastDetail(p.pid)) } }
                                 }
-                                epList(Modifier.weight(1f))
+                                epList(Modifier.weight(0.62f))
                             }
                         } else {
                             LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
