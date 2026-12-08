@@ -777,3 +777,16 @@
 - [x] `MediumTablet.arm`（2.5K 16:10，API 34）：`full=2560x1600px density=2.00 → auto=2.00`，Android 14 底部任务栏 `safeDrawingPadding()` 避让精准，真实音频播放与文字稿自动跟随正常
 - [x] `AndroidTablet270dpi.arm`（2.22:1 超宽，API 30）：`full=1600x720px density=1.69 → auto=1.00`，成功拦截高 DPI 矮窗撑爆问题，列表与全屏播放页完整无裁切
 - [x] 三方车机 Paparazzi 截图已独立归档至 `docs/screenshots/third-party/`
+
+
+## 2026-12-08 记录 049 · 发布 v0.1.2
+
+用户决定：
+
+- [x] 发版 `v0.1.2` 并回复关闭 GitHub Issue #3
+
+本次改动：
+
+- [x] 按功能拆分为 3 个提交（跨车型分辨率自动密度归一化与全局 5 档缩放、全屏播放页与各页面响应式布局改造、三方车机独立截图目录与快照同步）
+- [x] 版本号升至 `0.1.2`（`versionCode = 10`），重录含版本号截图并跑通全量单测与 Release Kotlin 编译，推 `main` 与 `v0.1.2` 标签触发 GitHub / Gitee 发布
+- [x] 回复并关闭 GitHub Issue #3（3K 车机文字与图标过小问题）
