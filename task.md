@@ -805,3 +805,15 @@
 - [x] 本地验证：Debug / Release 编译、全量单测通过；Lint `NewApi` 报错清零；`aapt2` / `apksigner` 确认 Release 包 `minSdkVersion='24'`、`classes.dex` 为 `dex 037`、V1 + V2 双签名校验通过、体积保持 ~15 MB
 - [x] Firebase Test Lab Robo 验证（`matrix-11dcqiitrm6br`，Test Lab 当前最低可用为 API 26）：`MediumTablet.arm` API 26（73 次操作，39 张截图）与 API 34（59 次操作，39 张截图）横屏均 Passed，logcat 0 崩溃 / 0 ANR / 0 异常，更新、发现、全屏播放与真实音频播放渲染正常
 - [ ] 未提交、未改版本号、未打 tag
+
+
+## 2026-12-09 记录 051 · 发布 v0.1.3
+
+用户决定：
+
+- [x] 将记录 050 的 Android 7.0+ 向下兼容与 README 说明提交并以 `v0.1.3` 发版
+
+本次改动：
+
+- [x] 拆分为 2 个业务提交（`fix(compat)` 降级 `minSdk = 24`、开启脱糖与 V1+V2 双签名、修复 2 处 `NewApi`；`docs(readme)` 补充最低系统要求）
+- [x] 版本号升至 `0.1.3`（`versionCode = 11`），重录含版本号截图并跑通全量单测与 Release 构建，推 `main` 与 `v0.1.3` 标签触发 GitHub / Gitee 发布
