@@ -790,3 +790,18 @@
 - [x] 按功能拆分为 3 个提交（跨车型分辨率自动密度归一化与全局 5 档缩放、全屏播放页与各页面响应式布局改造、三方车机独立截图目录与快照同步）
 - [x] 版本号升至 `0.1.2`（`versionCode = 10`），重录含版本号截图并跑通全量单测与 Release Kotlin 编译，推 `main` 与 `v0.1.2` 标签触发 GitHub / Gitee 发布
 - [x] 回复并关闭 GitHub Issue #3（3K 车机文字与图标过小问题）
+
+
+## 2026-12-09 记录 050 · 向下兼容 Android 7.0+（minSdk 24）与 V1+V2 双签名；Firebase Test Lab 验证
+
+起因：有 2019 款比亚迪唐车主反馈安装时提示「安装包无法解析」。排查确认 2018/2019 款唐（DiLink 1.0/2.0，骁龙 625）底层为 Android 7.1.x（API 25），而原配置 `minSdk = 26`（DEX 038）且 Release 包默认关闭了 V1 签名。
+
+本次改动：
+
+- [x] `app/build.gradle.kts`：`minSdk` 从 `26` 降至 `24`（覆盖 Android 7.0+，包含 18/19 款主流 DiLink 1.0/2.0 车机）；开启 `isCoreLibraryDesugaringEnabled = true` 并引入 `com.android.tools:desugar_jdk_libs:2.1.5` 兼容 `java.time`；`signingConfigs.release` 显式开启 `enableV1Signing = true` + `enableV2Signing = true`
+- [x] 修复 Lint 检出的两处 `NewApi` 崩溃隐患：
+  - `Updater.canInstall`：`SDK_INT < 26` 直接返回 `true`，避免 Android 7.x 打开「我的」页调用 `canRequestPackageInstalls()` 抛 `NoSuchMethodError`
+  - `CarLab.window`：`SDK_INT < 30` 回退 `windowManager.defaultDisplay?.displayId`
+- [x] 本地验证：Debug / Release 编译、全量单测通过；Lint `NewApi` 报错清零；`aapt2` / `apksigner` 确认 Release 包 `minSdkVersion='24'`、`classes.dex` 为 `dex 037`、V1 + V2 双签名校验通过、体积保持 ~15 MB
+- [x] Firebase Test Lab Robo 验证（`matrix-11dcqiitrm6br`，Test Lab 当前最低可用为 API 26）：`MediumTablet.arm` API 26（73 次操作，39 张截图）与 API 34（59 次操作，39 张截图）横屏均 Passed，logcat 0 崩溃 / 0 ANR / 0 异常，更新、发现、全屏播放与真实音频播放渲染正常
+- [ ] 未提交、未改版本号、未打 tag

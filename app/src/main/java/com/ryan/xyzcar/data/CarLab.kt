@@ -87,7 +87,10 @@ object CarLab {
     fun window(activity: Activity): String {
         val c = activity.resources.configuration
         val winCfg = Regex("winConfig=\\{[^}]*\\}").find(c.toString())?.value?.let { DebugLog.fmtValue(it.removePrefix("winConfig=")) } ?: "?"
-        val display = runCatching { activity.display?.displayId }.getOrNull()
+        val display = runCatching {
+            if (Build.VERSION.SDK_INT >= 30) activity.display?.displayId
+            else @Suppress("DEPRECATION") activity.windowManager.defaultDisplay?.displayId
+        }.getOrNull()
         return "multiWindow=${activity.isInMultiWindowMode} sizeDp=${c.screenWidthDp}x${c.screenHeightDp} display=$display winConfig=$winCfg"
     }
 

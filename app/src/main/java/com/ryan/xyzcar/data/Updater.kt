@@ -177,7 +177,8 @@ class Updater(
 
         private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
 
-        fun canInstall(ctx: Context) = ctx.packageManager.canRequestPackageInstalls()
+        fun canInstall(ctx: Context) =
+            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls()
 
         /** 侧载时通常是车机的文件管理 */
         fun selfInstaller(ctx: Context): String? = runCatching {
