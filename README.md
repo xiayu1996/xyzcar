@@ -32,6 +32,8 @@
 
 ## 安装
 
+系统要求：Android 7.0（API 24）及以上（覆盖 2018 款及以后主流比亚迪 DiLink 车机）。
+
 1. 下载 `xyzcar-<版本>.apk`：国内用 [Gitee 发行版](https://gitee.com/xiayuryan/xyzcar/releases)，或 [GitHub Releases](https://github.com/xiayu1996/xyzcar/releases)
 2. 任选一种方式装到车机：
    - **U 盘**：APK 放 U 盘根目录，用车机文件管理器打开安装
