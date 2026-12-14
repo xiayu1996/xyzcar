@@ -90,4 +90,4 @@ gcloud config set storage/sliced_object_download_threshold 0
 - 设备：`MediumTablet.arm` API 32，中文，横 + 竖（占 2 次额度）；可用 `TESTLAB_MODEL` / `TESTLAB_API` 覆盖
 - 结果下载到 `.testlab/<时间>/`（已 gitignore）：每台设备的截图、`logcat`、录屏、`sitemap.png`
 - 只跑横屏：`TESTLAB_ORIENTATIONS=landscape`（占 1 次额度）
-- 先按脚本操作再自由探索：`TESTLAB_ROBO_SCRIPT=docs/testlab/diagnostics.json`（我的 → 车机信息 → 高级排障 → 保存报告文件 / 手机扫码下载）
+- 先按脚本操作再自由探索：`TESTLAB_ROBO_SCRIPT=docs/testlab/diagnostics.json`（我的 → 车机信息 → 诊断报告 → 保存报告文件 / 手机扫码下载）

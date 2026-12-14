@@ -3,7 +3,7 @@
   {"eventType": "DELAYED_MESSAGE_POSTED", "delayTime": 2000},
   {"eventType": "VIEW_CLICKED", "elementDescriptors": [{"text": "车机信息"}]},
   {"eventType": "DELAYED_MESSAGE_POSTED", "delayTime": 4000},
-  {"eventType": "VIEW_CLICKED", "elementDescriptors": [{"text": "高级排障"}]},
+  {"eventType": "VIEW_CLICKED", "elementDescriptors": [{"text": "诊断报告"}]},
   {"eventType": "DELAYED_MESSAGE_POSTED", "delayTime": 2000},
   {"eventType": "VIEW_CLICKED", "elementDescriptors": [{"text": "保存报告文件"}]},
   {"eventType": "DELAYED_MESSAGE_POSTED", "delayTime": 5000},
