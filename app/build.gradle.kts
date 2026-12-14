@@ -21,8 +21,8 @@ android {
         applicationId = "com.ryan.xyzcar"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.1.3"
+        versionCode = 12
+        versionName = "0.1.4"
     }
 
     signingConfigs {
@@ -59,6 +59,22 @@ android {
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = false
+        error += setOf("NewApi", "InlinedApi")
+        disable += setOf(
+            "GradleDependency",
+            "OldTargetApi",
+            "UnusedResources",
+            "MonochromeLauncherIcon",
+            "VectorPath",
+            "IconLocation",
+            "SetTextI18n",
+            "HardcodedText",
+            "ProduceStateDoesNotAssignValue", // Compose 1.7 + Kotlin 2.0 存在 K2 UAST 误报
+        )
     }
 }
 
@@ -100,6 +116,14 @@ dependencies {
 // 供 scripts/login-check.sh 把环境变量传给 LoginCheck
 tasks.withType<Test>().configureEach {
     val step = providers.environmentVariable("XYZ_STEP").orNull
+    if (providers.gradleProperty("pureUnitTests").isPresent) {
+        filter {
+            excludeTestsMatching("com.ryan.xyzcar.UiSnapshots")
+            excludeTestsMatching("com.ryan.xyzcar.UiSnapshots.*")
+            excludeTestsMatching("com.ryan.xyzcar.LoginCheck")
+            excludeTestsMatching("com.ryan.xyzcar.LoginCheck.*")
+        }
+    }
     listOf("XYZ_STEP", "XYZ_APP_VERSION", "XYZ_APP_BUILD", "XYZ_NO_OPEN", "XYZ_SHAPE", "XYZ_SHOW_N", "XYZ_PROBE").forEach { k ->
         providers.environmentVariable(k).orNull?.let { environment(k, it) }
     }
