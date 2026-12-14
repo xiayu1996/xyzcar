@@ -22,12 +22,22 @@ class ReportExportTest {
     }
 
     @Test fun redactMasksSecrets() {
-        val s = DebugLog.redact("error=HTTP 401 x-jike-access-token: abc.def token=xyz123&a=1 phone=13800138000 imei 860000000000001 jwt eyJhbGciOiJI.eyJzdWIiOiIx.sig ok pkg=com.byd.mediacenter uid=1000")
+        val s = DebugLog.redact(
+            "error=HTTP 401 x-jike-access-token: abc.def token=xyz123&a=1 phone=13800138000 " +
+                "imei 860000000000001 jwt eyJhbGciOiJI.eyJzdWIiOiIx.sig " +
+                "vin=LC0CE4CB8N0123456 mac=AA:BB:CC:DD:EE:FF lan=192.168.1.23 mail=test@example.com " +
+                "ver=13.1.22.100 pkg=com.byd.mediacenter uid=1000",
+        )
         assertFalse(s.contains("abc.def"))
         assertFalse(s.contains("xyz123"))
         assertFalse(s.contains("13800138000"))
         assertFalse(s.contains("860000000000001"))
         assertFalse(s.contains("eyJhbGciOiJI"))
+        assertFalse(s.contains("LC0CE4CB8N0123456"))
+        assertFalse(s.contains("AA:BB:CC:DD:EE:FF"))
+        assertFalse(s.contains("192.168.1.23"))
+        assertFalse(s.contains("test@example.com"))
+        assertTrue(s.contains("ver=13.1.22.100"))
         assertTrue(s.contains("pkg=com.byd.mediacenter uid=1000"))
     }
 

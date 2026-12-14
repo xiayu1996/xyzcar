@@ -51,8 +51,8 @@ fun AutoNextBanner(state: PlayerUi, queueSize: Int, onCancel: (String) -> Unit, 
     }
     val justStarted = started?.takeIf { ep?.eid == it.eid && now - it.atElapsed <= AutoNext.SWAP_WINDOW_MS }
     val notice = when {
-        upcoming != null -> AutoNextNotice("接下来 · ${upcoming.reason.label}", upcoming.next.title, "不要自动播", swap = false)
-        justStarted != null && ep != null -> AutoNextNotice("已自动播放 · ${justStarted.reason.label}", ep.title, "换一集", swap = true)
+        upcoming != null -> AutoNextNotice("即将连播 · ${upcoming.reason.label}", upcoming.next.title, "取消", swap = false)
+        justStarted != null && ep != null -> AutoNextNotice("已连播 · ${justStarted.reason.label}", ep.title, "换一集", swap = true)
         else -> null
     }
     // 退场动画期间保留最后的内容

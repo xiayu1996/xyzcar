@@ -91,8 +91,7 @@ internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance
         }
     }
 
-    Text("车机测试", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp))
-    LabSwitch("小迪默认音乐用本应用", "把小迪的默认音乐换成本应用，关闭时换回原来的", music) { on ->
+    LabSwitch("小迪默认音乐", "设为小迪语音默认音乐应用", music) { on ->
         music = on; store.labMusicRole = on
         run("music", on) { if (on) BydBridge.takeMusicRole(ctx, store) else BydBridge.restoreMusicRole(ctx, store) }
     }
@@ -143,22 +142,16 @@ internal fun ExportBar() {
             task("正在保存…") {
                 val text = report()
                 val paths = withContext(Dispatchers.IO) { PublicFiles.save(ctx, CarLab.reportFileName(), "text/plain") { it.write(text.toByteArray()) } }
-                if (paths.isEmpty()) "保存失败，试试「手机扫码下载」" else "已保存。用车机「文件管理」复制到 U 盘，再发给开发者：\n" + paths.joinToString("\n")
+                if (paths.isEmpty()) "保存失败，可尝试「手机扫码下载」" else "已保存：\n" + paths.joinToString("\n")
             }
-        }, modifier = Modifier.heightIn(min = Dims.touch)) { Text("保存报告文件", style = MaterialTheme.typography.titleSmall) }
+        }, modifier = Modifier.heightIn(min = Dims.touch)) { Text("保存报告", style = MaterialTheme.typography.titleSmall) }
         OutlinedButton(onClick = {
             task("正在准备…") {
                 val text = report()
                 val s = withContext(Dispatchers.IO) { LanShare.start(text) }
-                if (s == null) "车机没有连 Wi-Fi，也没有开热点。先让车机连上手机热点，再点一次" else { share = s; "" }
+                if (s == null) "请先连接 Wi-Fi 或开启热点再试" else { share = s; "" }
             }
         }, modifier = Modifier.heightIn(min = Dims.touch)) { Text("手机扫码下载", style = MaterialTheme.typography.titleSmall) }
-        OutlinedButton(onClick = {
-            task("正在复制，可能要半分钟…") {
-                val r = withContext(Dispatchers.IO) { BydBridge.exportMediaApks(ctx) }
-                if (r.isEmpty()) "没有找到媒体中心" else "已复制（给开发者分析音乐源名单）：\n" + r.joinToString("\n")
-            }
-        }, modifier = Modifier.heightIn(min = Dims.touch)) { Text("导出媒体中心安装包", style = MaterialTheme.typography.titleSmall) }
     }
     ResultBox(status)
     share?.let { s -> LanShareDialog(s) { LanShare.stop(); share = null } }

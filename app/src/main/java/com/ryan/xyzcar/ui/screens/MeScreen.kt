@@ -9,9 +9,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
-import com.ryan.xyzcar.data.Updater
 import com.ryan.xyzcar.ui.UpdateState
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -21,6 +18,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -50,6 +48,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
@@ -66,8 +66,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -134,7 +143,6 @@ private fun AccountColumn(vm: AppViewModel) {
             AnimatedContent(user?.nickname, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(150)) }, label = "nick") { n ->
                 Text(n?.ifEmpty { null } ?: "小宇宙账号", style = MaterialTheme.typography.headlineLarge, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = x.sub)
         }
         Spacer(Modifier.width(16.dp))
         Box(
@@ -149,10 +157,12 @@ private fun AccountColumn(vm: AppViewModel) {
         }
     }
     AccountSwitcher(vm)
+    MeGroupTitle("我的收听")
     MenuRow(Icons.Filled.History, "收听历史") { vm.push(Route.History) }
     MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") { vm.push(Route.Queue) }
-    MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") { vm.push(Route.Diagnostics) }
+    MeGroupTitle("应用与设备")
     UpdateRow(vm)
+    MenuRow(Icons.Filled.DirectionsCar, "车机信息") { vm.push(Route.Diagnostics) }
     // 退出登录要点两次，避免在车上误触
     var armed by remember { mutableStateOf(false) }
     LaunchedEffect(armed) { if (armed) { delay(3_000); armed = false } }
@@ -168,6 +178,17 @@ private fun AccountColumn(vm: AppViewModel) {
     InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { runCatching { uri.openUri(REPO_URL) } }
     InfoRow("许可协议", LICENSE_NAME)
     Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp))
+}
+
+@Composable
+internal fun MeGroupTitle(title: String) {
+    Text(
+        title,
+        style = MaterialTheme.typography.labelLarge,
+        color = Xyz.sub,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 20.dp, bottom = 4.dp, start = 4.dp),
+    )
 }
 
 @Composable
@@ -194,79 +215,311 @@ private fun AccountSwitcher(vm: AppViewModel) {
             }
         }
     }
-    MenuRow(Icons.Filled.PersonAdd, "添加账号", "扫码登录另一个小宇宙账号") { vm.addAccount() }
+    MenuRow(Icons.Filled.PersonAdd, "添加账号") { vm.addAccount() }
 }
 
-/** 比亚迪车机不给第三方应用安装权限：安装包另存到「下载/xyzcar/」和 U 盘，用文件管理安装 */
+/** 优先直接调起系统更新弹窗（海豹 08 实测一步完成覆盖更新）；仅系统拒绝时才降级到文件管理 */
 @Composable
 private fun UpdateRow(vm: AppViewModel) {
     val x = Xyz
     val ctx = LocalContext.current
-    var canInstall by remember { mutableStateOf(Updater.canInstall(ctx)) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { canInstall = Updater.canInstall(ctx) }
     val s = vm.update
     val title = when (s) {
         UpdateState.Idle -> "检查更新"
         UpdateState.Checking -> "正在检查更新…"
         UpdateState.Latest -> "已是最新版本"
-        is UpdateState.Available -> "发现新版本 ${s.release.tag}，点击下载"
+        is UpdateState.Available -> "更新到 ${s.release.tag}"
         is UpdateState.Downloading -> "正在下载 ${s.release.tag}"
-        is UpdateState.Ready -> if (canInstall) "安装 ${s.release.tag}" else "用文件管理安装 ${s.release.tag}"
+        is UpdateState.Ready -> if (s.directFailed) "用文件管理安装 ${s.release.tag}" else "立即更新 ${s.release.tag}"
         is UpdateState.Failed -> if (s.release != null) "下载失败，点击重试" else "检查失败，点击重试"
     }
     val hint = when (s) {
+        is UpdateState.Available -> "点击下载并更新"
         is UpdateState.Downloading -> "${(s.progress * 100).toInt()}%"
         is UpdateState.Ready -> when {
-            canInstall -> "下载完成，已校验"
-            s.copies.isEmpty() -> "车机不允许本应用直接安装，安装包也没能另存，请用 U 盘安装"
-            else -> "车机不允许本应用直接安装。安装包已存到 ${s.copies.first()}，点这里打开文件管理，找到它点击安装"
+            !s.directFailed -> "已就绪，点击更新"
+            s.copies.isEmpty() -> "请通过 U 盘安装"
+            else -> "已存至 ${s.copies.first()}，点击打开文件管理"
         }
         is UpdateState.Failed -> s.message
-        else -> "当前 ${BuildConfigInfo.VERSION}"
+        else -> BuildConfigInfo.VERSION
     }
     MenuRow(Icons.Filled.SystemUpdate, title, hint, danger = s is UpdateState.Failed) {
         when (s) {
             UpdateState.Idle, UpdateState.Latest -> vm.checkUpdate(silent = false)
-            is UpdateState.Failed -> if (s.release != null) vm.downloadUpdate() else vm.checkUpdate(silent = false)
-            is UpdateState.Available -> vm.downloadUpdate()
+            is UpdateState.Failed -> if (s.release != null) vm.downloadUpdate(autoLaunch = true) else vm.checkUpdate(silent = false)
+            is UpdateState.Available -> vm.downloadUpdate(autoLaunch = true)
             is UpdateState.Ready -> {
-                val fm = if (canInstall) null else Updater.fileManagerIntent(ctx)
-                val r = runCatching { ctx.startActivity(fm ?: Updater.installIntent(ctx, s.file)) }
-                DebugLog.kv("update", "install_click", "via" to (fm?.component?.packageName ?: fm?.`package` ?: "installer"), "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
+                if (s.directFailed) vm.launchFileManagerInstall(ctx, s.file)
+                else vm.launchDirectInstall(ctx, s.file)
             }
             else -> Unit
         }
     }
     val progress by animateFloatAsState((s as? UpdateState.Downloading)?.progress ?: 1f, tween(300), label = "updateProgress")
-    AnimatedVisibility(s is UpdateState.Downloading, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        LinearProgressIndicator(
-            progress = { progress },
-            color = x.accent,
-            trackColor = x.accentFill,
-            modifier = Modifier.fillMaxWidth().padding(start = 54.dp, end = 8.dp, bottom = 8.dp).height(6.dp).clip(RoundedCornerShape(3.dp)),
-        )
+    val rel = when (s) {
+        is UpdateState.Available -> s.release
+        is UpdateState.Downloading -> s.release
+        is UpdateState.Ready -> s.release
+        else -> null
     }
-    AnimatedVisibility(s is UpdateState.Ready && !canInstall, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        if (s is UpdateState.Ready) TextButton(
-            onClick = {
-                val r = runCatching { ctx.startActivity(Updater.installIntent(ctx, s.file)) }
-                DebugLog.kv("update", "install_click", "via" to "installer_direct", "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
-            },
-            modifier = Modifier.padding(start = 46.dp).heightIn(min = Dims.touch),
-        ) { Text("也可以试试直接安装", style = MaterialTheme.typography.titleSmall, color = x.accent) }
-    }
-    AnimatedVisibility(s is UpdateState.Available, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        TextButton(onClick = vm::skipUpdate, modifier = Modifier.padding(start = 46.dp).heightIn(min = Dims.touch)) {
-            Text("跳过这个版本", style = MaterialTheme.typography.titleSmall, color = x.sub)
+    AnimatedVisibility(rel != null, enter = expandVertically(tween(300)) + fadeIn(tween(260)), exit = shrinkVertically(tween(240)) + fadeOut(tween(180))) {
+        if (rel != null) {
+            UpdateNotesCard(
+                currentVersion = BuildConfigInfo.VERSION,
+                release = rel,
+                state = s,
+                progress = progress,
+                onUpdate = {
+                    when (s) {
+                        is UpdateState.Available -> vm.downloadUpdate(autoLaunch = true)
+                        is UpdateState.Ready -> if (s.directFailed) vm.launchFileManagerInstall(ctx, s.file) else vm.launchDirectInstall(ctx, s.file)
+                        else -> Unit
+                    }
+                },
+                onSkip = if (s is UpdateState.Available) vm::skipUpdate else null,
+            )
         }
     }
-    val notes = when (s) {
-        is UpdateState.Available -> s.release.notes
-        is UpdateState.Ready -> s.release.notes
-        else -> ""
+}
+
+/** 为可滚动容器绘制清晰可见的右侧圆角滚动条（内容超出视口时自动显示，方便车机用户一眼知道可滚动） */
+private fun Modifier.verticalScrollbar(
+    state: androidx.compose.foundation.ScrollState,
+    trackColor: Color,
+    thumbColor: Color,
+    width: androidx.compose.ui.unit.Dp = 5.dp,
+): Modifier = drawWithContent {
+    drawContent()
+    val max = state.maxValue
+    if (max <= 0 || size.height <= 0f) return@drawWithContent
+    val w = width.toPx()
+    val padV = 4.dp.toPx()
+    val trackH = (size.height - padV * 2).coerceAtLeast(1f)
+    val totalContent = size.height + max
+    val thumbH = ((size.height / totalContent) * trackH).coerceIn(28.dp.toPx().coerceAtMost(trackH), trackH)
+    val thumbY = padV + (state.value.toFloat() / max) * (trackH - thumbH)
+    val x = size.width - w
+    val r = CornerRadius(w / 2f)
+    drawRoundRect(trackColor, Offset(x, padV), Size(w, trackH), r)
+    drawRoundRect(thumbColor, Offset(x, thumbY), Size(w, thumbH), r)
+}
+
+/** 参考 Magpie 更新卡片：展示「当前版本 → 最新版本」跨版本中文升级清单；内容较多时带可见滚动条并支持弹窗全览 */
+@Composable
+internal fun UpdateNotesCard(
+    currentVersion: String,
+    release: com.ryan.xyzcar.data.Updater.Release,
+    state: UpdateState,
+    progress: Float,
+    onUpdate: () -> Unit,
+    onSkip: (() -> Unit)?,
+) {
+    val x = Xyz
+    val curTag = if (currentVersion.startsWith("v")) currentVersion else "v$currentVersion"
+    val sections = release.changelog.ifEmpty {
+        release.notes.takeIf { it.isNotBlank() }?.let { listOf(com.ryan.xyzcar.data.Updater.VersionNotes(release.tag, it)) }.orEmpty()
     }
-    AnimatedVisibility(notes.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Text(notes, style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 8, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 54.dp, end = 8.dp, bottom = 12.dp))
+    val totalLines = remember(sections) { sections.sumOf { it.notes.lines().count { l -> l.isNotBlank() } } }
+    val scroll = rememberScrollState()
+    var showFullDialog by remember { mutableStateOf(false) }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 12.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(x.card)
+            .border(1.dp, x.border, RoundedCornerShape(20.dp))
+            .padding(18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("发现新版本", style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Text(curTag, style = MaterialTheme.typography.labelMedium, color = x.sub)
+            Text("→", style = MaterialTheme.typography.labelMedium, color = x.sub)
+            Text(
+                release.tag,
+                style = MaterialTheme.typography.labelMedium,
+                color = x.accentText,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.clip(RoundedCornerShape(50)).background(x.accentFill).padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        if (sections.isNotEmpty()) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .verticalScrollbar(scroll, x.fill, x.sub.copy(alpha = 0.45f))
+                    .verticalScroll(scroll)
+                    .padding(end = 12.dp),
+            ) {
+                ChangelogContent(sections)
+            }
+            if (sections.size > 1 || totalLines > 6) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .pressable(pressedScale = 0.96f) { showFullDialog = true }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                ) {
+                    Text(
+                        if (sections.size > 1) "展开全部 ${sections.size} 个版本的更新内容" else "查看完整更新内容",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = x.accentText,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = x.accentText, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+        UpdateActionBar(state, progress, onUpdate, onSkip)
+    }
+
+    if (showFullDialog) {
+        UpdateChangelogDialog(
+            curTag = curTag,
+            release = release,
+            sections = sections,
+            state = state,
+            progress = progress,
+            onUpdate = { showFullDialog = false; onUpdate() },
+            onSkip = onSkip?.let { skip -> { showFullDialog = false; skip() } },
+            onClose = { showFullDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun ChangelogContent(sections: List<com.ryan.xyzcar.data.Updater.VersionNotes>) {
+    val x = Xyz
+    sections.forEachIndexed { idx, sec ->
+        if (sections.size > 1) {
+            if (idx > 0) Spacer(Modifier.height(6.dp))
+            Text(
+                sec.tag,
+                style = MaterialTheme.typography.labelLarge,
+                color = x.accentText,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(x.accentFill.copy(alpha = 0.7f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        sec.notes.lines().filter { it.isNotBlank() }.forEach { line ->
+            val isHeading = line.startsWith("【") && line.endsWith("】")
+            Text(
+                line,
+                style = if (isHeading) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium,
+                color = if (isHeading) x.text else x.sub,
+                fontWeight = if (isHeading) FontWeight.SemiBold else FontWeight.Normal,
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpdateActionBar(
+    state: UpdateState,
+    progress: Float,
+    onUpdate: () -> Unit,
+    onSkip: (() -> Unit)?,
+) {
+    val x = Xyz
+    if (state is UpdateState.Downloading) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LinearProgressIndicator(
+                progress = { progress },
+                color = x.accent,
+                trackColor = x.accentFill,
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+            )
+            Text("正在下载 ${(progress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, color = x.sub)
+        }
+    } else {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            com.ryan.xyzcar.ui.components.BigButton(
+                text = if (state is UpdateState.Ready && state.directFailed) "打开文件管理" else "立即更新",
+                onClick = onUpdate,
+            )
+            if (onSkip != null) {
+                TextButton(onClick = onSkip, modifier = Modifier.heightIn(min = Dims.touch)) {
+                    Text("跳过此版本", style = MaterialTheme.typography.titleSmall, color = x.sub)
+                }
+            }
+        }
+    }
+}
+
+/** 独立可滚动更新说明弹窗：固定顶栏与底栏，中间带清晰滚动条，跨再多版本也不裁切 */
+@Composable
+private fun UpdateChangelogDialog(
+    curTag: String,
+    release: com.ryan.xyzcar.data.Updater.Release,
+    sections: List<com.ryan.xyzcar.data.Updater.VersionNotes>,
+    state: UpdateState,
+    progress: Float,
+    onUpdate: () -> Unit,
+    onSkip: (() -> Unit)?,
+    onClose: () -> Unit,
+) {
+    val x = Xyz
+    val scroll = rememberScrollState()
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onClose,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier
+                    .widthIn(max = 680.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = (maxHeight * 0.86f).coerceAtLeast(320.dp))
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(x.card)
+                    .border(1.dp, x.border, RoundedCornerShape(24.dp))
+                    .padding(24.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("更新内容", style = MaterialTheme.typography.headlineSmall, color = x.text, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.weight(1f))
+                    Text(curTag, style = MaterialTheme.typography.labelLarge, color = x.sub)
+                    Text("→", style = MaterialTheme.typography.labelLarge, color = x.sub)
+                    Text(
+                        release.tag,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = x.accentText,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).background(x.accentFill).padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+                Hairline()
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .verticalScrollbar(scroll, x.fill, x.sub.copy(alpha = 0.50f), width = 6.dp)
+                        .verticalScroll(scroll)
+                        .padding(end = 16.dp),
+                ) {
+                    ChangelogContent(sections)
+                }
+                Hairline()
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Box(Modifier.weight(1f)) { UpdateActionBar(state, progress, onUpdate, onSkip) }
+                    TextButton(onClick = onClose, modifier = Modifier.heightIn(min = Dims.touch)) {
+                        Text("关闭", style = MaterialTheme.typography.titleSmall, color = x.sub)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -314,7 +567,6 @@ private fun SettingsColumn(vm: AppViewModel) {
         }
     }
     Text("显示大小", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 6.dp))
-    Text("调整文字、图标和界面的整体大小", style = MaterialTheme.typography.bodyMedium, color = x.sub)
     TickSlider(vm.sizeLevel, SIZE_LABELS, vm::updateSize)
     Text(
         "示例：vol.275 桃酥辣条干脆面",
@@ -322,8 +574,84 @@ private fun SettingsColumn(vm: AppViewModel) {
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(16.dp)).background(x.fill).padding(20.dp),
     )
     PlaybackSettings(vm)
-    CarLabSection()
+    AutoUpdateSettings(vm.autoUpdate, vm::updateAutoUpdate)
+    AdvancedCarSection()
     Spacer(Modifier.height(24.dp))
+}
+
+@Composable
+internal fun AutoUpdateSettings(autoUpdate: Boolean, onChange: (Boolean) -> Unit) {
+    val x = Xyz
+    Text("应用更新", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 12.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        RadioOptionCard(
+            title = "自动升级",
+            hint = "后台自动下载新版本，就绪后提醒更新",
+            selected = autoUpdate,
+            onClick = { onChange(true) },
+        )
+        RadioOptionCard(
+            title = "手动检查",
+            hint = "仅在点击检查更新时获取新版本",
+            selected = !autoUpdate,
+            onClick = { onChange(false) },
+        )
+    }
+}
+
+@Composable
+private fun RadioOptionCard(title: String, hint: String, selected: Boolean, onClick: () -> Unit) {
+    val x = Xyz
+    val border by animateColorAsState(if (selected) x.accent else x.border, tween(250), label = "radioBorder")
+    val bg by animateColorAsState(if (selected) x.accentFill.copy(alpha = 0.55f) else x.card, tween(250), label = "radioBg")
+    val stroke by animateDpAsState(if (selected) 2.5.dp else 1.dp, tween(250), label = "radioStroke")
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 80.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(bg)
+            .border(stroke, border, RoundedCornerShape(18.dp))
+            .semantics { contentDescription = "$title${if (selected) "，已选中" else ""}" }
+            .pressable(pressedScale = 0.985f) { onClick() }
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(28.dp).clip(CircleShape).border(2.dp, if (selected) x.accent else x.border, CircleShape),
+        ) {
+            val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "radioDot")
+            Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
+        }
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
+        }
+    }
+}
+
+@Composable
+private fun AdvancedCarSection() {
+    val x = Xyz
+    var expanded by remember { mutableStateOf(false) }
+    Spacer(Modifier.height(28.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = Dims.touch)
+            .clip(RoundedCornerShape(16.dp))
+            .pressable(pressedScale = 0.985f) { expanded = !expanded }
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+    ) {
+        Text("实验功能", style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
+        Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "收起" else "展开", tint = x.sub, modifier = Modifier.size(30.dp))
+    }
+    AnimatedVisibility(expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        Column(Modifier.padding(top = 4.dp)) { CarLabSection() }
+    }
 }
 
 @Composable
@@ -333,12 +661,12 @@ private fun PlaybackSettings(vm: AppViewModel) {
     var auto by remember { mutableStateOf(local.autoContinue) }
     var fresh by remember { mutableStateOf(local.autoFresh) }
     Text("播放", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp))
-    LabSwitch("播完自动续播", "播放列表为空时，接着播补旧集的下一集或没听完的单集", auto) {
+    LabSwitch("播完自动连播", "听完后自动接着播下一集或未听完的单集", auto) {
         auto = it; local.autoContinue = it
         if (!it) com.ryan.xyzcar.player.AutoNext.plan.value = null
     }
     AnimatedVisibility(auto, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column { LabSwitch("也播订阅新更新", "都没有时，播 3 天内更新、还没听过的单集", fresh) { fresh = it; local.autoFresh = it } }
+        Column { LabSwitch("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", fresh) { fresh = it; local.autoFresh = it } }
     }
 }
 
@@ -453,9 +781,14 @@ private tailrec fun android.content.Context.activity(): Activity? = when (this) 
     else -> null
 }
 
-/** 原始数据只进导出的报告，屏幕上不列 */
+private data class DiagItem(val label: String, val value: String, val blurDefault: Boolean = false)
+
+/**
+ * 车机信息页：只展示对排查播客 App 有意义的信息；
+ * 涉及设备与固件标识的行默认柔和模糊，直接点击文字本身切换清晰/模糊，零多余按钮与说明废话。
+ */
 @Composable
-fun DiagnosticsScreen(onBack: (() -> Unit)?) {
+fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.data.SIZE_DEFAULT) {
     val x = Xyz
     val ctx = LocalContext.current
     val conf = LocalConfiguration.current
@@ -464,28 +797,119 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
                 runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
-            } ?: "读不到"
+            }
         }
     }
-    val rows = listOf(
-        "App 版本" to BuildConfigInfo.VERSION,
-        "车机系统" to android.os.Build.DISPLAY,
-        "Android" to "${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）",
-        "整屏与密度" to "${disp.displayWidthPx} × ${disp.displayHeightPx} px · 系统 ${"%.2f".format(disp.systemDensity)} → 适配 ${"%.2f".format(disp.autoDensity)}",
-        "当前窗口" to "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.activity()?.isInMultiWindowMode == true) "，分屏中" else "",
-        "小迪默认音乐" to (music ?: "…"),
-    )
+    val idx = sizeLevel.coerceIn(0, SIZE_LABELS.lastIndex)
+    val rows = buildList {
+        add(DiagItem("应用版本", BuildConfigInfo.VERSION))
+        add(DiagItem("Android 版本", "Android ${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）"))
+        add(DiagItem("屏幕分辨率", "${disp.displayWidthPx} × ${disp.displayHeightPx} px"))
+        add(DiagItem("界面缩放", "系统 ${"%.2f".format(disp.systemDensity)}× → 适配 ${"%.2f".format(disp.autoDensity)}× · ${SIZE_LABELS[idx]}"))
+        add(DiagItem("当前窗口", "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.activity()?.isInMultiWindowMode == true) " · 分屏" else ""))
+        add(DiagItem("设备型号", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifEmpty { "未知" }, blurDefault = true))
+        add(DiagItem("系统版本", android.os.Build.DISPLAY.ifEmpty { "未知" }, blurDefault = true))
+        music?.let { add(DiagItem("小迪默认音乐", it, blurDefault = true)) }
+    }
+    var revealed by remember { mutableStateOf(emptySet<String>()) }
+    var toolsExpanded by remember { mutableStateOf(false) }
+
     ScreenHeader("车机信息", onBack)
-    Text("出问题时保存报告或用手机扫码下载，发给开发者", style = MaterialTheme.typography.bodyMedium, color = x.sub)
-    ExportBar()
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
-        rows.forEach { (k, v) ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                Text(k, style = MaterialTheme.typography.bodyLarge, color = x.sub, modifier = Modifier.weight(0.35f))
-                Text(v, style = MaterialTheme.typography.bodyLarge, color = x.text, modifier = Modifier.weight(0.65f))
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        rows.forEach { item ->
+            val shown = !item.blurDefault || item.label in revealed
+            DiagRow(item.label) {
+                if (item.blurDefault) {
+                    BlurredTextValue(
+                        value = item.value,
+                        revealed = shown,
+                        onToggle = {
+                            revealed = if (item.label in revealed) revealed - item.label else revealed + item.label
+                        },
+                    )
+                } else {
+                    Text(item.value, style = MaterialTheme.typography.bodyLarge, color = x.text)
+                }
             }
-            Hairline()
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = Dims.touch)
+                .clip(RoundedCornerShape(16.dp))
+                .pressable(pressedScale = 0.985f) { toolsExpanded = !toolsExpanded }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+        ) {
+            Text("诊断报告", style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
+            Icon(if (toolsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (toolsExpanded) "收起" else "展开", tint = x.sub, modifier = Modifier.size(30.dp))
+        }
+        AnimatedVisibility(toolsExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column { ExportBar() }
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun DiagRow(label: String, valueContent: @Composable () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = Xyz.sub, modifier = Modifier.weight(0.32f))
+        Box(Modifier.weight(0.68f)) { valueContent() }
+    }
+    Hairline()
+}
+
+/**
+ * 柔和文字模糊：默认对文本自身做高斯模糊遮盖，直接点击文字平滑变清晰，再点恢复模糊。
+ * API 31+ 走原生 Modifier.blur；API 24–30 及截图环境用 Paint BlurMaskFilter 呈现一致的柔焦文字效果。
+ */
+@Composable
+private fun BlurredTextValue(value: String, revealed: Boolean, onToggle: () -> Unit) {
+    val x = Xyz
+    val style = MaterialTheme.typography.bodyLarge
+    val blurFrac by animateFloatAsState(if (revealed) 0f else 1f, tween(240), label = "blurFrac")
+    val useNativeBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+        android.os.Build.FINGERPRINT != "robolectric" &&
+        !android.os.Build.DISPLAY.contains("test-keys")
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .semantics { contentDescription = if (revealed) value else "已模糊，点击显示" }
+            .pressable(pressedScale = 0.99f) { onToggle() }
+            .padding(vertical = 4.dp),
+    ) {
+        if (blurFrac <= 0.01f) {
+            Text(value, style = style, color = x.text)
+        } else if (useNativeBlur) {
+            Text(
+                value,
+                style = style,
+                color = x.text.copy(alpha = 0.72f + 0.28f * (1f - blurFrac)),
+                modifier = Modifier.blur((9.5f * blurFrac).dp, BlurredEdgeTreatment.Unbounded),
+            )
+        } else {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val textSizePx = with(density) { style.fontSize.toPx() }
+            val blurPx = with(density) { (8.5f * blurFrac).dp.toPx() }.coerceAtLeast(1f)
+            val colorArgb = x.text.copy(alpha = 0.52f).toArgb()
+            val preview = remember(value) { value.take(28) }
+            Canvas(Modifier.fillMaxWidth().height(with(density) { (textSizePx * 1.45f).toDp() })) {
+                drawIntoCanvas { canvas ->
+                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = colorArgb
+                        textSize = textSizePx
+                        maskFilter = android.graphics.BlurMaskFilter(blurPx, android.graphics.BlurMaskFilter.Blur.NORMAL)
+                    }
+                    val baseline = (size.height - (paint.descent() + paint.ascent())) / 2f
+                    canvas.nativeCanvas.drawText(preview, 0f, baseline, paint)
+                }
+            }
+        }
     }
 }

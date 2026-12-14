@@ -39,16 +39,24 @@ object DebugLog {
         return if (s.isEmpty() || s.any { it == ' ' || it == '"' }) "\"" + s.replace("\"", "'") + "\"" else s
     }
 
-    private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
+    private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
     private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
     private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
+    private val EMAIL = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+    private val MAC = Regex("(?i)\\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\\b")
+    private val IPV4 = Regex("\\b(?:192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})\\b")
+    private val VIN = Regex("\\b[A-HJ-NPR-Z0-9]{17}\\b")
     private val LONG_DIGITS = Regex("(?<![\\d.])\\d{14,20}(?![\\d.])")
 
-    /** 14~20 位数字串按 IMEI / ICCID 打码 */
+    /** 兜底脱敏：token、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
     fun redact(s: String): String = s
         .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(JWT, "<jwt>")
         .replace(PHONE, "<phone>")
+        .replace(EMAIL, "<email>")
+        .replace(MAC, "<mac>")
+        .replace(IPV4, "<ip>")
+        .replace(VIN) { m -> if (m.value.any { it.isDigit() } && m.value.any { it.isLetter() }) "<vin>" else m.value }
         .replace(LONG_DIGITS, "<digits>")
 
     /** 去掉时间戳后连续重复的行合并成一行，末尾加 `x次数` */
