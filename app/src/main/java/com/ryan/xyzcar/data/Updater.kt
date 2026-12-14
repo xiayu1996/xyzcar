@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -18,9 +21,16 @@ class Updater(
     private val dir: File,
     private val sources: List<Source> = DEFAULT_SOURCES,
 ) {
-    data class Source(val name: String, val latestApi: String, val downloadBase: String)
+    data class Source(
+        val name: String,
+        val latestApi: String,
+        val downloadBase: String,
+        val releasesApi: String = latestApi.removeSuffix("/latest") + "?per_page=20",
+    )
 
-    data class Release(val tag: String, val notes: String) {
+    data class VersionNotes(val tag: String, val notes: String)
+
+    data class Release(val tag: String, val notes: String, val changelog: List<VersionNotes> = emptyList()) {
         val version get() = tag.removePrefix("v")
         val apkName get() = "xyzcar-$version.apk"
     }
@@ -32,7 +42,37 @@ class Updater(
         val errors = mutableListOf<String>()
         for (s in sources) {
             try {
-                return parseLatest(getLatest(s)) ?: throw IOException("返回内容不对")
+                return parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
+            } catch (e: Exception) {
+                errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+        throw IOException(errors.joinToString("；"))
+    }
+
+    /**
+     * 拉取发行版列表，汇总从 [currentVersion] 到最新版之间跨越的所有版本中文更新说明；
+     * 若列表接口不可用则自动回退到单版 /latest 接口。
+     */
+    fun check(currentVersion: String): Release {
+        val errors = mutableListOf<String>()
+        for (s in sources) {
+            try {
+                val list = runCatching { parseReleases(getCached(s.name + "_list", s.releasesApi)) }.getOrNull().orEmpty()
+                if (list.isNotEmpty()) {
+                    val sorted = list.sortedWith { a, b -> compareVersions(b.version, a.version) }
+                    val top = sorted.first()
+                    val newer = sorted.filter { isNewer(it.version, currentVersion) }
+                    val sections = newer.mapNotNull { r ->
+                        r.notes.takeIf { it.isNotBlank() }?.let { VersionNotes(r.tag, it) }
+                    }
+                    return top.copy(changelog = sections)
+                }
+                val single = parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
+                val sections = if (isNewer(single.version, currentVersion) && single.notes.isNotBlank()) {
+                    listOf(VersionNotes(single.tag, single.notes))
+                } else emptyList()
+                return single.copy(changelog = sections)
             } catch (e: Exception) {
                 errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
             }
@@ -66,12 +106,12 @@ class Updater(
         throw IOException(errors.joinToString("；"))
     }
 
-    private fun getLatest(s: Source): String {
-        val key = s.name.lowercase().filter { it.isLetterOrDigit() }
+    private fun getCached(cacheName: String, url: String): String {
+        val key = cacheName.lowercase().filter { it.isLetterOrDigit() || it == '_' }
         val bodyFile = File(metaDir, "$key.json")
         val tagFile = File(metaDir, "$key.etag")
         val etag = if (bodyFile.exists() && tagFile.exists()) runCatching { tagFile.readText() }.getOrNull() else null
-        val req = Request.Builder().url(s.latestApi).header("Accept", "application/json")
+        val req = Request.Builder().url(url).header("Accept", "application/json")
             .apply { if (!etag.isNullOrEmpty()) header("If-None-Match", etag) }.build()
         http.newCall(req).execute().use { resp ->
             if (resp.code == 304 && etag != null) return bodyFile.readText()
@@ -137,30 +177,78 @@ class Updater(
         private val json = Json { ignoreUnknownKeys = true }
 
         fun parseLatest(text: String): Release? = runCatching {
-            val o = json.parseToJsonElement(text).jsonObject
-            val tag = o["tag_name"]?.jsonPrimitive?.content?.takeIf { it.startsWith("v") } ?: return null
-            Release(tag, cleanNotes(o["body"]?.jsonPrimitive?.content.orEmpty()))
+            parseReleaseObj(json.parseToJsonElement(text).jsonObject)
         }.getOrNull()
 
+        fun parseReleases(text: String): List<Release> = runCatching {
+            val arr = json.parseToJsonElement(text) as? JsonArray ?: return emptyList()
+            arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                if (o["draft"]?.jsonPrimitive?.booleanOrNull == true || o["prerelease"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+                parseReleaseObj(o)
+            }
+        }.getOrDefault(emptyList())
+
+        private fun parseReleaseObj(o: JsonObject): Release? {
+            val tag = o["tag_name"]?.jsonPrimitive?.content?.takeIf { it.startsWith("v") } ?: return null
+            val raw = o["body"]?.jsonPrimitive?.content.orEmpty()
+            return Release(tag, cleanNotes(raw, tag))
+        }
+
         /** 按数字逐段比较：0.0.10 > 0.0.9 */
-        fun isNewer(remote: String, current: String): Boolean {
+        fun compareVersions(remote: String, current: String): Int {
             val a = remote.removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
             val b = current.removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
             for (i in 0 until maxOf(a.size, b.size)) {
                 val d = a.getOrElse(i) { 0 } - b.getOrElse(i) { 0 }
-                if (d != 0) return d > 0
+                if (d != 0) return d
             }
-            return false
+            return 0
         }
+
+        fun isNewer(remote: String, current: String): Boolean = compareVersions(remote, current) > 0
 
         fun parseSha(text: String): String? = Regex("^[0-9a-fA-F]{64}").find(text.trim())?.value?.lowercase()
 
-        /** 去掉标题、作者链接和 Full Changelog 行，列表改成圆点 */
-        fun cleanNotes(body: String): String = body.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("**Full Changelog") }
-            .map { it.replace(Regex(" by @\\S+ in \\S+$"), "").replace(Regex("^[*-] "), "• ") }
-            .joinToString("\n")
+        private val HAS_CJK = Regex("[\\u4e00-\\u9fff]")
+        private val COMMIT_PREFIX = Regex("^(feat|fix|perf|refactor)(?:\\([^)]*\\))?!?:\\s*", RegexOption.IGNORE_CASE)
+
+        /** 已发布的早期英文 Release 中文摘要兜底，保证跨老版本升级也能用中文清晰呈现 */
+        private val HISTORICAL_CN_NOTES = mapOf(
+            "v0.1.3" to "• 修复：向下兼容 Android 7.0+（覆盖老款 DiLink 1.0/2.0 车机）\n• 修复：启用 V1 + V2 双签名，解决部分车机安装提示安装包无法解析",
+            "v0.1.2" to "• 新增：多车型分辨率自动密度适配，解决 2K/3K 车机文字与图标偏小\n• 优化：「显示大小」升级为全局 5 档协同缩放\n• 优化：超宽带鱼屏、准方形大窗与分屏排版自适应",
+            "v0.1.1" to "• 新增：全屏播放页右侧「播放列表」面板\n• 优化：全屏播放页默认展示文字稿、氛围背景与播放按钮微动效\n• 优化：精简各页面冗余提示文案",
+            "v0.1.0" to "• 优化：发现页与推荐页定位分离，推荐支持 19 个官方分类分页\n• 修复：车机播放进度与手机端收听历史双向同步\n• 优化：全屏播放页外环进度与纯图标操作栏",
+        )
+
+        /** 清理 Release 说明：保留中文分类与列表项；历史纯英文 commit 列表自动转中文摘要或前缀本地化 */
+        fun cleanNotes(body: String, tag: String = ""): String {
+            if (tag.isNotEmpty() && !HAS_CJK.containsMatchIn(body)) {
+                HISTORICAL_CN_NOTES[tag]?.let { return it }
+            }
+            return body.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("**Full Changelog") && !it.startsWith("## What's Changed") }
+                .mapNotNull { line ->
+                    when {
+                        line.startsWith("### ") -> line.removePrefix("### ").trim().takeIf { it.isNotEmpty() }?.let { "【$it】" }
+                        line.startsWith("#") -> null
+                        else -> {
+                            val stripped = line.replace(Regex(" by @\\S+ in \\S+$"), "").replace(Regex("^[*-]\\s+"), "")
+                            val localized = COMMIT_PREFIX.replace(stripped) { m ->
+                                when (m.groupValues[1].lowercase()) {
+                                    "feat" -> "新增："
+                                    "fix" -> "修复："
+                                    "perf" -> "优化："
+                                    else -> "调整："
+                                }
+                            }
+                            "• $localized"
+                        }
+                    }
+                }
+                .joinToString("\n")
+        }
 
         fun sha256(f: File): String {
             val md = MessageDigest.getInstance("SHA-256")

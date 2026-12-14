@@ -64,7 +64,7 @@ class UpdaterTest {
         serve(github)
         val r = updater().latest()
         assertEquals("v0.0.3", r.tag)
-        assertEquals("• feat(ui): add update", r.notes)
+        assertEquals("• 新增：add update", r.notes)
     }
 
     @Test fun latestUsesEtagAnd304() {
@@ -96,7 +96,7 @@ class UpdaterTest {
         val u = updater()
         val r = u.latest()
         u.download(r) {}
-        assertTrue(File(dir, "meta/gitee.etag").exists())
+        assertTrue(File(dir, "meta/gitee_latest.etag").exists())
     }
 
     @Test fun latestFailsWithBothReasons() {
@@ -143,5 +143,31 @@ class UpdaterTest {
         assertNull(Updater.parseLatest("""{"message":"404 Not Found"}"""))
         assertNull(Updater.parseSha("abc"))
         assertEquals(sha, Updater.parseSha("${sha.uppercase()}  file.apk"))
+    }
+
+    @Test fun checkAggregatesChineseChangelogAcrossVersions() {
+        val listBody = """[
+            {"tag_name":"v0.1.4","body":"### 新功能\n- 多端播放进度与正在听无缝同步\n- 节目简介支持图文混排与动效时间轴"},
+            {"tag_name":"v0.1.3","body":"- fix(compat): lower minSdk to 24"},
+            {"tag_name":"v0.1.2","body":"- feat(ui): normalize display density"},
+            {"tag_name":"v0.1.1","body":"- feat(ui): add queue panel"}
+        ]"""
+        gitee.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/releases?per_page=20" -> MockResponse().setBody(listBody)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val u = Updater(
+            OkHttpClient(),
+            dir,
+            listOf(Updater.Source("Gitee", gitee.url("/releases/latest").toString(), gitee.url("/dl").toString().trimEnd('/'))),
+        )
+        val r = u.check("0.1.2")
+        assertEquals("v0.1.4", r.tag)
+        assertEquals(listOf("v0.1.4", "v0.1.3"), r.changelog.map { it.tag })
+        assertTrue(r.changelog[0].notes.contains("【新功能】"))
+        assertTrue(r.changelog[0].notes.contains("多端播放进度与正在听无缝同步"))
+        assertTrue("历史英文发布自动转中文摘要", r.changelog[1].notes.contains("Android 7.0+"))
     }
 }

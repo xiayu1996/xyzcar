@@ -127,6 +127,11 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getString("notified_update", "") ?: ""
         set(v) = prefs.edit().putString("notified_update", v).apply()
 
+    /** 是否接受自动升级：开启后自动检查并在后台下载新版本，关闭则仅在用户手动检查时获取 */
+    var autoUpdate: Boolean
+        get() = prefs.getBoolean("auto_update", true)
+        set(v) = prefs.edit().putBoolean("auto_update", v).apply()
+
     /** 小迪默认音乐设为本应用 */
     var labMusicRole: Boolean
         get() = prefs.getBoolean("lab_music_role", false)
