@@ -1,0 +1,91 @@
+name: 问题反馈（Bug Report）
+description: 反馈闪退、登录异常、播放/进度不同步、分屏或车机兼容问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请打开 App **「我的 → 车机信息」** 对照填写以下信息。提交前请确认截图与文本不含个人隐私信息。
+
+  - type: input
+    id: app_version
+    attributes:
+      label: 软件版本
+      description: 可在「我的」底部或「我的 → 车机信息 → App 版本」查看
+      placeholder: 例如：0.1.3
+    validations:
+      required: true
+
+  - type: input
+    id: car_model
+    attributes:
+      label: 车型与车机系统
+      description: 请填写具体车型、车机系统版本 / OTA 版本
+      placeholder: 例如：比亚迪海豹 08 EV / DiLink 150 OTA V1.1.1（或 极氪 001 / 小鹏 P7 等）
+    validations:
+      required: true
+
+  - type: input
+    id: android_version
+    attributes:
+      label: Android 版本与 API
+      description: 可在「我的 → 车机信息 → Android」查看
+      placeholder: 例如：Android 14（API 34）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - 播放与多端进度同步
+        - 扫码登录 / 多账号
+        - 分辨率 / 缩放 / 界面排版
+        - 分屏 / 旋转屏
+        - 方向盘按键 / 语音 / 音频焦点
+        - 安装 / 应用内更新
+        - 闪退 / 卡顿 / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请尽量写清触发问题的操作顺序
+      placeholder: |
+        1. 打开 App 并进入「...」
+        2. 点击「...」
+        3. 出现异常现象
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实际现象与预期效果
+      description: 发生了什么？你期望的正常表现是什么？
+      placeholder: |
+        实际现象：...
+        预期效果：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 关键截图 / 车机信息 / 诊断报告（强烈建议）
+      description: 请附上问题现场截图、拍照或导出的诊断报告（如有）
+      placeholder: 在此粘贴截图或诊断信息...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 提交前脱敏确认
+      options:
+        - label: 我已确认提交的文字、截图或诊断信息不包含手机号、车架号（VIN）、车牌号、账号凭证等个人隐私信息
+          required: true

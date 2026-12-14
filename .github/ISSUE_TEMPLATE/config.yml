@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 下载最新版本（GitHub Releases）
+    url: https://github.com/xiayu1996/xyzcar/releases
+    about: 反馈问题前请先确认是否已升级到最新版本（国内也可在 App「我的 → 检查更新」或 Gitee 发行版更新）
+  - name: 使用说明与已知限制（README）
+    url: https://github.com/xiayu1996/xyzcar#readme
+    about: 查看安装方式、车机功能说明与已知系统限制

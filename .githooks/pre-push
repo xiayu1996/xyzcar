@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 推送前自动把关：
+# - 普通推送：跑秒级静态卫生检查（scripts/check-code.sh）
+# - 推送 v* 发版标签：自动执行完整发版前门禁（scripts/release-check.sh）
+set -euo pipefail
+
+zero="0000000000000000000000000000000000000000"
+release_tags=()
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "${local_ref:-}" ] || continue
+  [ "$local_sha" != "$zero" ] || continue
+  case "$local_ref" in
+    refs/tags/v*)
+      release_tags+=("${local_ref#refs/tags/}")
+      ;;
+  esac
+done
+
+if [ "${#release_tags[@]}" -gt 0 ]; then
+  for tag in "${release_tags[@]}"; do
+    echo "pre-push: 检测到发版标签 ${tag}，执行发版前检查..."
+    ./scripts/release-check.sh "$tag"
+  done
+else
+  ./scripts/check-code.sh
+fi

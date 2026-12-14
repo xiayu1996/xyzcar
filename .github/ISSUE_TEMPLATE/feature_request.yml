@@ -1,0 +1,35 @@
+name: 功能建议（Feature Request）
+description: 提出新功能想法或交互体验改进建议
+title: "[建议]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！本项目聚焦车内驾驶场景下的听播客体验（大触控、少干扰），社区社交类功能（评论、点赞、动态）与离线下载暂不在规划内。
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与痛点
+      description: 在什么开车/车机场景下遇到不便？
+      placeholder: 例如：在车上切换账号或刚上车时...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的交互或效果
+      description: 你希望如何实现，或者参考了哪些优秀做法？
+      placeholder: 清晰描述你期望的界面或行为...
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: 使用的车型与软件版本（选填）
+      placeholder: 例如：比亚迪海豹 08 EV / v0.1.3
+    validations:
+      required: false

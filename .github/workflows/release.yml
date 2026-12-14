@@ -59,8 +59,10 @@ jobs:
             echo "keyPassword=$KEY_PASSWORD"
           } > signing/signing.properties
 
-      - name: Unit tests
-        run: ./gradlew --no-daemon testDebugUnitTest --tests '*ParsingTest' --tests '*AuthFlowTest' --tests '*PagedHolderTest' --tests '*UpdaterTest'
+      - name: Code hygiene & unit tests & lint
+        run: |
+          ./scripts/check-code.sh
+          ./gradlew --no-daemon testDebugUnitTest -PpureUnitTests lintDebug
 
       - name: Build release APK
         run: ./gradlew --no-daemon assembleRelease
@@ -80,11 +82,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 更新说明 = 上个 tag 以来的 feat / fix / perf 提交标题（App 内「检查更新」会显示）
-          prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
-          git log --no-merges --pretty='%s' "${prev:+$prev..}$GITHUB_REF_NAME" \
-            | grep -E '^(feat|fix|perf)(\(|!|:)' | sed 's/^/- /' > notes.md || true
-          [ -s notes.md ] || echo "- maintenance release" > notes.md
+          # 优先读取 CHANGELOG.md 中对应版本的中文更新说明（供 App 内「检查更新」直接展示）
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 ~ "^## " tag "([[:space:]]|$)" { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > notes.md || true
+          if [ ! -s notes.md ]; then
+            prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+            git log --no-merges --pretty='%s' "${prev:+$prev..}$GITHUB_REF_NAME" \
+              | grep -E '^(feat|fix|perf)(\(|!|:)' | sed 's/^/- /' > notes.md || true
+          fi
+          [ -s notes.md ] || echo "- 常规维护与稳定性优化" > notes.md
           gh release create "$GITHUB_REF_NAME" "xyzcar-$VERSION.apk" "xyzcar-$VERSION.apk.sha256" \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
 
