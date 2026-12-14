@@ -45,6 +45,18 @@ class PlaybackService : MediaSessionService() {
     /** 追踪当前正在播放的单集与位置：切集时 exo.currentMediaItem 已是新单集，靠它把上一集最后进度报出去 */
     private var trackedEpisode: Episode? = null
     private var trackedPositionMs = 0L
+    /** > 0 表示正在做本地恢复或远端静默同步，绝不触发覆写 savedAt 或反向上报 */
+    private var suppressSyncDepth = 0
+    /** 只有本端真实出声播放或用户主动拖动/快进快退后才为 true，防止“只打开看一眼”污染多端进度与历史 */
+    private var sessionDirty = false
+    /** 本轮起播是否已经向服务端上报过至少一次（首播 3 秒后尽快上报，防止短听断电丢进度） */
+    private var reportedCurrentOnce = false
+    private var playingSinceMs = 0L
+
+    private inline fun runSuppressed(block: () -> Unit) {
+        suppressSyncDepth++
+        try { block() } finally { suppressSyncDepth-- }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -83,39 +95,97 @@ class PlaybackService : MediaSessionService() {
             .setCallback(SessionCallback())
             .build()
 
-        // 启动即恢复上次的单集（不自动播放），车机媒体卡片能立刻显示
+        // 启动即静默恢复上次的单集（不自动播放、不改 savedAt、不上报服务端），车机媒体卡片能立刻显示
         app.local.lastPlayed?.let { last ->
-            trackedEpisode = last.episode
-            trackedPositionMs = last.positionMs
-            exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
-            exo.prepare()
+            runSuppressed {
+                trackedEpisode = last.episode
+                trackedPositionMs = last.positionMs
+                sessionDirty = false
+                reportedCurrentOnce = false
+                exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
+                exo.prepare()
+            }
         }
         scope.launch { runCatching { app.repo.flushPendingProgress() } }
         current = this
     }
 
-    /** 先在旧账号名下存续播点；上报最多等 5 秒，失败留在旧账号的待补发里 */
+    /**
+     * 将远端同步得到的最新单集/进度静默应用到播放器与本地续播点：
+     * - 仅在未播放状态下生效，绝不打断用户当前收听
+     * - 保留服务端真实 playedAtMs，不触发反向上报与收听历史污染
+     */
+    fun applyRemoteSync(ep: Episode, positionMs: Long, playedAtMs: Long, switchEpisode: Boolean): Boolean {
+        if (!::exo.isInitialized || exo.isPlaying || exo.playWhenReady) return false
+        val app = App.instance
+        val pos = positionMs.coerceAtLeast(0L)
+        seekReportJob?.cancel()
+        runSuppressed {
+            val needLoad = switchEpisode || exo.mediaItemCount == 0 || currentEpisode()?.eid != ep.eid
+            if (needLoad) {
+                exo.setMediaItem(buildMediaItem(ep), pos)
+                exo.prepare()
+            } else {
+                exo.seekTo(pos)
+            }
+            trackedEpisode = ep
+            trackedPositionMs = pos
+            sessionDirty = false
+            reportedCurrentOnce = false
+        }
+        app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed, savedAt = playedAtMs)
+        app.repo.recordLocalProgress(ep.eid, (pos / 1000).toInt(), ep.durationSec, ep.finished)
+        app.repo.resetHistoryMark(app.tokens.activeId)
+        com.ryan.xyzcar.data.DebugLog.kv("sync", "apply_remote", "eid" to ep.eid.take(8), "sec" to (pos / 1000), "switch" to switchEpisode)
+        return true
+    }
+
+    /** 退到后台/熄火前的兜底同步：仅在本端真实产生过新进度时上报，未碰过播放器时不打扰服务端 */
+    fun flushIfDirty() {
+        if (!::exo.isInitialized || !sessionDirty) return
+        val now = System.currentTimeMillis()
+        if (!exo.isPlaying || now - lastReportAt >= 5_000L) {
+            saveAndReport(force = true)
+            if (!exo.isPlaying) sessionDirty = false
+        }
+    }
+
+    /** 先在旧账号名下存续播点；仅当本端真实产生过新进度时才更新 savedAt 并上报（最多等 5 秒） */
     suspend fun detachAccount() {
         val app = App.instance
         val ep = currentEpisode() ?: trackedEpisode
         val pos = if (currentEpisode() != null) exo.currentPosition.coerceAtLeast(0) else trackedPositionMs
         val account = app.tokens.activeId
-        if (ep != null) app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
+        val wasDirty = sessionDirty
+        if (ep != null && wasDirty) app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
         seekReportJob?.cancel()
-        trackedEpisode = null
-        trackedPositionMs = 0L
-        exo.pause()
-        exo.clearMediaItems() // 之后的播放回调拿不到单集，不会再记到任何账号
+        runSuppressed {
+            trackedEpisode = null
+            trackedPositionMs = 0L
+            sessionDirty = false
+            reportedCurrentOnce = false
+            exo.pause()
+            exo.clearMediaItems() // 之后的播放回调拿不到单集，不会再记到任何账号
+        }
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
-        if (ep != null && pos > 0) kotlinx.coroutines.withTimeoutOrNull(5_000) { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
+        if (ep != null && pos > 0 && wasDirty) {
+            kotlinx.coroutines.withTimeoutOrNull(5_000) { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
+        }
     }
 
     fun attachAccount() {
-        App.instance.local.lastPlayed?.let { last ->
-            trackedEpisode = last.episode
-            trackedPositionMs = last.positionMs
-            exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
-            exo.prepare()
+        runSuppressed {
+            trackedEpisode = null
+            trackedPositionMs = 0L
+            sessionDirty = false
+            reportedCurrentOnce = false
+            exo.clearMediaItems()
+            App.instance.local.lastPlayed?.let { last ->
+                trackedEpisode = last.episode
+                trackedPositionMs = last.positionMs
+                exo.setMediaItem(buildMediaItem(last.episode), last.positionMs)
+                exo.prepare()
+            }
         }
         scope.launch { runCatching { App.instance.repo.flushPendingProgress() } }
     }
@@ -139,16 +209,18 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    /** 服务销毁 / 划掉任务时先同步落盘，再用进程级协程上报，避免被 scope.cancel() 打断 */
+    /** 服务销毁 / 划掉任务时先同步落盘，再用进程级协程上报；仅当本端真实产生过进度时才写入，绝不覆写远端较新记录 */
     private fun flushOnExit() {
-        if (!::exo.isInitialized) return
+        if (!::exo.isInitialized || !sessionDirty) return
         val ep = currentEpisode() ?: trackedEpisode ?: return
         val pos = (if (currentEpisode() != null) exo.currentPosition else trackedPositionMs).coerceAtLeast(0)
         val app = App.instance
         app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
+        sessionDirty = false
         if (pos <= 0) return
         val sec = (pos / 1000).toInt()
         val account = app.tokens.activeId
+        app.repo.recordLocalProgress(ep.eid, sec, ep.durationSec)
         app.repo.stagePendingProgress(ep, sec, account)
         app.ioScope.launch { runCatching { app.repo.reportProgress(ep, sec, account) } }
     }
@@ -163,6 +235,8 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             if (isPlaying) {
+                sessionDirty = true
+                playingSinceMs = System.currentTimeMillis()
                 currentEpisode()?.let { ep ->
                     val app = App.instance
                     val account = app.tokens.activeId
@@ -177,8 +251,9 @@ class PlaybackService : MediaSessionService() {
                         saveAndReport(force = false)
                     }
                 }
-            } else {
+            } else if (suppressSyncDepth == 0 && sessionDirty) {
                 saveAndReport(force = true)
+                sessionDirty = false
             }
         }
 
@@ -187,7 +262,12 @@ class PlaybackService : MediaSessionService() {
                 val ep = currentEpisode() ?: return
                 val dur = (exo.duration.takeIf { it > 0 } ?: (ep.durationSec * 1000L)) / 1000
                 val account = App.instance.tokens.activeId
-                App.instance.ioScope.launch { runCatching { App.instance.repo.reportProgress(ep, dur.toInt(), account) } }
+                if (sessionDirty || exo.playWhenReady) {
+                    sessionDirty = false
+                    App.instance.local.lastPlayed = LastPlayed(ep, dur * 1000L, exo.playbackParameters.speed)
+                    App.instance.repo.recordLocalProgress(ep.eid, dur.toInt(), ep.durationSec, finished = true)
+                    App.instance.ioScope.launch { runCatching { App.instance.repo.reportProgress(ep, dur.toInt(), account) } }
+                }
                 // 恢复到「已播完」位置也会触发 ENDED：只有一直在播时才接着播，避免自己出声
                 if (!exo.playWhenReady) return
                 if (App.instance.local.queue.isNotEmpty()) playNextInQueue() else continueAfter(ep)
@@ -199,34 +279,45 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+            if (reason != Player.DISCONTINUITY_REASON_SEEK || suppressSyncDepth > 0) return
             val ep = currentEpisode() ?: return
             val pos = newPosition.positionMs.coerceAtLeast(0)
             trackedEpisode = ep
             trackedPositionMs = pos
+            sessionDirty = true
+            App.instance.repo.recordLocalProgress(ep.eid, (pos / 1000).toInt(), ep.durationSec)
             // 暂停或播放中拖动进度条 / 快进快退：防抖 1.5 秒后立即同步给服务端
             seekReportJob?.cancel()
             seekReportJob = scope.launch {
                 delay(1_500)
                 saveAndReport(force = true)
+                if (!exo.isPlaying) sessionDirty = false
             }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val next = mediaItem?.let { episodeOf(it) }
+            if (suppressSyncDepth > 0) {
+                trackedEpisode = next
+                trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
+                return
+            }
             val prev = trackedEpisode
             val prevPos = trackedPositionMs
-            if (prev != null && prev.eid != next?.eid && prevPos > 0) {
+            if (prev != null && prev.eid != next?.eid && prevPos > 0 && sessionDirty) {
                 val app = App.instance
                 val account = app.tokens.activeId
                 val sec = (prevPos / 1000).toInt()
+                app.repo.recordLocalProgress(prev.eid, sec, prev.durationSec)
                 app.repo.stagePendingProgress(prev, sec, account)
                 app.ioScope.launch { runCatching { app.repo.reportProgress(prev, sec, account) } }
             }
             trackedEpisode = next
             trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
+            reportedCurrentOnce = false
             lastSaveAt = 0
-            saveAndReport(force = false)
+            // 仅当由用户触发准备播放时才标记为新会话，静默加载绝不改写 savedAt 或误报
+            sessionDirty = next != null && exo.playWhenReady
         }
     }
 
@@ -325,15 +416,20 @@ class PlaybackService : MediaSessionService() {
         trackedPositionMs = pos
         val now = System.currentTimeMillis()
         val app = App.instance
+        val sec = (pos / 1000).toInt()
         if (force || now - lastSaveAt >= 5_000) {
             lastSaveAt = now
             app.local.lastPlayed = LastPlayed(ep, pos, exo.playbackParameters.speed)
+            app.repo.recordLocalProgress(ep.eid, sec, ep.durationSec)
         }
         if (exo.isPlaying) maybePlan(ep)
-        if (pos > 0 && (force || now - lastReportAt >= REPORT_INTERVAL_MS)) {
+        val firstPlayDue = !reportedCurrentOnce && exo.isPlaying && playingSinceMs > 0L && now - playingSinceMs >= FIRST_REPORT_DELAY_MS
+        if (pos > 0 && (force || firstPlayDue || now - lastReportAt >= REPORT_INTERVAL_MS)) {
             lastReportAt = now
+            reportedCurrentOnce = true
             val account = app.tokens.activeId
-            app.ioScope.launch { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
+            app.repo.stagePendingProgress(ep, sec, account)
+            app.ioScope.launch { runCatching { app.repo.reportProgress(ep, sec, account) } }
         }
     }
 
@@ -387,6 +483,7 @@ class PlaybackService : MediaSessionService() {
         const val SEEK_BACK_MS = 15_000L
         const val SEEK_FORWARD_MS = 30_000L
         const val REPORT_INTERVAL_MS = 30_000L
+        const val FIRST_REPORT_DELAY_MS = 3_000L
         private const val KEY_EPISODE = "episode_json"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 

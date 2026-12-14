@@ -11,6 +11,9 @@ import android.net.Network
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
@@ -31,6 +34,9 @@ class App : Application(), ImageLoaderFactory {
     lateinit var updater: Updater
     /** 存活于整个应用进程，用于服务销毁时完成最后一次进度上报 */
     val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** 车机冷启动断网→联网时递增，通知播放器及时补发并拉取其他端最新进度 */
+    private val _networkReady = MutableStateFlow(0)
+    val networkReady: StateFlow<Int> = _networkReady.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -76,6 +82,7 @@ class App : Application(), ImageLoaderFactory {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (local.pendingProgress.isNotEmpty()) scope.launch { runCatching { repo.flushPendingProgress() } }
+                    _networkReady.value = _networkReady.value + 1
                 }
             })
         }

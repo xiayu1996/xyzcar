@@ -78,6 +78,16 @@ class LoadHolder<T : Any>(
     }
 
     fun ensureLoaded() { if (data == null && !loading) load() }
+
+    /** 回到前台 / 多端同步后静默刷新：不闪骨架屏，失败时保留旧数据 */
+    fun refreshSilent() {
+        if (loading) return
+        if (data == null) { load(force = true); return }
+        job?.cancel()
+        job = scope.launch {
+            runCatching { loader(true) }.onSuccess { data = it; error = null }
+        }
+    }
 }
 
 class PagedHolder<T>(
@@ -111,6 +121,28 @@ class PagedHolder<T>(
     }
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
+
+    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容 */
+    fun refreshSilent() {
+        if (loading) return
+        if (!loadedOnce) { refresh(); return }
+        scope.launch {
+            runCatching { loader(null) }.onSuccess { page ->
+                if (page.items.isEmpty()) return@onSuccess
+                val freshByKey = page.items.associateBy(dedupeKey)
+                val freshKeys = freshByKey.keys
+                val tail = items.filter { dedupeKey(it) !in freshKeys }
+                items.clear()
+                items.addAll(page.items)
+                items.addAll(tail)
+                if (tail.isEmpty()) {
+                    key = page.loadMoreKey
+                    end = page.loadMoreKey == null
+                }
+                error = null
+            }
+        }
+    }
 
     private fun fetch(reset: Boolean) {
         scope.launch {
@@ -158,30 +190,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     fun updateTheme(m: com.ryan.xyzcar.ui.theme.ThemeMode) { themeMode = m; app.local.themeMode = m.key }
 
+    var autoUpdate by mutableStateOf(app.local.autoUpdate)
+        private set
+    fun updateAutoUpdate(enabled: Boolean) {
+        autoUpdate = enabled
+        app.local.autoUpdate = enabled
+        if (enabled && update is UpdateState.Idle) checkUpdate(silent = true)
+    }
+
     var update by mutableStateOf<UpdateState>(UpdateState.Idle)
         private set
+    /** 用户主动触发下载完成后置值，由 UI 立即拉起系统直接更新弹窗（无需二次点击） */
+    var pendingAutoInstall by mutableStateOf<java.io.File?>(null)
+        private set
+    fun consumePendingAutoInstall() { pendingAutoInstall = null }
     private var updateJob: Job? = null
 
-    /** silent = 启动或回到前台时的自动检查 */
+    /** silent = 启动或回到前台时的自动检查；关闭自动升级时不主动打扰 */
     fun checkUpdate(silent: Boolean) {
         if (updateJob?.isActive == true) return
         val now = System.currentTimeMillis()
-        if (silent && (repo.demo || now - app.local.lastUpdateCheck < 24 * 3600_000L || now - app.local.lastUpdateFailure < 3600_000L)) return
+        if (silent && (!autoUpdate || repo.demo || now - app.local.lastUpdateCheck < 24 * 3600_000L || now - app.local.lastUpdateFailure < 3600_000L)) return
         if (!silent) update = UpdateState.Checking
         updateJob = viewModelScope.launch {
-            val r = runCatching { withContext(Dispatchers.IO) { app.updater.latest() } }
+            val r = runCatching { withContext(Dispatchers.IO) { app.updater.check(BuildConfig.VERSION_NAME) } }
             r.onSuccess { rel ->
                 app.local.lastUpdateCheck = System.currentTimeMillis()
                 val newer = Updater.isNewer(rel.version, BuildConfig.VERSION_NAME)
                 val busy = update is UpdateState.Downloading || update is UpdateState.Ready
                 when {
                     newer && silent && (busy || app.local.skippedUpdate == rel.tag) -> Unit
+                    newer && silent && autoUpdate -> {
+                        update = UpdateState.Available(rel)
+                        startDownload(rel, autoLaunch = false, notifyReady = true)
+                    }
                     newer -> {
                         update = UpdateState.Available(rel)
-                        if (silent && app.local.notifiedUpdate != rel.tag) {
-                            app.local.notifiedUpdate = rel.tag
-                            player.messages.value = "发现新版本 ${rel.tag}，可在「我的」里更新"
-                        }
                     }
                     !silent -> update = UpdateState.Latest
                 }
@@ -199,29 +243,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         player.messages.value = "已跳过 ${rel.tag}，有更新的版本时再提示"
     }
 
-    fun downloadUpdate() {
+    /** 用户手动点击更新：下载校验完成后自动拉起系统更新弹窗，省去二次点击 */
+    fun downloadUpdate(autoLaunch: Boolean = true) {
         val rel = when (val s = update) {
             is UpdateState.Available -> s.release
             is UpdateState.Failed -> s.release ?: return
             else -> return
         }
         if (updateJob?.isActive == true) return
+        updateJob = viewModelScope.launch { startDownload(rel, autoLaunch = autoLaunch, notifyReady = false) }
+    }
+
+    private suspend fun startDownload(rel: Updater.Release, autoLaunch: Boolean, notifyReady: Boolean) {
         update = UpdateState.Downloading(rel, 0f)
-        updateJob = viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { app.updater.download(rel) { p -> update = UpdateState.Downloading(rel, p) } }
-            }.onSuccess { apk ->
-                // 车机不允许本应用直接安装时，把安装包存到文件管理能看到的位置
-                val canInstall = Updater.canInstall(app)
-                val copies = if (canInstall) emptyList() else withContext(Dispatchers.IO) {
-                    PublicFiles.prune(app, "xyzcar-%.apk")
-                    PublicFiles.save(app, apk.name, "application/vnd.android.package-archive") { out -> apk.inputStream().use { it.copyTo(out) } }
-                }
-                DebugLog.kv("update", "ready", "tag" to rel.tag, "can_install" to canInstall, "copies" to copies.size, "installer" to Updater.selfInstaller(app))
-                update = UpdateState.Ready(rel, apk, copies)
+        runCatching {
+            withContext(Dispatchers.IO) { app.updater.download(rel) { p -> update = UpdateState.Downloading(rel, p) } }
+        }.onSuccess { apk ->
+            DebugLog.kv("update", "ready", "tag" to rel.tag, "auto_launch" to autoLaunch, "can_install" to Updater.canInstall(app))
+            update = UpdateState.Ready(rel, apk)
+            if (autoLaunch) {
+                pendingAutoInstall = apk
+            } else if (notifyReady && app.local.notifiedUpdate != rel.tag) {
+                app.local.notifiedUpdate = rel.tag
+                player.messages.value = "新版本 ${rel.tag} 已下载就绪，前往「我的」一键更新"
             }
-                .onFailure { update = UpdateState.Failed("下载失败：${it.message}", rel) }
+        }.onFailure {
+            if (notifyReady) {
+                app.local.lastUpdateFailure = System.currentTimeMillis()
+                update = UpdateState.Available(rel)
+            } else {
+                update = UpdateState.Failed("下载失败：${it.message}", rel)
+            }
         }
+    }
+
+    /** 优先直接调起系统覆盖更新弹窗（海豹 08 等车机可直接完成更新）；仅在系统拒绝调起时才降级保存到下载目录 */
+    fun launchDirectInstall(ctx: android.content.Context, file: java.io.File) {
+        val r = runCatching { ctx.startActivity(Updater.installIntent(ctx, file)) }
+        DebugLog.kv("update", "install_click", "via" to "installer_direct", "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
+        if (r.isFailure) {
+            val cur = update as? UpdateState.Ready ?: return
+            viewModelScope.launch {
+                val copies = withContext(Dispatchers.IO) {
+                    PublicFiles.prune(app, "xyzcar-%.apk")
+                    PublicFiles.save(app, file.name, "application/vnd.android.package-archive") { out -> file.inputStream().use { it.copyTo(out) } }
+                }
+                update = cur.copy(copies = copies, directFailed = true)
+                player.messages.value = if (copies.isNotEmpty()) "当前车机限制直接安装，已保存到下载目录，可用文件管理安装" else "无法调起系统安装器，请通过 U 盘安装"
+            }
+        }
+    }
+
+    fun launchFileManagerInstall(ctx: android.content.Context, file: java.io.File) {
+        val fm = Updater.fileManagerIntent(ctx)
+        val r = runCatching { ctx.startActivity(fm ?: Updater.installIntent(ctx, file)) }
+        DebugLog.kv("update", "install_click", "via" to (fm?.component?.packageName ?: fm?.`package` ?: "installer"), "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
     }
 
     /** 全屏播放页不进路由栈，返回键先关它 */
@@ -472,7 +548,7 @@ sealed interface UpdateState {
     data object Latest : UpdateState
     data class Available(val release: Updater.Release) : UpdateState
     data class Downloading(val release: Updater.Release, val progress: Float) : UpdateState
-    /** [copies]：车机不允许直接安装时安装包另存的位置，供文件管理安装 */
-    data class Ready(val release: Updater.Release, val file: java.io.File, val copies: List<String> = emptyList()) : UpdateState
+    /** [directFailed]：仅在系统安装器确实拒绝拉起时才降级保存到 [copies] 供文件管理安装 */
+    data class Ready(val release: Updater.Release, val file: java.io.File, val copies: List<String> = emptyList(), val directFailed: Boolean = false) : UpdateState
     data class Failed(val message: String, val release: Updater.Release?) : UpdateState
 }

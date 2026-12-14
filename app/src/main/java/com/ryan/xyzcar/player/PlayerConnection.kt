@@ -8,13 +8,17 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.ryan.xyzcar.App
+import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.LastPlayed
+import com.ryan.xyzcar.data.PlaybackSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.guava.await
-import kotlin.math.abs
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class PlayerUi(
     val episode: Episode? = null,
@@ -53,6 +58,13 @@ class PlayerConnection(private val context: Context) {
         .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, _state.value.episode?.eid)
 
     val messages = MutableStateFlow<String?>(null)
+    /** 每次与服务端完成多端进度同步后递增，驱动「正在听 / 订阅更新 / 收听历史」静默刷新 */
+    private val _syncVersion = MutableStateFlow(0)
+    val syncVersion: StateFlow<Int> = _syncVersion.asStateFlow()
+
+    private val syncLock = Mutex()
+    private var pendingSync = false
+    private var lastSyncAtMs = 0L
 
     init {
         scope.launch {
@@ -63,10 +75,22 @@ class PlayerConnection(private val context: Context) {
                 override fun onEvents(player: Player, events: Player.Events) = refresh()
             })
             refresh()
-            syncWithServer()
+            if (app.repo.isLoggedIn || pendingSync) {
+                pendingSync = false
+                syncWithServer(force = true)
+            }
             while (true) {
                 delay(500)
                 if (c.isPlaying) refresh()
+            }
+        }
+        // 车机刚启动时常先断网后连上：网络就绪后自动补发并拉取其他端最新进度
+        scope.launch {
+            app.networkReady.drop(1).collect {
+                if (app.repo.isLoggedIn && !app.repo.demo) {
+                    delay(800)
+                    syncWithServer(force = true)
+                }
             }
         }
     }
@@ -86,32 +110,73 @@ class PlayerConnection(private val context: Context) {
         )
     }
 
-    /** 手机上后来听了另一集就切过去（不自动播），同一集则对齐服务端进度；本地有未补发进度时以本地为准 */
-    private suspend fun syncWithServer() {
-        val c = controller ?: return
-        if (c.isPlaying) return
-        val local = app.local.lastPlayed
-        val latest = runCatching { app.repo.latestPlayed() }.getOrNull()
-        if (latest != null && latest.episode.eid != local?.episode?.eid &&
-            (local == null || latest.playedAtMs > local.savedAt)
-        ) {
-            val full = runCatching { app.repo.ensurePlayable(latest.episode) }.getOrDefault(latest.episode)
-            if (full.audioUrl.isNotEmpty() && !c.isPlaying) {
-                val done = full.durationSec > 0 && latest.progressSec >= full.durationSec - 10
-                c.setMediaItem(PlaybackService.buildMediaItem(full), if (done) 0L else latest.progressSec * 1000L)
-                c.prepare()
-                refresh()
+    /**
+     * 多端同步核心：登录、切换账号、冷启动、回到前台、网络恢复时统一走这里。
+     * 先补发本端离线进度，再一次性拉取远端最近收听与当前单集进度：
+     * - 未在播放时，按 PlaybackSync.decide 静默切集或对齐进度（不改写 savedAt、不反向上报）
+     * - 同步成功后递增 syncVersion，让「正在听」与「订阅更新」同步最新多端状态
+     */
+    private suspend fun syncWithServer(force: Boolean = false) = syncLock.withLock {
+        if (!app.repo.isLoggedIn || app.repo.demo) return@withLock
+        val c = controller
+        if (c == null) {
+            pendingSync = true
+            return@withLock
+        }
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSyncAtMs < SYNC_COOLDOWN_MS) return@withLock
+        val account = app.tokens.activeId ?: return@withLock
+
+        runCatching { app.repo.flushPendingProgress() }
+        if (app.tokens.activeId != account) return@withLock
+
+        val currentEid = _state.value.episode?.eid ?: app.local.lastPlayed?.episode?.eid
+        val snap = runCatching { app.repo.remoteSyncSnapshot(currentEid) }.getOrElse { e ->
+            DebugLog.kv("sync", "pull_err", "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+            return@withLock
+        }
+        if (app.tokens.activeId != account) return@withLock
+        lastSyncAtMs = System.currentTimeMillis()
+
+        if (!c.isPlaying && !c.playWhenReady) {
+            when (val decision = PlaybackSync.decide(app.local.lastPlayed, app.local.pendingProgress, snap.latest, snap.currentRemote)) {
+                is PlaybackSync.Decision.SwitchEpisode -> {
+                    val full = runCatching { app.repo.ensurePlayable(decision.episode) }.getOrDefault(decision.episode)
+                    if (full.audioUrl.isNotEmpty() && !c.isPlaying && !c.playWhenReady && app.tokens.activeId == account) {
+                        val applied = PlaybackService.current?.applyRemoteSync(full, decision.positionMs, decision.playedAtMs, switchEpisode = true) == true
+                        if (!applied) {
+                            app.local.lastPlayed = LastPlayed(full, decision.positionMs, c.playbackParameters.speed, savedAt = decision.playedAtMs)
+                            c.setMediaItem(PlaybackService.buildMediaItem(full), decision.positionMs)
+                            c.prepare()
+                        }
+                        _state.value = PlayerUi(
+                            episode = full,
+                            isPlaying = false,
+                            buffering = false,
+                            positionMs = decision.positionMs,
+                            durationMs = full.durationSec * 1000L,
+                            speed = c.playbackParameters.speed,
+                            connected = true,
+                        )
+                        refresh()
+                    }
+                }
+                is PlaybackSync.Decision.SeekCurrent -> {
+                    val ep = _state.value.episode ?: app.local.lastPlayed?.episode
+                    if (ep != null && !c.isPlaying && !c.playWhenReady && app.tokens.activeId == account) {
+                        val applied = PlaybackService.current?.applyRemoteSync(ep, decision.positionMs, decision.playedAtMs, switchEpisode = false) == true
+                        if (!applied && c.mediaItemCount > 0) {
+                            app.local.lastPlayed = LastPlayed(ep, decision.positionMs, c.playbackParameters.speed, savedAt = decision.playedAtMs)
+                            c.seekTo(decision.positionMs)
+                        }
+                        refresh()
+                    }
+                }
+                PlaybackSync.Decision.KeepLocal -> Unit
             }
-            return
         }
-        val ep = _state.value.episode ?: return
-        if (app.local.pendingProgress.any { it.eid == ep.eid }) return
-        val server = runCatching { app.repo.serverProgress(ep) }.getOrNull() ?: return
-        val serverMs = server * 1000L
-        if (abs(serverMs - _state.value.positionMs) > 5_000 && c.mediaItemCount > 0 && !c.isPlaying) {
-            c.seekTo(serverMs)
-            refresh()
-        }
+        app.repo.invalidateProgressCaches()
+        _syncVersion.value = _syncVersion.value + 1
     }
 
     fun cancelAutoNext(afterEid: String) {
@@ -121,19 +186,21 @@ class PlayerConnection(private val context: Context) {
 
     fun swapAutoNext() { PlaybackService.current?.swapAuto(); refresh() }
 
+    /** 登录成功或切换账号后：先展示新账号本地续播点，同时立刻向服务端强制拉取最新进度 */
     fun reloadAccount() {
+        lastSyncAtMs = 0L
         _state.value = app.local.lastPlayed?.let {
             PlayerUi(episode = it.episode, positionMs = it.positionMs, durationMs = it.episode.durationSec * 1000L, speed = app.local.speed, connected = controller != null)
         } ?: PlayerUi(speed = app.local.speed, connected = controller != null)
-        scope.launch { delay(300); refresh(); syncWithServer() }
+        scope.launch {
+            refresh()
+            syncWithServer(force = true)
+        }
     }
 
-    /** 手机上可能听过：回到前台时对齐服务端进度 */
+    /** 手机上可能听过：回到前台时先补发离线进度再对齐服务端进度 */
     fun onForeground() {
-        scope.launch {
-            runCatching { app.repo.flushPendingProgress() }
-            syncWithServer()
-        }
+        scope.launch { syncWithServer(force = false) }
     }
 
     fun play(ep: Episode) {
@@ -144,8 +211,11 @@ class PlayerConnection(private val context: Context) {
                 messages.value = "无法获取音频地址（可能是付费单集）"
                 return@launch
             }
-            val server = runCatching { app.repo.serverProgress(full) }.getOrNull() ?: full.progressSec
-            val startMs = if (full.durationSec > 0 && server >= full.durationSec - 10) 0L else server * 1000L
+            val pending = app.local.pendingProgress.lastOrNull { it.eid == full.eid }
+            val startSec = pending?.progressSec
+                ?: runCatching { app.repo.serverProgress(full) }.getOrNull()
+                ?: full.progressSec
+            val startMs = if (PlaybackSync.isNearEnd(full, startSec)) 0L else startSec * 1000L
             c.setMediaItem(PlaybackService.buildMediaItem(full), startMs)
             c.prepare()
             c.play()
@@ -213,5 +283,6 @@ class PlayerConnection(private val context: Context) {
 
     companion object {
         val SPEEDS = listOf(0.8f, 1.0f, 1.25f, 1.5f, 2.0f)
+        private const val SYNC_COOLDOWN_MS = 5_000L
     }
 }

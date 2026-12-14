@@ -5,6 +5,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
@@ -27,6 +30,42 @@ class Repository(
     private val progressLock = Mutex()
     /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
     private val lastHistoryEid = HashMap<String, String>()
+
+    /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
+    data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
+    private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
+    val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
+
+    fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
+        if (eid.isEmpty() || progressSec < 0) return
+        val done = finished || (durationSec > 0 && progressSec >= durationSec - 30)
+        val cur = _progressFlow.value
+        val prev = cur[eid]
+        if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
+        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done))
+    }
+
+    private fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
+        if (entries.isEmpty()) return
+        val byEid = eps.associateBy { it.eid }
+        val next = _progressFlow.value.toMutableMap()
+        entries.forEach { (eid, sec) ->
+            val ep = byEid[eid]
+            val done = ep != null && (ep.finished || (ep.durationSec > 0 && sec >= ep.durationSec - 30))
+            next[eid] = EpisodeProgress(sec, done)
+        }
+        _progressFlow.value = next
+    }
+
+    /** 远端发现其他端有更新记录时重置顶置去重标记，保证本端下次继续播旧集也能重新顶置到历史首位 */
+    fun resetHistoryMark(account: String? = tokens.activeId) {
+        if (account == null) return
+        synchronized(lastHistoryEid) { lastHistoryEid.remove(account) }
+    }
+
+    fun invalidateProgressCaches() = synchronized(memCache) {
+        memCache.keys.removeAll { it == "inbox" || it == "history" || it == "listening" || it.startsWith("eps:") }
+    }
 
     @Suppress("UNCHECKED_CAST")
     private suspend fun <T : Any> cached(key: String, force: Boolean, load: suspend () -> T): T {
@@ -61,7 +100,8 @@ class Repository(
     /** null 用于添加账号的登录页；加锁让切换前发出的上报和 token 刷新落在旧账号上；不刷新 token */
     suspend fun switchAccount(id: String?) {
         progressLock.withLock { api.withAuthLock { tokens.activate(id) } }
-        memCache.clear()
+        synchronized(memCache) { memCache.clear() }
+        _progressFlow.value = emptyMap()
         profileCache = null
     }
 
@@ -69,7 +109,8 @@ class Repository(
         progressLock.withLock { api.withAuthLock { tokens.remove(id) } }
         synchronized(lastHistoryEid) { lastHistoryEid.remove(id) }
         local.dropAccount(id)
-        memCache.clear()
+        synchronized(memCache) { memCache.clear() }
+        _progressFlow.value = emptyMap()
         profileCache = null
     }
 
@@ -83,7 +124,8 @@ class Repository(
                 tokens.mergeDuplicate(id)
             }
         }
-        memCache.clear()
+        synchronized(memCache) { memCache.clear() }
+        _progressFlow.value = emptyMap()
         profileCache = user
         return null
     }
@@ -91,7 +133,8 @@ class Repository(
     fun logout() {
         tokens.clear()
         synchronized(lastHistoryEid) { lastHistoryEid.clear() }
-        memCache.clear()
+        synchronized(memCache) { memCache.clear() }
+        _progressFlow.value = emptyMap()
         profileCache = null
     }
 
@@ -130,21 +173,64 @@ class Repository(
     suspend fun withProgress(eps: List<Episode>): List<Episode> {
         if (eps.isEmpty()) return eps
         val map = runCatching { eps.chunked(50).flatMap { api.progress(it.map { e -> e.eid }).entries }.associate { it.key to it.value } }.getOrDefault(emptyMap())
+        publishProgress(map, eps)
         return eps.map { e -> map[e.eid]?.let { e.copy(progressSec = it) } ?: e }
     }
 
     suspend fun episode(eid: String): Episode =
         if (demo) (DemoData.allEpisodes().firstOrNull { it.eid == eid } ?: DemoData.episodes.first()) else cached("ep:$eid", false) { api.episode(eid) }
 
-    suspend fun serverProgress(ep: Episode): Int? = api.progress(listOf(ep.eid))[ep.eid]
+    suspend fun serverProgress(ep: Episode): Int? =
+        api.progress(listOf(ep.eid))[ep.eid]?.also { publishProgress(mapOf(ep.eid to it), listOf(ep)) }
 
-    data class LatestPlayed(val episode: Episode, val progressSec: Int, val playedAtMs: Long)
+    data class RemoteSyncSnapshot(
+        val latest: PlaybackSync.RemotePlayed?,
+        val currentRemote: Pair<Int, Long>?,
+        val listening: List<Episode>,
+    )
 
-    suspend fun latestPlayed(): LatestPlayed? {
-        val ep = api.history(null).items.firstOrNull() ?: return null
-        val (progress, playedAt) = api.progressWithTime(listOf(ep.eid))[ep.eid] ?: return null
-        val ts = runCatching { Instant.parse(playedAt).toEpochMilli() }.getOrNull() ?: return null
-        return LatestPlayed(ep, progress, ts)
+    /**
+     * 一次只读同步快照：拉取历史第一页并连同当前单集 eid 一起批量查 progressWithTime。
+     * 既能找到跨端真正最近收听的单集，也能拿到当前单集的最新进度与时间戳，以及全端「正在听」列表。
+     */
+    suspend fun remoteSyncSnapshot(currentEid: String?): RemoteSyncSnapshot {
+        if (demo) {
+            val listening = DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
+            return RemoteSyncSnapshot(null, null, listening)
+        }
+        val history = api.history(null).items
+        val eids = (history.map { it.eid } + listOfNotNull(currentEid)).distinct()
+        val progMap = if (eids.isEmpty()) emptyMap() else api.progressWithTime(eids)
+        publishProgress(progMap.mapValues { it.value.first }, history)
+        val latest = PlaybackSync.pickLatest(history, progMap)
+        val curRemote = currentEid?.let { eid ->
+            progMap[eid]?.let { (sec, at) -> sec to (PlaybackSync.parseIsoMs(at) ?: 0L) }
+        }
+        val listening = PlaybackSync.filterListening(history, progMap)
+        return RemoteSyncSnapshot(latest, curRemote, listening)
+    }
+
+    /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
+    suspend fun listeningNow(force: Boolean = false): List<Episode> {
+        if (demo) return DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
+        return cached("listening", force) {
+            val collected = mutableListOf<Episode>()
+            var key: JsonElement? = null
+            var result: List<Episode> = emptyList()
+            // 最多拉 2 页历史，尽量凑够未听完的「正在听」列表，同时控制请求数
+            for (pageIdx in 0 until 2) {
+                val page = api.history(key)
+                collected += page.items
+                val prog = if (collected.isEmpty()) emptyMap() else collected.chunked(50)
+                    .flatMap { api.progressWithTime(it.map { e -> e.eid }).entries }
+                    .associate { it.key to it.value }
+                publishProgress(prog.mapValues { it.value.first }, collected)
+                result = PlaybackSync.filterListening(collected, prog)
+                key = page.loadMoreKey
+                if (result.size >= 8 || key == null || page.items.isEmpty()) break
+            }
+            result
+        }
     }
 
     /** 列表接口有时不带 enclosure 或 pid，播放前补齐（缺 pid 会导致进度无法上报） */
@@ -214,6 +300,9 @@ class Repository(
         try {
             api.updateProgress(batch)
             local.pendingProgress = emptyList()
+            recordLocalProgress(ep.eid, progressSec, ep.durationSec)
+            invalidate("listening")
+            invalidate("history")
             DebugLog.kv("sync", "progress_ok", "count" to batch.size, "sec" to progressSec)
             markPlayed(ep, account)
         } catch (e: Exception) {
@@ -258,9 +347,9 @@ class Repository(
         }
     }
 
-    suspend fun history(key: JsonElement?): Page<Episode> {
+    suspend fun history(key: JsonElement?, force: Boolean = true): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
-        val page = if (key == null) cached("history", true) { api.history(null) } else api.history(key)
+        val page = if (key == null) cached("history", force) { api.history(null) } else api.history(key)
         return Page(withProgress(page.items), page.loadMoreKey)
     }
 

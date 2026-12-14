@@ -13,7 +13,7 @@ object NextPicker {
     const val MIN_LEFT_SEC = 180
     private const val DAY_MS = 24 * 3600_000L
 
-    enum class Reason(val label: String) { Continue("接着补这个节目"), InProgress("接着听没听完的"), Fresh("订阅新更新") }
+    enum class Reason(val label: String) { Continue("同节目下一集"), InProgress("未听完单集"), Fresh("近期新更新") }
     data class Pick(val episode: Episode, val reason: Reason)
     data class Played(val episode: Episode, val playedAtMs: Long)
 

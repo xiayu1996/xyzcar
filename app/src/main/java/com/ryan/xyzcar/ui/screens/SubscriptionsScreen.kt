@@ -2,7 +2,12 @@ package com.ryan.xyzcar.ui.screens
 
 import com.ryan.xyzcar.ui.components.loadPhase
 import com.ryan.xyzcar.ui.components.Swap
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -45,6 +50,7 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.PagedHolder
@@ -62,8 +68,14 @@ import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 
+private enum class SubsFilter(val label: String) {
+    Todo("未听 + 在听"),
+    Listening("正在听"),
+    All("全部"),
+}
+
 private class SubsState {
-    var todoOnly by mutableStateOf(true)
+    var filter by mutableStateOf(SubsFilter.Todo)
     var offline by mutableStateOf(false)
     var force = false
 }
@@ -107,38 +119,113 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     val h = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
         vm.repo.inbox(key, st.force).also { st.force = false }
     }
-    LaunchedEffect(Unit) { h.ensureLoaded() }
+    val listening = vm.loadHolder("tab:Subscriptions:listening") { force -> vm.repo.listeningNow(force) }
+    val syncVersion by vm.player.syncVersion.collectAsState()
+    val liveProgress by vm.repo.progressFlow.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val playingEid by vm.player.playingEid.collectAsState()
-    val actions = EpisodeActions(vm)
-    val grid = remember { LazyGridState() }
 
+    LaunchedEffect(Unit) { h.ensureLoaded() }
+    LaunchedEffect(st.filter) {
+        if (st.filter == SubsFilter.Listening) listening.ensureLoaded()
+    }
+    // 回到前台 / 登录 / 切账号 / 网络恢复完成多端同步后，静默刷新最新列表与进度
+    LaunchedEffect(syncVersion) {
+        if (syncVersion > 0) {
+            if (h.loadedOnce) { st.force = true; h.refreshSilent() }
+            if (listening.data != null || st.filter == SubsFilter.Listening) listening.refreshSilent()
+        }
+    }
+
+    val actions = EpisodeActions(vm)
+    val inboxGrid = remember { LazyGridState() }
+    val listeningGrid = remember { LazyGridState() }
+
+    val refreshing = if (st.filter == SubsFilter.Listening) listening.loading else h.loading
     ScreenHeader("更新", onBack = null) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
+        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing) {
+            if (st.filter == SubsFilter.Listening) {
+                listening.load(force = true)
+            } else {
+                st.force = true
+                h.refresh()
+            }
+        }
         BigButton("我的订阅", tinted = true, icon = Icons.Filled.Layers) { vm.push(Route.SubsShows) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-        Chip("未听 + 在听", selected = st.todoOnly) { st.todoOnly = true }
-        Chip("全部", selected = !st.todoOnly) { st.todoOnly = false }
+        SubsFilter.entries.forEach { f ->
+            Chip(f.label, selected = st.filter == f) { st.filter = f }
+        }
     }
-    val shown = if (st.todoOnly) h.items.filter { it.isTodo() } else h.items
+
+    val inboxWithLive = h.items.map { it.withLiveProgress(liveProgress) }
+    val shownInbox = if (st.filter == SubsFilter.Todo) inboxWithLive.filter { it.isTodo() } else inboxWithLive
     // 只看未听时一页可能大半已听完：不满一屏就再拉一页，最多到 100 集
-    LaunchedEffect(st.todoOnly, shown.size, h.loading, h.end) {
-        if (st.todoOnly && h.loadedOnce && shown.size < 8 && !h.end && !h.loading && h.error == null && h.items.size < 100) h.loadMore()
+    LaunchedEffect(st.filter, shownInbox.size, h.loading, h.end) {
+        if (st.filter == SubsFilter.Todo && h.loadedOnce && shownInbox.size < 8 && !h.end && !h.loading && h.error == null && h.items.size < 100) h.loadMore()
     }
-    Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase -> when (phase) {
-        0 -> SkeletonRows()
-        1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-        2 -> EmptyBox("订阅的节目还没有更新，去「推荐」看看")
-        else -> AutoLoadGrid(h, grid, 560.dp) {
-            if (shown.isEmpty() && h.end) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("都听完了，切到「全部」看看") }
-            items(shown, key = { it.eid }) { ep ->
-                EpisodeRow(
-                    ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                    playing = playingEid == ep.eid, modifier = Modifier.animateItem(),
-                )
+
+    AnimatedContent(
+        targetState = st.filter == SubsFilter.Listening,
+        transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
+        label = "subsMode",
+    ) { isListeningTab ->
+        if (isListeningTab) {
+            val remoteList = listening.data.orEmpty().map { it.withLiveProgress(liveProgress) }
+            val currentEp = currentEid?.let {
+                val snap = vm.player.state.value
+                snap.episode?.takeIf { e -> e.eid == it }?.let { ep ->
+                    val sec = (snap.positionMs / 1000).toInt().coerceAtLeast(ep.progressSec)
+                    ep.copy(progressSec = sec).withLiveProgress(liveProgress)
+                }
+            }
+            val merged = buildList {
+                if (currentEp != null && currentEp.progressSec > 0 && currentEp.isTodo()) add(currentEp)
+                remoteList.forEach { ep ->
+                    if (ep.progressSec > 0 && ep.isTodo() && none { it.eid == ep.eid }) add(ep)
+                }
+            }
+            Swap(loadPhase(listening.data == null && listening.loading, listening.error != null && merged.isEmpty(), listening.data != null && merged.isEmpty())) { phase ->
+                when (phase) {
+                    0 -> SkeletonRows()
+                    1 -> ErrorBox(listening.error.orEmpty()) { listening.load(force = true) }
+                    2 -> EmptyBox("暂无正在听的单集")
+                    else -> LazyVerticalGrid(
+                        state = listeningGrid,
+                        columns = GridCells.Adaptive(560.dp),
+                        horizontalArrangement = Arrangement.spacedBy(28.dp),
+                        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(merged, key = { it.eid }) { ep ->
+                            EpisodeRow(
+                                ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
+                                playing = playingEid == ep.eid, modifier = Modifier.animateItem(),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase ->
+                when (phase) {
+                    0 -> SkeletonRows()
+                    1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
+                    2 -> EmptyBox("暂无更新")
+                    else -> AutoLoadGrid(h, inboxGrid, 560.dp) {
+                        if (shownInbox.isEmpty() && h.end) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂无未听单集") }
+                        items(shownInbox, key = { it.eid }) { ep ->
+                            EpisodeRow(
+                                ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
+                                playing = playingEid == ep.eid, modifier = Modifier.animateItem(),
+                            )
+                        }
+                    }
+                }
             }
         }
-    } }
+    }
 }
 
 /** 顺序沿用服务端：按最新单集时间（和官方一致） */
@@ -164,16 +251,16 @@ fun SubsShowsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
     }
     Text(
-        if (h.loadedOnce) "${h.items.size}${if (h.end) "" else "+"} 个节目 · 按最新单集排序" else "按最新单集排序",
+        if (h.loadedOnce) "${h.items.size}${if (h.end) "" else "+"} 个订阅" else "",
         style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.padding(bottom = 12.dp),
     )
     AnimatedVisibility(st.offline) {
-        Text("网络不可用，显示的是上次缓存的订阅", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+        Text("当前离线，显示上次缓存", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
     }
     Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase -> when (phase) {
         0 -> SkeletonRows()
         1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-        2 -> EmptyBox("还没有订阅节目，去「推荐」看看")
+        2 -> EmptyBox("还没有订阅节目")
         else -> AutoLoadGrid(h, grid, 180.dp) {
             items(h.items, key = { it.pid }) { p ->
                 Column(

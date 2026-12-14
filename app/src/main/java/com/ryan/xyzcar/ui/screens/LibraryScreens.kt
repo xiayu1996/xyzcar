@@ -60,6 +60,8 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.SearchResult
+import com.ryan.xyzcar.data.isTodo
+import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.components.AutoLoadList
@@ -291,14 +293,28 @@ private fun <T> PagedBody(h: com.ryan.xyzcar.ui.PagedHolder<T>, empty: String, c
 @Composable
 fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("history:list", { it.eid }) { key -> vm.repo.history(key) }
+    var listeningOnly by remember { mutableStateOf(false) }
+    val syncVersion by vm.player.syncVersion.collectAsState()
+    val liveProgress by vm.repo.progressFlow.collectAsState()
     LaunchedEffect(Unit) { h.ensureLoaded() }
+    LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
     ScreenHeader("收听历史", onBack) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+        Chip("全部", selected = !listeningOnly) { listeningOnly = false }
+        Chip("正在听", selected = listeningOnly) { listeningOnly = true }
+    }
+    val itemsWithLive = h.items.map { it.withLiveProgress(liveProgress) }
+    val shown = if (listeningOnly) itemsWithLive.filter { it.progressSec > 0 && it.isTodo() } else itemsWithLive
+    LaunchedEffect(listeningOnly, shown.size, h.loading, h.end) {
+        if (listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < 80) h.loadMore()
+    }
     PagedBody(h, "还没有收听记录") {
-        items(h.items, key = { it.eid }) { ep ->
+        if (listeningOnly && shown.isEmpty() && h.end) item { EmptyBox("暂无正在听的单集") }
+        items(shown, key = { it.eid }) { ep ->
             EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
                 playing = playingEid == ep.eid, modifier = Modifier.animateItem())
         }

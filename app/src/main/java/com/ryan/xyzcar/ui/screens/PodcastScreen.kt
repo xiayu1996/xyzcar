@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.components.AutoLoadList
 import com.ryan.xyzcar.ui.components.Cover
@@ -48,6 +49,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val eps = vm.pagedHolder<Episode>("pod:$pid:eps", { it.eid }) { key -> vm.repo.episodes(pid, key) }
     LaunchedEffect(pid) { info.ensureLoaded(); eps.ensureLoaded() }
     val currentEid by vm.player.currentEid.collectAsState()
+    val liveProgress by vm.repo.progressFlow.collectAsState()
     val actions = EpisodeActions(vm)
 
     Accented(info.data?.color) { Column {
@@ -62,7 +64,8 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
             eps.error != null && eps.items.isEmpty() -> item { ErrorBox(eps.error!!) { eps.refresh() } }
             eps.loadedOnce && eps.items.isEmpty() -> item { EmptyBox("还没有单集") }
         }
-        items(eps.items, key = { it.eid }) { ep ->
+        items(eps.items, key = { it.eid }) { raw ->
+            val ep = raw.withLiveProgress(liveProgress)
             val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
             EpisodeRow(
                 e, onOpen = { actions.open(e) }, onPlay = { actions.play(e) },

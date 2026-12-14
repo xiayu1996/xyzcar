@@ -98,6 +98,12 @@ fun MainLayout(vm: AppViewModel) {
 
     // 回到前台的检查在 MainActivity.onStart，两处共用同一个节流
     LaunchedEffect(Unit) { vm.checkUpdate(silent = true) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(vm.pendingAutoInstall) {
+        val apk = vm.pendingAutoInstall ?: return@LaunchedEffect
+        vm.consumePendingAutoInstall()
+        vm.launchDirectInstall(ctx, apk)
+    }
 
     val actions = remember {
         PlayerActions(
@@ -108,6 +114,8 @@ fun MainLayout(vm: AppViewModel) {
             cycleSpeed = vm.player::cycleSpeed,
             openEpisode = { vm.player.state.value.episode?.let { vm.playerExpanded = false; vm.push(Route.EpisodeDetail(it)) } },
             openPodcast = { vm.player.state.value.episode?.pid?.takeIf { it.isNotEmpty() }?.let { vm.openPodcast(it) } },
+            openPodcastById = vm::openPodcast,
+            openEpisodeById = vm::openEpisodeById,
             openQueue = { vm.playerExpanded = false; vm.push(Route.Queue) },
             expand = { vm.playerExpanded = true },
             collapse = { vm.playerExpanded = false },

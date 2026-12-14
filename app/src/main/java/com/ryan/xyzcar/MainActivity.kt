@@ -29,6 +29,11 @@ class MainActivity : ComponentActivity() {
         if (vm.loggedIn) vm.checkUpdate(silent = true)
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (vm.loggedIn) com.ryan.xyzcar.player.PlaybackService.current?.flushIfDirty()
+    }
+
     /** Test Lab 设备上为 "true"：进演示模式，避免 Robo 往登录框乱填号码发短信 */
     private fun inTestLab(): Boolean =
         runCatching { android.provider.Settings.System.getString(contentResolver, "firebase.test.lab") == "true" }.getOrDefault(false)
