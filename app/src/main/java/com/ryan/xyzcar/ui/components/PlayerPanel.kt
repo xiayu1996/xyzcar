@@ -139,6 +139,8 @@ data class PlayerActions(
     val openEpisode: () -> Unit,
     val openQueue: () -> Unit,
     val openPodcast: () -> Unit = {},
+    val openPodcastById: (String) -> Unit = {},
+    val openEpisodeById: (String) -> Unit = {},
     val expand: () -> Unit = {},
     val collapse: () -> Unit = {},
     val toggleQueue: () -> Unit = {},
@@ -348,6 +350,7 @@ private fun PlayFab(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(size.coerceAtLeast(minTouch))
+            .clip(CircleShape)
             .semantics {
                 val base = if (playing) "暂停" else "播放"
                 contentDescription = if (hasRing) "$base，进度 ${(animatedProgress * 100).toInt()}%" else base
@@ -473,13 +476,13 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                 Column(Modifier.weight(1f)) {
                     AnimatedContent(ep?.title, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) }, label = "miniTitle") { title ->
                         Text(
-                            title ?: "还没有播放的单集", style = MaterialTheme.typography.titleSmall, color = if (title != null) x.text else x.sub,
+                            title ?: "暂无播放", style = MaterialTheme.typography.titleSmall, color = if (title != null) x.text else x.sub,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Text(
                         when {
-                            ep == null -> "从推荐或订阅里选一集开始听"
+                            ep == null -> "选择单集开始收听"
                             state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
                             else -> ep.podcastTitle
                         },
@@ -809,9 +812,10 @@ fun FullPlayer(
         }
         val collapseTouch = if (shortWin) collapseSize else Dims.touch
         val cover = @Composable {
+            val coverRadius = if (bigCover) 22.dp else 14.dp
             AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(400)) + scaleIn(initialScale = 0.92f)) togetherWith fadeOut(tween(250)) }, label = "bigCover") { e ->
-                Box(Modifier.pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
-                    Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = if (bigCover) 22.dp else 14.dp)
+                Box(Modifier.clip(RoundedCornerShape(coverRadius)).pressable(e != null, pressedScale = 0.98f) { a.openEpisode() }) {
+                    Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = coverRadius)
                 }
             }
         }
@@ -876,9 +880,13 @@ fun FullPlayer(
                                 ep = ep,
                                 chapters = chapters,
                                 positionMs = state.positionMs,
+                                durationMs = state.durationMs,
+                                playing = state.isPlaying,
                                 accent = accent,
                                 onSeek = a.seekTo,
                                 onOpenEpisode = a.openEpisode,
+                                onOpenPodcastById = a.openPodcastById,
+                                onOpenEpisodeById = a.openEpisodeById,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -920,6 +928,19 @@ fun FullPlayer(
                                     onSeek = a.seekTo,
                                     onCycleSize = a.cycleTranscriptSize,
                                     onRetry = a.retryTranscript,
+                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
+                                )
+                                PlayerPane.Notes -> if (ep != null) NotesCard(
+                                    ep = ep,
+                                    chapters = chapters,
+                                    positionMs = state.positionMs,
+                                    durationMs = state.durationMs,
+                                    playing = state.isPlaying,
+                                    accent = accent,
+                                    onSeek = a.seekTo,
+                                    onOpenEpisode = a.openEpisode,
+                                    onOpenPodcastById = a.openPodcastById,
+                                    onOpenEpisodeById = a.openEpisodeById,
                                     modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
                                 )
                                 else -> cover()
@@ -975,7 +996,7 @@ private fun PlayerControls(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 AnimatedContent(ep?.title, transitionSpec = { fadeIn(tween(350)) togetherWith fadeOut(tween(200)) }, label = "bigTitle") { t ->
                     Text(
-                        t ?: "还没有播放的单集",
+                        t ?: "暂无播放",
                         color = Color.White,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -1023,6 +1044,7 @@ private fun PlayerControls(
                         Box(
                             Modifier
                                 .shadow(16.dp, RoundedCornerShape(16.dp), ambientColor = accent, spotColor = accent)
+                                .clip(RoundedCornerShape(16.dp))
                                 .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
                                 .pressable(ep != null, pressedScale = 0.96f) { a.selectPane(PlayerPane.Cover) },
                         ) {
@@ -1128,7 +1150,7 @@ private fun PlayerControls(
                     )
                     IconAction(
                         icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
-                        desc = "待播列表",
+                        desc = "播放列表",
                         accent = accent,
                         width = btnWidth,
                         height = btnHeight,
@@ -1444,98 +1466,126 @@ private fun TranscriptLines(
     }
 }
 
+/**
+ * Spotify 风格一体化节目详情面板：
+ * 无冗余顶栏切换按钮，统一单流顺滑阅读（单集元信息抬头卡 → 图文 Shownotes 正文 → 同源风格章节列表），
+ * 上下柔和边缘渐隐，与文字稿 / 播放列表 100% 家族视觉统一。
+ */
 @Composable
 private fun NotesCard(
     ep: Episode,
     chapters: List<ShownotesParser.Chapter>,
     positionMs: Long,
+    durationMs: Long,
+    playing: Boolean,
     accent: Color,
     onSeek: (Long) -> Unit,
     onOpenEpisode: () -> Unit,
+    onOpenPodcastById: (String) -> Unit = {},
+    onOpenEpisodeById: (String) -> Unit = {},
     modifier: Modifier,
 ) {
-    val activeIdx = remember(chapters, positionMs / 1000L) { ShownotesParser.currentChapter(chapters, positionMs) }
-    val bodyText = remember(ep.eid, ep.shownotes, ep.description, chapters) {
-        val raw = ShownotesParser.plainText(ep.shownotes.ifEmpty { ep.description })
-        if (chapters.isEmpty()) raw
-        else raw.lines().filter { line -> ShownotesParser.timestamps(line).isEmpty() }.joinToString("\n")
+    val meta = remember(ep.pubDate, ep.durationSec, ep.playCount) {
+        listOfNotNull(
+            Fmt.date(ep.pubDate).takeIf { it.isNotEmpty() },
+            Fmt.minutes(ep.durationSec).takeIf { it.isNotEmpty() },
+            ep.playCount.takeIf { it > 0 }?.let { "${Fmt.count(it)} 次播放" },
+        ).joinToString(" · ")
     }
     GlassPane(modifier) {
-        Column(Modifier.fillMaxSize()) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    val fade = 30.dp.toPx().coerceAtMost(size.height / 6)
+                    drawRect(
+                        Brush.verticalGradient(0f to Color.Transparent, fade / size.height to Color.Black, 1f - fade / size.height to Color.Black, 1f to Color.Transparent),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 22.dp, vertical = 22.dp),
+        ) {
+            // Spotify 风格单集抬头卡：点击可直达单集完整页，免去多余按钮
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+                    .pressable(pressedScale = 0.985f) { onOpenEpisode() }
+                    .padding(14.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(accent.copy(alpha = 0.22f))
-                        .pressable(pressedScale = 0.94f) { onOpenEpisode() }
-                        .padding(horizontal = 16.dp),
-                ) {
-                    Text("完整详情", color = accent, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                Cover(ep.coverUrl, 54.dp, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color, radius = 10.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        ep.podcastTitle.ifEmpty { ep.title },
+                        color = accent,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            meta,
+                            color = Color.White.copy(alpha = 0.62f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(22.dp))
+            }
+
+            // 节目简介（默认首屏直接展示完整图文 Shownotes，剥离下方已独立呈现的章节行避免重复）
+            val hasBody = remember(ep.eid, ep.shownotes, ep.description, chapters.size) {
+                val raw = ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
+                ShownotesParser.parseBlocks(raw, omitChapters = chapters.isNotEmpty()).isNotEmpty()
+            }
+            if (hasBody || chapters.isEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("节目简介", color = Color.White.copy(alpha = 0.90f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    com.ryan.xyzcar.ui.screens.RichShownotesContent(
+                        ep = ep,
+                        textColor = Color.White.copy(alpha = 0.84f),
+                        linkColor = accent,
+                        imagePlaceholder = Color.White.copy(alpha = 0.08f),
+                        imageBorder = Color.White.copy(alpha = 0.10f),
+                        fontSize = 19.sp,
+                        omitChapters = chapters.isNotEmpty(),
+                        onSeek = onSeek,
+                        onOpenPodcast = onOpenPodcastById,
+                        onOpenEpisode = onOpenEpisodeById,
+                    )
                 }
             }
 
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            ) {
-                if (chapters.isNotEmpty()) {
-                    items(chapters.size) { i ->
-                        val ch = chapters[i]
-                        val on = i == activeIdx
-                        val bg by animateColorAsState(if (on) accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.04f), tween(240), label = "chBg")
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(bg)
-                                .pressable(pressedScale = 0.985f) { onSeek(ch.seconds * 1000L) }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                        ) {
-                            Text(
-                                Fmt.clock(ch.seconds * 1000L),
-                                color = if (on) accent else Color.White.copy(alpha = 0.65f),
-                                style = MaterialTheme.typography.bodyMedium.merge(NumberStyle),
-                                modifier = Modifier.width(76.dp),
-                            )
-                            Text(
-                                ch.label,
-                                color = if (on) Color.White else Color.White.copy(alpha = 0.82f),
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+            // 章节列表：自然衔接在简介下方，与文字稿/播放列表完全统一的视觉语言
+            if (chapters.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("章节", color = Color.White.copy(alpha = 0.90f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        Text("${chapters.size}", color = Color.White.copy(alpha = 0.48f), style = MaterialTheme.typography.labelMedium.merge(NumberStyle))
                     }
-                    item { Spacer(Modifier.height(8.dp)) }
-                }
-                if (bodyText.isNotEmpty()) {
-                    item {
-                        Text(
-                            bodyText,
-                            color = Color.White.copy(alpha = 0.78f),
-                            style = MaterialTheme.typography.bodyLarge,
-                            lineHeight = 32.sp,
-                        )
-                    }
-                } else if (chapters.isEmpty()) {
-                    item {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
-                            Text("这一集还没有简介", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.titleMedium)
-                        }
-                    }
+                    com.ryan.xyzcar.ui.screens.ChapterList(
+                        chapters = chapters,
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        playing = playing,
+                        accent = accent,
+                        darkGlass = true,
+                        onSeek = onSeek,
+                    )
                 }
             }
+            Spacer(Modifier.height(12.dp))
         }
     }
 }
@@ -1651,7 +1701,7 @@ private fun QueueCard(
                                         .size(48.dp)
                                         .clip(CircleShape)
                                         .background(Color.White.copy(alpha = 0.08f))
-                                        .semantics { contentDescription = "移出待播列表" }
+                                        .semantics { contentDescription = "移出播放列表" }
                                         .pressable(pressedScale = 0.9f) { onRemove(ep) },
                                 ) {
                                     Icon(Icons.Filled.Close, null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(22.dp))

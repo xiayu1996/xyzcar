@@ -109,7 +109,7 @@ fun Modifier.pressable(
     )
     return this
         .graphicsLayer { scaleX = scale; scaleY = scale }
-        .clickable(source, indication = androidx.compose.material3.ripple(), enabled = enabled, role = role, onClick = onClick)
+        .clickable(source, indication = androidx.compose.material3.ripple(bounded = true), enabled = enabled, role = role, onClick = onClick)
 }
 
 fun Modifier.card(shape: Shape, bg: Color, shadow: Color, border: Color?, elevation: Dp = 12.dp): Modifier =
@@ -207,6 +207,7 @@ fun PlayButton(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(size.coerceAtLeast(minTouch))
+            .clip(CircleShape)
             .alpha(if (enabled) 1f else 0.4f)
             .pressable(enabled, pressedScale = 0.88f, onClick = onClick),
     ) {

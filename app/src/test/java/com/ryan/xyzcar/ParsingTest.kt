@@ -147,6 +147,39 @@ class ParsingTest {
         assertEquals(2, ShownotesParser.currentChapter(chs, 4_000_000))
     }
 
+    @Test
+    fun shownotesBlocksPreserveImagesInOrder() {
+        val html = """<p>第一段</p><img src="https://image.xyzcdn.net/a.png?w=600&amp;q=80"><p>中间段落</p><img src="http://imagev2.xmcdn.com/bad!op_type=4&amp;x=1" data-origin="http://imagev2.xmcdn.com/good.jpeg?op_type=0&amp;a=1" /><p>结尾</p>"""
+        val blocks = ShownotesParser.parseBlocks(html)
+        assertEquals(5, blocks.size)
+        assertTrue(blocks[0] is ShownotesParser.ContentBlock.RichText)
+        assertEquals("https://image.xyzcdn.net/a.png?w=600&q=80", (blocks[1] as ShownotesParser.ContentBlock.Image).url)
+        assertTrue(blocks[2] is ShownotesParser.ContentBlock.RichText)
+        assertEquals("http://imagev2.xmcdn.com/good.jpeg?op_type=0&a=1", (blocks[3] as ShownotesParser.ContentBlock.Image).url)
+        assertTrue(blocks[4] is ShownotesParser.ContentBlock.RichText)
+    }
+
+    @Test
+    fun shownotesBlocksOmitDuplicateChaptersWhenRequested() {
+        val html = """
+            <p>本期聊聊车机体验</p>
+            <img src="https://image.xyzcdn.net/cover.jpg" />
+            <p>00:00 开场引入</p>
+            <p>12:05 核心设计</p>
+            <p>感谢收听</p>
+        """.trimIndent()
+        val full = ShownotesParser.parseBlocks(html, omitChapters = false)
+        val deduped = ShownotesParser.parseBlocks(html, omitChapters = true)
+        assertEquals(3, full.size)
+        assertEquals(3, deduped.size)
+        val afterImg = (deduped[2] as ShownotesParser.ContentBlock.RichText).html
+        assertTrue("应保留非章节正文", "感谢收听" in afterImg)
+        assertTrue("应剔除重复章节行", "00:00" !in afterImg && "12:05" !in afterImg)
+        // 纯章节简介剔除后无残留块
+        val onlyChapters = "<p>00:00 开场</p><p>10:00 正题</p>"
+        assertTrue(ShownotesParser.parseBlocks(onlyChapters, omitChapters = true).isEmpty())
+    }
+
     // 以下样例结构照 2026-11 实测，内容是编的
 
     @Test

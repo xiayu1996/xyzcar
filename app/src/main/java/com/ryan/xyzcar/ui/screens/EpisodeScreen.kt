@@ -5,6 +5,7 @@ import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.components.SeekBar
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -39,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
@@ -52,7 +54,8 @@ import com.ryan.xyzcar.ui.theme.Dims
 fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
     val h = vm.loadHolder("ep:${initial.eid}") { _ -> vm.repo.episode(initial.eid) }
     LaunchedEffect(initial.eid) { h.ensureLoaded() }
-    val ep = h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial
+    val liveProgress by vm.repo.progressFlow.collectAsState()
+    val ep = (h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial).withLiveProgress(liveProgress)
     val actions = EpisodeActions(vm)
 
     Accented(ep.color) {
@@ -63,9 +66,10 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         val compact = maxWidth < 520.dp
                         val coverSize = if (compact) 112.dp else 168.dp
+                        val coverRadius = (coverSize.value * 0.1f).coerceAtLeast(6f).dp
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }) {
-                                Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color)
+                            Box(Modifier.clip(RoundedCornerShape(coverRadius)).pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }) {
+                                Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color, radius = coverRadius)
                             }
                             Spacer(Modifier.width(if (compact) 16.dp else 24.dp))
                             Column(Modifier.weight(1f)) {
@@ -88,7 +92,7 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                 item {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         BigButton(if (ep.progressSec > 0) "继续播放" else "播放") { actions.play(ep) }
-                        BigButton("加入队列", secondary = true) { actions.enqueue(ep) }
+                        BigButton("加入播放列表", secondary = true) { actions.enqueue(ep) }
                         if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true) { vm.push(Route.PodcastDetail(ep.pid)) }
                     }
                 }
@@ -123,9 +127,44 @@ private fun NowPlayingSeek(vm: AppViewModel, eid: String) {
 
 @Composable
 fun Shownotes(vm: AppViewModel, ep: Episode) {
-    Column {
-        Text("节目简介", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(8.dp))
-        ShownotesView(vm, ep)
+    val chapters = remember(ep.eid, ep.shownotes, ep.description) {
+        com.ryan.xyzcar.ui.ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
+    }
+    val currentEid by vm.player.currentEid.collectAsState()
+    val isCurrent = currentEid == ep.eid
+    val livePlayer = if (isCurrent) vm.player.state.collectAsState().value else null
+    val posMs = livePlayer?.positionMs ?: (ep.progressSec * 1000L)
+    val isPlaying = livePlayer?.isPlaying == true
+    val durMs = (ep.durationSec * 1000L).coerceAtLeast(livePlayer?.durationMs ?: 0L)
+
+    val hasBody = remember(ep.eid, ep.shownotes, ep.description, chapters.size) {
+        val raw = ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
+        com.ryan.xyzcar.ui.ShownotesParser.parseBlocks(raw, omitChapters = chapters.isNotEmpty()).isNotEmpty()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        if (hasBody || chapters.isEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("节目简介", style = MaterialTheme.typography.titleLarge)
+                ShownotesView(vm, ep, omitChapters = chapters.isNotEmpty())
+            }
+        }
+        if (chapters.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("章节", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    Text("${chapters.size}", style = MaterialTheme.typography.labelLarge.merge(NumberStyle), color = Xyz.sub)
+                }
+                ChapterList(
+                    chapters = chapters,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    playing = isPlaying,
+                    accent = MaterialTheme.colorScheme.primary,
+                    darkGlass = false,
+                    onSeek = { ms -> vm.player.playAt(ep, ms) },
+                )
+            }
+        }
     }
 }

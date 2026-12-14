@@ -5,11 +5,55 @@ object ShownotesParser {
     data class Stamp(val start: Int, val end: Int, val seconds: Int)
     data class Chapter(val seconds: Int, val label: String)
 
+    sealed interface ContentBlock {
+        data class RichText(val html: String) : ContentBlock
+        data class Image(val url: String) : ContentBlock
+    }
+
     private val regex = Regex("""(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])""")
     private val blockBreak = Regex("""<(?:br\s*/?|/p|/div|/li|/h[1-6])[^>]*>""", RegexOption.IGNORE_CASE)
     private val htmlTag = Regex("""<[^>]+>""")
     private val imgTag = Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE)
+    private val htmlImg = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val imgOrigin = Regex("""\bdata-origin\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val imgDataSrc = Regex("""\bdata-src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val imgSrc = Regex("""\bsrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val leadSep = Regex("""^[\s\-—–·•:：、.|/]+""")
+    private val htmlBlockWithStamp = Regex("""<(p|div|li)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
+
+    /** 当下方已有独立「章节」列表时，从 shownotes 正文中剥离纯章节时间戳块，避免上下重复展示两遍 */
+    fun stripChapterBlocks(raw: String): String {
+        if (raw.isBlank()) return raw
+        return htmlBlockWithStamp.replace(raw) { m ->
+            val block = m.value
+            if (htmlImg.containsMatchIn(block)) return@replace block
+            val lines = plainText(block).lines()
+            if (lines.isNotEmpty() && lines.all { timestamps(it).isNotEmpty() }) "" else block
+        }
+    }
+
+    /** 将 HTML shownotes 按自然阅读顺序拆分为「富文本段」与「图片块」，保留所有有效配图 */
+    fun parseBlocks(raw: String, omitChapters: Boolean = false): List<ContentBlock> {
+        val source = if (omitChapters) stripChapterBlocks(raw) else raw
+        if (source.isBlank()) return emptyList()
+        val blocks = mutableListOf<ContentBlock>()
+        var cursor = 0
+        htmlImg.findAll(source).forEach { m ->
+            val before = source.substring(cursor, m.range.first)
+            if (plainText(before).isNotEmpty()) blocks += ContentBlock.RichText(before)
+            // 优先取 data-origin / data-src 原图（部分外部 RSS 如喜马拉雅的 src 带失效裁图参数），并还原 &amp;
+            val rawUrl = (imgOrigin.find(m.value) ?: imgDataSrc.find(m.value) ?: imgSrc.find(m.value))
+                ?.groupValues?.get(1)?.trim().orEmpty()
+                .replace("&amp;", "&")
+            if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                blocks += ContentBlock.Image(rawUrl)
+            }
+            cursor = m.range.last + 1
+        }
+        val tail = source.substring(cursor)
+        if (plainText(tail).isNotEmpty()) blocks += ContentBlock.RichText(tail)
+        return blocks
+    }
 
     fun timestamps(text: String): List<Stamp> = regex.findAll(text).mapNotNull { m ->
         val h = m.groupValues[1].toIntOrNull() ?: 0
