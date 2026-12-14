@@ -20,6 +20,7 @@
 4. versionName 与 versionCode 同步递增，发布只靠推 `v<versionName>` 标签。
 5. 提交遵守 `.claude/rules/git-commit.md`。
 6. 推送 GitHub 前检查私人信息。
+7. 每次发版前必须检查并同步各类文档（`CHANGELOG.md`、`README.md`、`docs/PRD.md`、`docs/development.md`、`docs/cloud-test.md`、`docs/screenshots/index.html`、`task.md`）。
 
 ## NEVER
 

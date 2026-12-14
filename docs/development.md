@@ -53,10 +53,21 @@ XYZ_PROBE=<文件> ./scripts/login-check.sh probe  # 只读：按列表探测接
 
 ## 发布
 
+### 发版前检查清单
+
+发版前可直接运行一键门禁脚本 `./scripts/release-check.sh v<版本号>`（推送 `v*` 标签时 `.githooks/pre-push` 也会自动执行）：
+
+1. **版本与日志**：`versionName` 与标签一致、`versionCode` 严格递增、`CHANGELOG.md` 已归档对应 `## v<版本号>` 中文段落（无残留 `Unreleased`）。
+2. **文档同步**：确认 `README.md`、`docs/PRD.md`、`docs/development.md`、`docs/cloud-test.md`、`docs/screenshots/index.html`、`task.md` 已与当前功能同步。
+3. **自动体检与测试**：`./scripts/check-code.sh`（隐私/密钥/本机路径、YAML/JSON、截图对账、圆角裁剪、日志脱敏、术语一致）、全量纯单测（`-PpureUnitTests`）、Android Lint（`NewApi = error`）、`compileReleaseKotlin` 及本地 `verifyPaparazziDebug`。
+4. **日常提交与 CI**：`.githooks/pre-commit` 在每次提交前自动拦截敏感文件/隐私泄漏、`task.md` 篡改旧记录与基础卫生问题；推送 `main` 或发起 PR 时 `.github/workflows/ci.yml` 自动跑全量单测、Lint 与 Release 编译。
+
+### 发布流程
+
 推送 `v<versionName>` 标签触发 `.github/workflows/release.yml`：
 
 1. 校验标签与 `app/build.gradle.kts` 的 versionName 一致 → 单元测试 → 签名构建 → 核对证书指纹
-2. 创建 GitHub Release，上传 `xyzcar-<版本>.apk` 和 `.sha256`；更新说明取上个 tag 以来的 `feat` / `fix` / `perf` 提交标题
+2. 创建 GitHub Release，上传 `xyzcar-<版本>.apk` 和 `.sha256`；更新说明优先提取 `CHANGELOG.md` 对应版本的中文段落，未命中时回退上个 tag 以来的 `feat` / `fix` / `perf` 提交标题
 3. 同步到 [Gitee](https://gitee.com/xiayuryan/xyzcar)：仓库只保留一个 README 提交（不含源码），创建同名发行版并上传同样两个文件
 
 App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；下载同样 Gitee 优先，SHA-256 不一致就换源。

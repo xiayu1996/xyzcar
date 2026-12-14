@@ -267,6 +267,7 @@ class UiSnapshots {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
             Chip("未听 + 在听", selected = true) {}
+            Chip("正在听") {}
             Chip("全部") {}
         }
         androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
@@ -346,13 +347,14 @@ class UiSnapshots {
         Row(horizontalArrangement = Arrangement.spacedBy(48.dp)) {
             Column(Modifier.width(520.dp)) {
                 Text("演示账号", style = MaterialTheme.typography.headlineLarge, color = Xyz.text)
-                Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = Xyz.sub)
-                Spacer(Modifier.height(16.dp))
-                MenuRow(Icons.Filled.PersonAdd, "添加账号", "扫码登录另一个小宇宙账号") {}
+                Spacer(Modifier.height(12.dp))
+                MenuRow(Icons.Filled.PersonAdd, "添加账号") {}
+                com.ryan.xyzcar.ui.screens.MeGroupTitle("我的收听")
                 MenuRow(Icons.Filled.History, "收听历史") {}
                 MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") {}
-                MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") {}
-                MenuRow(Icons.Filled.SystemUpdate, "检查更新", "当前 ${BuildConfigInfo.VERSION}") {}
+                com.ryan.xyzcar.ui.screens.MeGroupTitle("应用与设备")
+                MenuRow(Icons.Filled.SystemUpdate, "检查更新", BuildConfigInfo.VERSION) {}
+                MenuRow(Icons.Filled.DirectionsCar, "车机信息") {}
             }
             Column(Modifier.weight(1f)) {
                 Text("外观", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(bottom = 14.dp))
@@ -377,18 +379,34 @@ class UiSnapshots {
 
     @Test fun meFullPage() {
         paparazzi.unsafeUpdateConfig(tall(2100))
-        val store = com.ryan.xyzcar.data.LocalStore(paparazzi.context)
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
             Row(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
                 Column(Modifier.width(520.dp)) {
                     Text("演示账号", style = MaterialTheme.typography.headlineLarge, color = Xyz.text)
-                    Text("小宇宙账号 · 已登录", style = MaterialTheme.typography.bodyMedium, color = Xyz.sub)
-                    Spacer(Modifier.height(16.dp))
-                    MenuRow(Icons.Filled.PersonAdd, "添加账号", "扫码登录另一个小宇宙账号") {}
+                    Spacer(Modifier.height(12.dp))
+                    MenuRow(Icons.Filled.PersonAdd, "添加账号") {}
+                    com.ryan.xyzcar.ui.screens.MeGroupTitle("我的收听")
                     MenuRow(Icons.Filled.History, "收听历史") {}
                     MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") {}
-                    MenuRow(Icons.Filled.DirectionsCar, "车机信息", "分屏、语音排查用") {}
-                    MenuRow(Icons.Filled.SystemUpdate, "检查更新", "当前 ${BuildConfigInfo.VERSION}") {}
+                    com.ryan.xyzcar.ui.screens.MeGroupTitle("应用与设备")
+                    MenuRow(Icons.Filled.SystemUpdate, "检查更新", BuildConfigInfo.VERSION) {}
+                    com.ryan.xyzcar.ui.screens.UpdateNotesCard(
+                        currentVersion = "v0.1.0",
+                        release = com.ryan.xyzcar.data.Updater.Release(
+                            tag = "v0.1.4",
+                            notes = "",
+                            changelog = listOf(
+                                com.ryan.xyzcar.data.Updater.VersionNotes("v0.1.4", "【新功能】\n• 多端播放进度与「正在听」无缝同步\n• 节目简介支持图文混排与 Spotify 风格章节列表\n【优化】\n• 自动升级单选偏好与下载后一键覆盖更新\n• 修复圆形按钮点击波纹形状"),
+                                com.ryan.xyzcar.data.Updater.VersionNotes("v0.1.3", "• 修复：向下兼容 Android 7.0+ 老车机\n• 修复：启用 V1 + V2 双签名"),
+                                com.ryan.xyzcar.data.Updater.VersionNotes("v0.1.2", "• 新增：多车型分辨率自动密度适配\n• 优化：全局 5 档缩放协同"),
+                            ),
+                        ),
+                        state = com.ryan.xyzcar.ui.UpdateState.Available(com.ryan.xyzcar.data.Updater.Release("v0.1.4", "")),
+                        progress = 0f,
+                        onUpdate = {},
+                        onSkip = {},
+                    )
+                    MenuRow(Icons.Filled.DirectionsCar, "车机信息") {}
                     MenuRow(Icons.AutoMirrored.Filled.Logout, "退出登录") {}
                     InfoRow("版本", BuildConfigInfo.VERSION)
                     InfoRow("源码地址", "github.com/xiayu1996/xyzcar", link = true) {}
@@ -402,9 +420,9 @@ class UiSnapshots {
                     Text("显示大小", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
                     TickSlider(2, com.ryan.xyzcar.data.SIZE_LABELS) {}
                     Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
-                    com.ryan.xyzcar.ui.screens.LabSwitch("播完自动续播", "播放列表为空时，接着播补旧集的下一集或没听完的单集", true) {}
-                    com.ryan.xyzcar.ui.screens.LabSwitch("也播订阅新更新", "都没有时，播 3 天内更新、还没听过的单集", false) {}
-                    com.ryan.xyzcar.ui.screens.CarLabSection(store)
+                    com.ryan.xyzcar.ui.screens.LabSwitch("播完自动连播", "听完后自动接着播下一集或未听完的单集", true) {}
+                    com.ryan.xyzcar.ui.screens.LabSwitch("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false) {}
+                    com.ryan.xyzcar.ui.screens.AutoUpdateSettings(true) {}
                 }
             }
         } } }
@@ -414,8 +432,8 @@ class UiSnapshots {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
             Column(Modifier.fillMaxSize().padding(32.dp)) {
-                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("接下来 · 接着补这个节目", "vol.276 一个很长很长的单集标题，用来看截断效果是否正常", "不要自动播", false)) {}
-                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("已自动播放 · 接着听没听完的", "vol.275 桃酥辣条干脆面", "换一集", true)) {}
+                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("即将连播 · 同节目下一集", "vol.276 一个很长很长的单集标题，用来看截断效果是否正常", "取消", false)) {}
+                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("已连播 · 未听完单集", "vol.275 桃酥辣条干脆面", "换一集", true)) {}
             }
         } } }
     }
@@ -496,6 +514,22 @@ class UiSnapshots {
     @Test fun playerNotes() {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(positionMs = 2_600_000), noop, queue = eps.take(4), pane = PlayerPane.Notes) } }
+    }
+
+    @Test fun playerTimeline() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        val shortEp = playing.episode!!.copy(
+            shownotes = """<p>本期围绕车机场景的播客收听体验展开，聊聊大触控交互、多端进度同步与音频内容排版。</p>
+                |<p>00:00 开场与本期主题引入</p>
+                |<p>12:05 核心话题展开</p>
+                |<p>38:40 深度案例拆解</p>
+                |<p>58:10 总结与延伸推荐</p>""".trimMargin(),
+        )
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                FullPlayer(playing.copy(episode = shortEp, positionMs = 2_600_000), noop, queue = eps.take(4), pane = PlayerPane.Notes)
+            }
+        }
     }
 
     /** 分屏 1/2 */

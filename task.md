@@ -817,3 +817,147 @@
 
 - [x] 拆分为 2 个业务提交（`fix(compat)` 降级 `minSdk = 24`、开启脱糖与 V1+V2 双签名、修复 2 处 `NewApi`；`docs(readme)` 补充最低系统要求）
 - [x] 版本号升至 `0.1.3`（`versionCode = 11`），重录含版本号截图并跑通全量单测与 Release 构建，推 `main` 与 `v0.1.3` 标签触发 GitHub / Gitee 发布
+
+
+## 2026-12-14 记录 052 · Issue #4 分析与 Issue 模板；多端播放进度与「正在听」无缝联动修复
+
+起因：
+- 检视 GitHub 唯一开放 Issue #4（同 #3 作者 `you2me2`，3K 车机，反馈界面与文字偏小、未找到大范围缩放选项），缺少车型、系统版本、App 版本与「车机信息」截图等排查信息。
+- 多端播放进度与收听列表联动异常：在手机端听到某集 30% 后上车打开 App / 登录 / 切换账号，底栏未能自动切到该集 30%，且缺少跨端「正在听」视图。
+
+根因核查（代码审阅 + 只读 probe 核验）：
+- **头号根因**：`PlaybackService.onCreate()` / `attachAccount()` 恢复旧 `lastPlayed` 调用 `exo.setMediaItem()` 会触发 `onMediaItemTransition()` → `lastSaveAt = 0` → `saveAndReport(force = false)`，导致：① 立刻把旧单集的 `local.savedAt` 覆写为当前时间，使 `syncWithServer()` 的 `latest.playedAtMs > local.savedAt` 永远为 false，屏蔽其他端最新收听；② 因为 `lastReportAt = 0`，甚至把旧单集以当前时间反向上报服务端并调用 `markPlayed` 顶置收听历史，反向污染手机端！
+- **次要根因**：① 登录 / 切账号时若 `MediaController` 尚未连接，`syncWithServer()` 直接空返；② 车机冷启动断网→联网时 `App.watchNetwork()` 仅补发未上报队列，未拉取远端最新进度；③ `latestPlayed()` 仅看 `history` 第 1 条且不支持同集按时间戳比对；④ 缺少全端「正在听」筛选与全局实时进度叠加，回到前台列表不静默刷新；⑤ `lastHistoryEid` 在远端变化后未重置，续播旧集可能漏顶置。
+
+本次改动：
+- [x] 新增 GitHub YAML Issue Forms 模板（`.github/ISSUE_TEMPLATE/config.yml`、`bug_report.yml`、`display_adaptation.yml`、`feature_request.yml`），强制引导填写软件版本、车型与车机系统、Android 版本、复现步骤与关键截图，并指向 App 内「我的 → 车机信息」；同步在 `MeScreen.kt` 的「车机信息」中补充「设备型号」与当前「显示大小」档位并更新副标题。
+- [x] 新增纯决策器 `PlaybackSync.kt`（按 `playedAtMs` 选真正最近收听、生成全端「正在听」列表、综合 `lastPlayed` / `pendingProgress` / 远端时间戳做切集与对齐决策），并重构 `Repository.kt`：提供一次只读 `remoteSyncSnapshot()`、跨端 `listeningNow()`、全局实时进度流 `progressFlow`、`resetHistoryMark()` 与 `invalidateProgressCaches()`。
+- [x] 重构 `PlaybackService.kt`：引入 `suppressSyncDepth` 与 `sessionDirty`，本地恢复 / 远端静默同步（`applyRemoteSync`）绝不覆写 `savedAt`、绝不反向上报或污染收听历史；仅本端真实出声或主动拖动后才置脏，首播 3 秒尽快上报 + 30 秒节流 + 拖动 1.5 秒防抖 + 暂停/切集/退后台（`MainActivity.onStop`）/退出立即上报。
+- [x] 升级 `PlayerConnection.kt` 与 `App.kt`：登录、切账号、冷启动、回到前台、网络恢复（`App.networkReady`）全链路加锁触发「先补发离线进度 → 再静默对齐远端 → 广播 `syncVersion` 刷新列表」；`LoadHolder` / `PagedHolder` 新增 `refreshSilent()` 不闪骨架屏。
+- [x] 「订阅」页新增「正在听」筛选 Chip（`未听 + 在听` | `正在听` | `全部`），展示全端（含未订阅与老单集）正在听的单集与实时进度；「收听历史」新增「全部 / 正在听」筛选；订阅、历史、节目详情、单集详情全面接入 `progressFlow` 实时进度叠加。
+- [x] 新增 `PlaybackSyncTest.kt`（9 个用例）覆盖跨端切集、首次登录同步、离线 pending 保护、同集防倒退、全端在听排序等场景；重录并核对更新后的截图（`updatesLight`、`meLight`、`diagnosticsFullPage` 等），全量 `testDebugUnitTest`、`assembleDebug`、`compileReleaseKotlin` 均通过。
+- [ ] 待用户：审阅 Issue #4 回复建议并决定是否按车机信息再扩展更大缩放档位；实车验证手机⇄车机双向切换同步与「正在听」列表；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 053 · 「我的」页信息架构重构、车机敏感信息马赛克打码、自动升级选项与丝滑直接更新
+
+用户反馈与实车验证发现：
+- Issue 模板与 App 内「车机信息」需加强隐私脱敏：敏感项默认马赛克遮盖，用户点击后才显示（代表拍照授权）。
+- 梳理「我的」Tab 与「车机信息」的内容层级，减少无序堆叠与过度工程化的开发者项暴露。
+- 海豹 08 实测应用内更新：下载后下方「也可以试试直接安装」点击可直接拉起系统覆盖更新弹窗完成升级，原先因 `canRequestPackageInstalls() == false` 默认拐去文件管理且需要二次点击的交互不丝滑；另需在「我的」新增 Radio 选项让用户自主选择是否接受自动升级。
+
+本次改动：
+- [x] **隐私脱敏加固**：
+  - Issue 模板（`bug_report.yml`、`display_adaptation.yml`）新增隐私脱敏提醒与必填脱敏确认勾选框；
+  - `DebugLog.redact()` 补齐 VIN 车架号（17 位字母数字）、MAC 地址、局域网 IPv4（不误伤 4 段版本号）与邮箱兜底打码，`ReportExportTest` 新增对应校验用例；
+  - `MeScreen.kt` 的 `DiagnosticsScreen` 将「设备型号 / 车机固件版本 / 小迪默认音乐」归入「设备标识」分区，默认使用自绘马赛克纹理组件 `SensitiveMosaicValue` 涂抹遮盖，点击后平滑切换明文显示（再点可隐藏）；「高级排障与报告导出」（保存报告、扫码下载、媒体中心导出）改为默认折叠。
+- [x] **「我的」页信息架构整理**：
+  - 左栏拆分为「账号」「我的收听（收听历史 / 播放列表）」「应用与设备（检查更新 / 车机信息 / 退出登录）」「关于」清晰层次；
+  - 右栏新增「应用更新」大触控 Radio 卡片单选组（`自动升级（推荐）` / `仅手动检查`），将「车机测试（小迪默认音乐）」收进默认折叠的「高级与车机实验」区域。
+- [x] **自动升级偏好与丝滑直接更新**：
+  - `LocalStore.autoUpdate`（默认 `true`）+ `AppViewModel.autoUpdate`：开启自动升级时，24h 节流静默检查到新版本后后台自动下载校验并提示一键更新；关闭时不再静默检查与下载。
+  - 手动触发下载完成后通过 `pendingAutoInstall` 立即自动调起 `Updater.installIntent()` 弹出系统覆盖更新确认框（省去二次点击）；主安装路径优先直接更新，仅在系统安装器确实拒绝调起时才降级保存至下载目录并展示「用文件管理安装」。
+- [x] 重录并人工核查 `meLight`、`meFullPage`、`diagnosticsFullPage` 截图，全量 `testDebugUnitTest`、`assembleDebug`、`compileReleaseKotlin` 与 Issue 模板 YAML 校验均通过；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 054 · 柔焦高斯模糊脱敏、全项目文案去废话、播放列表云端接口核验
+
+用户反馈：
+- 敏感项改用文字本身柔和模糊，点击直接清晰显示，去掉丑陋的方格条与按钮；车机信息只保留对排查播客 App 有意义的字段，不采集也不展示无意义的敏感信息。
+- 清理全项目废话与难懂文案（如「也播订阅新更新」、解释默认打码/可拍照反馈的废话等）。
+- 收听历史与播放列表都应按全端共享思路设计。
+
+只读调研与核验：
+- 收听历史（`/v1/episode-played/list-history`）、播放进度（`/v1/playback-progress/*`）与「正在听」已全端共享。
+- 检索开源项目（`ultrazg/xyz`、`ylw1997/xiaoyuzhou-api` 等）并只读 probe 探测 30+ 候选路径（`/v1/playlist/*`、`/v1/play-list/*`、`/v1/episode-playlist/*`、`/v1/play-queue/*`、`/v1/up-next/*`、`/v1/listening-list/*`、`/v1/playing-list/*` 等）均返回 404，确认社区尚无小宇宙「待播播放列表」云端同步接口记录（仅 `/v1/favorite/list` 单集收藏返回 200）；若需接入官方播放列表全端同步，需用户在手机端抓包官方 App「加入播放列表 / 打开播放列表」请求确认接口路径与参数。
+
+本次改动：
+- [x] **柔焦高斯模糊组件 `BlurredTextValue`**（`MeScreen.kt`）：API 31+ 走原生 `Modifier.blur()`，API 24–30 及截图环境走 `Paint` `BlurMaskFilter`，直接对文字本身做柔和模糊，点击文字平滑清晰/模糊切换，零按钮、零图标、零说明废话；「车机信息」仅留应用版本、Android 版本、屏幕分辨率、界面缩放、当前窗口、设备型号（模糊）、系统版本（模糊），非比亚迪车机不再显示「小迪默认音乐」，并移除顶部提示条与冗余分组标题、移除「导出媒体中心安装包」按钮。
+- [x] **全项目去废话与术语统一**：
+  - `MeScreen.kt`：删掉「我的」页多处冗余副标题与「小宇宙账号 · 已登录」「调整文字、图标和界面的整体大小」等解释废话；「播完自动续播 / 也播订阅新更新」改为易懂的「播完自动连播 / 连播近期新更新」；「高级与车机实验」精简为「实验功能」。
+  - `NextPicker.kt` / `AutoNextBanner.kt`：连播原因文案改为「同节目下一集 / 未听完单集 / 近期新更新」，取消键改为「取消」。
+  - `EpisodeScreen.kt` / `PlayerPanel.kt` / `SubscriptionsScreen.kt` / `CarLabUi.kt`：统一「播放列表」术语（不再混用「队列」），清理各空态与状态提示废话；同步精简 Issue 模板说明文字。
+- [x] 重录并人工核查 `diagnosticsFullPage.png`、`meFullPage.png`、`meLight.png`（确认柔焦模糊与参考图一致），同步更新 `docs/screenshots/index.html`；全量 `testDebugUnitTest`、`assembleDebug`、`compileReleaseKotlin` 均通过。
+- [ ] 待用户：确认是否需要抓包小宇宙官方 App 的「播放列表」请求以接入播放列表全端同步；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 055 · 中文跨版本更新卡片、圆形按钮波纹裁剪修复、图文 Shownotes 与立体流光章节时间轴
+
+用户反馈：
+- 检查更新应参考 Magpie，用中文清晰展示最新版相比当前版本升级了哪些功能。
+- 播放键等圆形按钮点击后显示正方形点击框，不优雅，需要全应用排查修复。
+- 节目简介点击后应默认展示节目的 shownotes（而非一排表格样式的时间点），shownotes 需支持显示图片，时间轴需要更有审美与动效。
+
+本次改动：
+- [x] **全应用圆形/圆角按钮波纹裁剪修复**：
+  - 排查全应用 `.pressable` / `.clickable`，补齐 5 处缺失的 `.clip(...)`：`PlayButton`（`Components.kt`）与 `PlayFab`（`PlayerPanel.kt`）补 `.clip(CircleShape)`；全屏播放页大封面、左栏小封面缩略图与单集详情封面补 `.clip(RoundedCornerShape(...))`；`pressable()` 显式启用 `ripple(bounded = true)`，彻底消除方形点击高亮溢出。
+- [x] **中文跨版本更新说明与 Magpie 风格更新卡片**：
+  - 新增 `CHANGELOG.md` 维护中文发布日志；`.github/workflows/release.yml` 发版优先截取 `CHANGELOG.md` 对应版本中文内容作为 GitHub / Gitee Release 说明。
+  - `Updater.kt` 新增 `check(currentVersion)` 拉取发行版列表，自动聚合从当前版本到最新版之间跨越的所有版本中文更新点，并为历史已发布的英文 Release 提供中文摘要映射与 `feat/fix/perf` 前缀本地化；`UpdaterTest` 新增跨版本中文聚合单测。
+  - `MeScreen.kt` 新增 `UpdateNotesCard`：展示 `当前版本 → 最新版本` 跨越胶囊、分版中文功能更新清单、下载进度条与大触控「立即更新 / 跳过此版本」按钮。
+- [x] **图文 Shownotes（支持显示图片）+ 立体流光章节时间轴**：
+  - `ShownotesParser.kt` 新增 `parseBlocks()` 按自然阅读顺序切分富文本段与 `<img src / data-src>` 图片块（不再删除图片），`ParsingTest` 新增图文块解析单测。
+  - `ShownotesView.kt` 新增 `RichShownotesContent`（保留富文本、小宇宙内链、高亮可点击时间戳，并用 Coil 原生渲染圆角配图）与通用动效时间轴 `ChapterTimeline`（左侧贯通流光轨道、已听路段主题色渐变、当前节点脉冲呼吸双环、右侧当前章弹性微右推 + 胶囊时间戳 + 3 根跳动微音律条 + 章内实时进度流光条 + 切章平滑居中）。
+  - `PlayerPanel.kt` 的 `NotesCard` 默认展示节目的图文 Shownotes，有章节时顶栏提供 `简介 | 章节` 玻璃胶囊切换器（竖屏大窗也同步支持）；`EpisodeScreen.kt` 同样支持图文 Shownotes 与 `简介 | 章节` 时间轴切换。
+- [x] 重录并人工核查 `playerNotes.png`、新增 `playerTimeline.png`、`meFullPage.png`，同步 `docs/screenshots/index.html`；全量 `testDebugUnitTest`、`assembleDebug`、`compileReleaseKotlin` 均通过；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 056 · 更新说明可见滚动条与独立弹窗；Spotify 风格一体化节目简介与章节列表
+
+用户反馈：
+- 旧版本跨多版升级时变更项多，更新说明区需带清晰可见滚动条，防止显示异常或裁切。
+- 节目页按钮过多（简介 / 章节 / 完整详情），简介排版朴素，章节风格与整体割裂，需参考 Spotify 统一视觉与交互。
+
+本次改动：
+- [x] **跨多版本更新滚动保障**：
+  - `Updater.kt` 将发行版列表抓取量提升至 `per_page=20` 并取消 6 版截断上限。
+  - `MeScreen.kt` 新增 `Modifier.verticalScrollbar(...)` 为更新说明区绘制清晰可见的右侧圆角滚动条；跨多版或条目较多时卡片下方提供「展开全部 N 个版本的更新内容」打开独立 `UpdateChangelogDialog`（固定顶/底操作栏 + 中间独立滚动条容器），彻底规避嵌套滚动冲突与裁切。
+- [x] **参考 Spotify 重塑一体化「节目简介 + 章节」**：
+  - 彻底移除全屏播放页 `NotesCard` 顶栏的「简介 / 章节 / 完整详情」三按钮，以及单集详情页 `EpisodeScreen` 多余的「简介 / 章节」切换键。
+  - `PlayerPanel.kt` 的 `NotesCard` 改为统一单流阅读（上下柔和边缘渐隐）：Spotify 风格单集抬头卡（封面 + 节目名 + 日期/时长/播放量，点击直达完整详情页）→ 图文 `RichShownotesContent`（默认首屏直接呈现，支持图片与时间戳跳转）→ 章节列表。
+  - `ShownotesView.kt` 将章节列表重写为 `ChapterList`，与 `TranscriptCard` / `QueueCard` 100% 视觉同源：圆角磨砂卡片、当前章左侧 4dp 主题色弹性指示竖条、微音律条与底部 2.5dp 章内进度条；`EpisodeScreen.kt` 同步接入一体化流式排布。
+- [x] 重录并人工核查 `meFullPage.png`、`playerNotes.png`、`playerTimeline.png`，同步 `docs/screenshots/index.html`；全量 `testDebugUnitTest`、`assembleDebug`、`compileReleaseKotlin` 均通过；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 057 · 章节列表配色与播放页完全同源、去重 Shownotes 重复章节行
+
+用户反馈：
+- 章节列表截图呈现蓝色，与播放页整体配色风格不一致。
+
+排查与改动：
+- [x] **根因定位**：运行态 `NotesCard` 内的 `ChapterList` 本就动态取当前播放单集封面主题色 `accent` 与 `AmbientBackdrop` 背景；上一张 `playerTimeline.png` 呈蓝色是测试快照 `UiSnapshots.playerTimeline()` 硬编码了蓝色底 `0xFF141B24` 与蓝色强调色 `0xFF56BBE8` 单独渲染所致。
+- [x] **样式严格同源**：`ShownotesView.kt` 中 `SpotifyChapterRow` 深色磨砂态的未选中底色（`White 4%`）、无边框与当前章边框（`accent 30%`）对齐 `TranscriptCard` / `QueueCard`，无任何硬编码色值。
+- [x] **消除简介与章节重复**：`ShownotesParser.kt` 新增 `stripChapterBlocks()` 及 `parseBlocks(raw, omitChapters)`，`PlayerPanel.kt` 与 `EpisodeScreen.kt` 在下方已展示章节列表时自动剔除 Shownotes 正文里的纯时间戳章节段落（完整保留正文与 `<img>` 配图）；若整篇简介仅有章节，自动隐藏空的「节目简介」小标题；`ParsingTest` 新增单测覆盖。
+- [x] **重录真实环境快照**：`UiSnapshots.playerTimeline()` 改为在真实 `FullPlayer(..., pane = PlayerPane.Notes)` 与封面主题色下录制，确认 `playerTimeline.png` 与 `playerNotes.png` 配色、光晕与层次 100% 统一；全量单测、Debug 与 Release 编译均通过；尚未 commit / push / 发版。
+
+
+## 2026-12-14 记录 058 · Issue #4 回复、全项目文档同步与 4 层自动化门禁（Hooks / Lint / CI）
+
+本次改动：
+- [x] **Issue #4 回复**：已发布带 4 个排查方向及所需信息/截图指引的回复至 GitHub Issue #4。
+- [x] **全项目文档同步**：更新 `CHANGELOG.md`（新增 `## Unreleased` 待发布汇总）、`README.md`、`docs/PRD.md`、`docs/development.md`（补「发版前检查清单」与 `CHANGELOG.md` 提取说明）、`docs/cloud-test.md`、`docs/testlab/diagnostics.json`、`docs/screenshots/index.html`，并在 `CLAUDE.md`（`AGENTS.md`）固化「每次发版前必须检查同步文档」规则。
+- [x] **4 层自动化门禁落地**：
+  - `app/build.gradle.kts`：启用 Android Lint（`NewApi` / `InlinedApi` 升为 `error`，`abortOnError = true`），并支持 `-PpureUnitTests` 自动跑全量纯单元测试（排除 `UiSnapshots` 与 `LoginCheck`）；
+  - 新增 `scripts/check-code.sh`（禁提敏感文件、YAML/JSON 校验、截图与 `index.html` 双向对账、圆形/圆角按钮 `.clip` 裁剪防回归、日志敏感字段与刷新接口收敛检查、弃用术语检查、本机路径/密钥扫描；首跑即抓出 `PlayerPanel.kt` 残留的一处「待播列表」并修复）与 `scripts/release-check.sh`（版本号双递增、`CHANGELOG.md` 强校验、文档同步状态、静态检查、纯单测、Lint、Release 编译与本地 Paparazzi 校验）；
+  - 新增 `.githooks/pre-commit`（敏感文件/隐私扫描、`task.md` 只追加防篡改、按改动触发 `check-code.sh`）与 `.githooks/pre-push`（普通推送跑 `check-code.sh`，推 `v*` 标签自动触发 `release-check.sh`），`.claude/hooks/git-commit-guard.sh` 同步拦截 `git push --no-verify`；
+  - 新增 `.github/workflows/ci.yml`（`main` push / PR 自动跑全量检查），更新 `.github/workflows/release.yml` 改用 `check-code.sh` + `-PpureUnitTests` + `lintDebug`（补齐此前漏跑的 `DisplayScaleTest` / `PlaybackSyncTest` / `ReportExportTest` 等单测）。
+
+
+## 2026-12-14 记录 059 · Firebase Test Lab 横/竖屏云端验证与 Shownotes 外链配图修复
+
+测试矩阵：`matrix-350ezy1sk54ec`（`MediumTablet.arm` · Android 14 / API 34 · 横屏 + 竖屏，2 台设备均 Passed，0 崩溃 / 0 ANR / 0 应用级异常，共 145 张实机截图；结果归档于 `.testlab/20261214-112402/`）：
+- [x] 横屏（98 次操作，58 张截图）与竖屏（131 次操作，87 张截图）全链路通过：订阅「未听 + 在听 / 正在听 / 全部」、推荐深色卡片、节目详情、单集详情、播放列表与全屏播放页（文字稿 / 主题色氛围背景 / 播放键外环进度）均渲染正常。
+- [x] **实机截图抓出并修复一处真实配图问题**：单集详情中由喜马拉雅 RSS 导入的 `<img src="http://imagev2.xmcdn.com/...!op_type=4&amp;..." data-origin="http://imagev2.xmcdn.com/...?op_type=0">` 原 `src` 返回 HTTP 400（且含未反转义 `&amp;`），导致 `ShownotesImage` 在加载失败时撑出一整块 360dp 空白灰框。
+  - `ShownotesParser.kt`：`parseBlocks()` 改为优先取 `data-origin` → `data-src` → `src` 并还原 `&amp;`，实测 `data-origin` 返回 HTTP 200；`ParsingTest` 补齐单测。
+  - `ShownotesView.kt`：`ShownotesImage` 改为 `rememberAsyncImagePainter`（显式 `1200×1200` `Scale.FIT`）+ `AnimatedVisibility`，仅在图片成功加载后平滑展开展示，失败或断网时完全不占空白占位框。
+- [ ] 未提交、未改版本号、未打 tag（待用户确认后发版）。
+
+
+## 2026-12-14 记录 060 · 发布 v0.1.4
+
+用户决定：
+- [x] 将记录 052–059 的改动按功能拆分提交并以 `v0.1.4` 发版
+
+本次改动：
+- [x] 按业务域拆分为多个 Conventional Commits（多端进度与正在听同步、应用内自动升级与中文跨版本更新说明、我的页与车机信息柔焦脱敏、Spotify 风格图文简介与章节列表及波纹裁剪修复、4 层自动化门禁 Hooks/Lint/CI 与 Issue 模板、文档与截图同步、版本号递升）
+- [x] 版本号升至 `0.1.4`（`versionCode = 12`），`CHANGELOG.md` 归档 `## v0.1.4`，重录含版本号全套截图并通过 `./scripts/release-check.sh v0.1.4`，推 `main` 与 `v0.1.4` 标签触发 GitHub / Gitee 发布
