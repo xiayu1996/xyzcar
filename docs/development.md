@@ -47,6 +47,14 @@ XYZ_PROBE=<文件> ./scripts/login-check.sh probe  # 只读：按列表探测接
 
 用公开内容快照和本地封面在电脑上渲染主要界面（横屏 / 分屏窄屏、浅色 / 深色、特大字号、全屏播放页），当前效果打开 `docs/screenshots/index.html` 查看。没有快照时自动用合成数据。
 
+## 复杂特性开发流程与交互原型
+
+复杂新特性与大型界面改版遵循 `.claude/rules/feature-workflow.md`（不 one-shot 梭哈）：
+
+1. **Spec + 访谈**：基于 `docs/specs/_template.md` 在 `docs/specs/<slug>/spec.md` 记录目标、只读接口/代码摸底与访谈拍板决策。
+2. **交互式车机 HTML Mockup**：复用 `docs/specs/_kit/`（与 `Theme.kt` / `DisplayScale.kt` / `LocalStore.kt` 同步的零依赖车机原型底座，浏览器直接打开即可测试海豹 08 `1280×600`、分屏、5 档显示大小、浅/深色 450ms 过渡与 `≥72dp` 触控热区标尺），迭代确认手感后再写 Compose。可直接打开 `docs/specs/_kit/demo.html` 体验底座效果。
+3. **分块实现与分支熔断**：独立分支 `feat/<slug>` 按垂直切片（纯逻辑单测 → Compose + Paparazzi 对照 Mockup → 集成/门禁）逐步交付；若走偏，先保全 `spec.md`、`mockup.html` 与 Learnings，经用户确认后再清理实验实现并重开。
+
 ## 签名密钥（重要）
 
 `signing/release.jks` 和 `signing/signing.properties` 是正式包的签名，已加入 `.gitignore`。**请自行备份**：之后升级安装必须用同一个密钥，丢了就只能卸载重装（本地播放队列和设置会丢，账号数据在服务端不受影响）。

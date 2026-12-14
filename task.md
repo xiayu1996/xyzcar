@@ -961,3 +961,65 @@
 本次改动：
 - [x] 按业务域拆分为多个 Conventional Commits（多端进度与正在听同步、应用内自动升级与中文跨版本更新说明、我的页与车机信息柔焦脱敏、Spotify 风格图文简介与章节列表及波纹裁剪修复、4 层自动化门禁 Hooks/Lint/CI 与 Issue 模板、文档与截图同步、版本号递升）
 - [x] 版本号升至 `0.1.4`（`versionCode = 12`），`CHANGELOG.md` 归档 `## v0.1.4`，重录含版本号全套截图并通过 `./scripts/release-check.sh v0.1.4`，推 `main` 与 `v0.1.4` 标签触发 GitHub / Gitee 发布
+
+
+## 2026-12-14 记录 061 · 复杂特性五步工作流规则、Spec 模板与车机交互原型底座
+
+起因：
+- 结合本地禁用模拟器、Paparazzi 静态截图与实车反馈周期较长的现状，为避免复杂新特性或大型 UI 改版出现 one-shot 梭哈和多次返工，落地「Spec 访谈 → 交互式 HTML Mockup → 分块实现 → 迭代 → 分支熔断重来」的分级工作流。
+
+本次改动：
+- [x] 新增 `.claude/rules/feature-workflow.md` 并在 `CLAUDE.md`（`AGENTS.md`）与 `docs/development.md` 补充入口，明确轻量直通与完整五步法的分级门槛、隐私底线、独立分支 `feat/<slug>` 隔离与熔断重来机制。
+- [x] 新增 `docs/specs/_template.md` 规格书模板（含前置只读摸底、访谈决策记录、车机多形态约束、Mockup 验收清单、垂直切片拆解与 Learnings 熔断记录）。
+- [x] 新增零依赖车机交互原型底座 `docs/specs/_kit/`（`car-kit.css`、`car-kit.js`、`README.md`、`demo.html`），严格同步 `Theme.kt`（浅/深色、450ms 过渡、字号、断点）、`LocalStore.kt` 与 `DisplayScale.kt`（5 档外框与内容分离缩放），内置海豹 08 `1280×600` / 分屏 / 3K 视口切换、`≥72dp` 触控热区标尺与全屏播放页浮层，并以全脱敏合成数据在 `demo.html` 完成验证。
+- [ ] 待交叉审查（Astra 6.3 High）与用户确认；尚未 commit / push。
+
+
+## 2026-12-14 记录 062 · Astra 6.3 High 交叉审查与原型底座/规则修复
+
+交叉审查结论：
+- Astra 6.3（High）在 Chromium 中实测 60 组视口/档位/适配组合并逐项核对 `Theme.kt` / `DisplayScale.kt` / `LocalStore.kt` / `MainLayout.kt` / `PlayerPanel.kt`，给出 0 Blocking、7 Major（M1–M7）、5 Minor（m1–m5）、2 Suggestion（S1–S2）。
+
+本次全部修复：
+- [x] **M1（全屏播放页防裁切）**：`car-kit.css` / `car-kit.js` 对齐 `PlayerPanel.kt` 的 `landscape` / `bigCover` / `520dp` / `460dp` 自适应策略，非大封面矮窗切为「小封面+标题」并排抬头并按高度阶梯压缩间距与主控尺寸。
+- [x] **M2（热区标尺溢出裁剪与全容器滚动监听）**：`updateTouchAudit()` 改为逐层求元素与所有裁剪祖先的可见交集（完全滚出跳过、部分滚出按交集裁剪并标 `✂`），在设备根节点以捕获阶段监听任意嵌套滚动并用 `rAF` 节流刷新。
+- [x] **M3（播放页与缩放过渡后精确重测热区）**：监听 `transitionend` / `transitioncancel` 并在播放页滑入/滑出期间隐藏标尺，动画结束后重绘（带 480ms 兜底定时器），消除标尺停在动画中间态的问题。
+- [x] **M4 & M5（播放三端同源、局部更新保滚动与真实动画）**：全屏播放页与底栏 DOM 仅初始化一次、后续局部同步状态；`demo.html` 初始显式传入 `EPISODES[0]` 并通过 `onPlaybackChange` 局部更新列表播放态与进度，已听完单集重播自动归零；Tab 切换按页保存 `scrollTop` 并播放淡入微移过渡，筛选切换保留 Chip 节点过渡并触发列表行进场动画。
+- [x] **M6（对齐 Compose 导航与迷你播放条参数）**：侧栏按高度动态计算 `72–104dp`（`<84dp` 隐藏文字）、图标 `30/34dp`；底栏 `68/76dp`；迷你播放条仅在可用宽度 `≥760dp` 时显示 `-15/+30`、`<400dp` 紧缩热区 `58dp`，区分视觉圆钮与触控容器并补齐右侧播放列表入口与角标。
+- [x] **M7 & m5（熔断保全顺序与模板完善）**：`.claude/rules/feature-workflow.md`、`docs/development.md` 与 `docs/specs/_template.md` 明确熔断四步顺序（先评估、先保全未提交的设计资产、经用户确认后再清理实现、干净重开），补齐纯逻辑特性跳过条件、接口契约与完整验收门禁项，清理行尾空格。
+- [x] **m1–m4 & S1–S2**：视口预设补齐与 `UiSnapshots.kt` 对齐的 `3K 标准 (1280×640)` 与 `超宽屏 (1440×640)`；抽取 `--theme-trans` 保留 450ms 主题渐变并补齐 300ms 缩放过渡与 360ms 播放页退出动画；工具栏挂 `ResizeObserver` 先写元信息再算 `fitScale`；新增 `safeColor()` 校验色值；区分 `navLayout` 与 `contentWide` 并在标尺中同时显示物理等效 dp 与设计 dp；`scripts/check-code.sh` 与 `.githooks/pre-commit` 补齐 `car-kit.js` 语法、`CHROME_SCALES`/`SIZE_SCALES` 与 `LocalStore.kt` 同步比对、原型资源存在性与未跟踪文件隐私扫描。
+- [x] 验证：`./scripts/check-code.sh` 通过（0 错误 0 警告）、`git diff --check` 无告警；headless Chrome 实测 7 视口 × 5 档（35 组）全屏播放页 0 越界、热区裁剪 0 泄漏、播放页展开 650ms 后热区对齐误差 `0px`、三端播放联动 / 滚动保留 / Tab 与筛选动画 / 450ms 主题过渡均通过；尚未 commit / push。
+
+
+## 2026-12-14 记录 063 · 第二轮复检全部 5 项 Major 与 6 项 Minor 修复及 70 组严格实测
+
+起因：
+- Astra 6.3（High）第二轮只读复检检出 5 项 Major（M-R1–M-R5）与 6 项 Minor（m-R1–m-R6），指出全屏播放页 `.xyz-fp-left` 容器内裁切、热区标尺浮点临界抖动/筛选动画错位/角标泄漏、播放边界与筛选成员分叉、隐藏播放页键盘焦点穿透、`ctx.metrics` 静态快照过期，以及隐私/资源门禁细节问题。
+
+本次改动：
+- [x] **M-R1（全屏播放页动态宽高自适应，70 组零内部裁切）**：`car-kit.js` 新增 `applyPlayerSizing(metrics)` 按实时 `logicalW`/`logicalH` 反推封面、顶栏、间距与主控三键尺寸（同时受高度与水平可用宽双重约束），`.xyz-fp-left` 去除不当的居中溢出裁切。
+- [x] **M-R2（热区标尺精度与约束）**：引入 `TOUCH_EPS = 0.05` 消除 `71.999955dp` 浮点抖动误判；在设备根节点捕获阶段监听 `animationend`/`animationcancel` 消除筛选动画后偏移；`.xyz-touch-box` 增加 `overflow: hidden` 且可见高度 `<18dp` 时隐藏角标，彻底杜绝角标压过迷你播放条。
+- [x] **M-R3（播放边界与筛选成员同步）**：`seek-fwd` 到达 `durationSec` 时自动置 `playing = false`；`demo.html` 的 `syncEpisodeListDom()` 检测到筛选成员集合变化时即时同步列表视图，成员未变时仍原地局部更新保滚动。
+- [x] **M-R4（隐藏播放页键盘焦点隔离）**：默认及收起态给 `playerOverlay` 设 `inert = true` + `aria-hidden="true"`；展开时锁死后台 `shell.inert = true` 并聚焦收起键，收起后归还焦点（`preventScroll: true`）；`.xyz-viewport`/`.xyz-device` 改用 `overflow: clip`。
+- [x] **M-R5（动态 `ctx.metrics` 与断点变化响应）**：`ctx.metrics` 改为实时 getter；视口或显示大小切换时调用 `config.onMetricsChange` 或在 `navLayout`/`contentWide` 断点变化时保留滚动位置自动重绘内容区。
+- [x] **m-R1–m-R6**：引入 `playerAnimSeq` 与 `getAnimations()` 校验修复快速反向展开/收起竞态；按 `MainLayout.kt:150-167` 分别精确计算 `miniW` 与 `contentAreaW` 及对应 CSS 内边距；`safeColor()` 统一规范化 `#RGB`/`#RRGGBBAA` 为 `#RRGGBB` 并以 `hexToRgba()` 拼氛围光晕；`scripts/check-code.sh` 与 `.githooks/pre-commit` 对齐手机号/鉴权头/Windows 单反斜杠路径扫描，改用 `HTMLParser` + `urlsplit` 校验资源并纳入删除文件触发；`.wb-seg` 允许折行消除 375px 窄窗水平溢出。
+- [x] 严格验证（修订记录 062 的验收口径）：`./scripts/check-code.sh` 通过（0 错误 0 警告）、`bash -n` 与 `git diff --check` 通过；headless Chrome 实测 7 视口 × 5 档 × 2 适配模式（70 组）全部 4 个主控按钮相对所有裁剪祖先交集 0 裁切且 `elementFromPoint()` 中心与四向内缩点全部命中，1150px/1200px 阈值全绿、筛选动画后标尺误差 `0.01px`、角标 0 泄漏、反向动画期间 0 提前出框、隐藏播放页 `inert` 焦点 0 滚动、播放终点暂停与筛选移除、动态 `ctx.metrics` 与 375px 零溢出均通过；待第三轮针对性复检。
+
+
+## 2026-12-14 记录 064 · 第三轮复检全部 Major 通过及剩余 2 项脚本 Minor 收口
+
+- [x] Astra 6.3（High）第三轮只读复检确认 5 项 Major（M-R1–M-R5）全部通过（70 组 280 个按钮裁切 0px、1400 次点击命中全通过、标尺误差 0.017px、170 个滚动位置 0 泄漏、58 次 Tab 焦点 0 穿透、反向动画 60 帧 0 提前出框）。
+- [x] 收口最后 2 项门禁边界 Minor：统一 `scripts/check-code.sh` 与 `.githooks/pre-commit` 的隐私正则（鉴权头不区分大小写、支持 Windows 单反斜杠路径、手机号上下文排除不再匹配号码自身以免漏检 `166`/`177` 号段）；`.githooks/pre-commit` 全部 `git diff --cached` 启用 `-c core.quotePath=false` 避免中文路径被转义加引号而跳过检查。
+- [x] 反向单测、`./scripts/check-code.sh`（0 错误 0 警告）、`bash -n` 与 `git diff --check` 全部通过；保留在工作区待用户试用后决定是否提交。
+
+
+## 2026-12-14 记录 065 · 原型底座滚动条对齐实机 Compose 并消除切换闪现
+
+起因：
+- 用户试用 `demo.html` 时发现 1/2 分屏等场景右侧出现常驻灰条滚动条，且切换「全部」筛选时会闪现滚动条，易误判实机表现。
+- 核对全项目 Compose 源码确认：仅 `MeScreen.kt` 的更新说明卡片/弹窗显式调用了 `Modifier.verticalScrollbar`，其余主列表与侧栏均默认无可见滚动条；闪现则由 `demo-row-in` / `xyz-view-in` 的向下 `translateY(+8px)` 进场位移动画在末行瞬时撑大 `scrollHeight` 所致。
+
+本次改动：
+- [x] `car-kit.css`：主内容区 `.xyz-content-scaler`、侧栏 `.xyz-rail` 与 `.xyz-scroll` 默认保留滚动能力但隐藏原生滚动条（`scrollbar-width: none` + `::-webkit-scrollbar { display: none }`），同时移除多余的 `padding-right: 10px`；抽离 `.xyz-scrollbar` 专供显式需要可见滚动条的局部卡片按需使用。
+- [x] `car-kit.css` & `demo.html`：进场动画改为轻微向下归位（`translateY(-6px) → 0`），不再把末行向下推离容器底边撑大 `scrollHeight`。
+- [x] `README.md` 补充滚动条一致性约定；Chrome 实测 1/2 分屏切「全部」全程滚动条宽度为 `0`、`scrollHeightDelta = 0`；`./scripts/check-code.sh` 与 `git diff --check` 通过。

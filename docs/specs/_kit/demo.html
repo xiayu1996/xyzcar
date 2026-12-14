@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>车机原型底座示范 · xyzcar</title>
+  <link rel="stylesheet" href="./car-kit.css" />
+  <style>
+    .demo-ep-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    @keyframes demo-row-in {
+      from {
+        opacity: 0;
+        transform: translateY(-6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .demo-ep-row {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      padding: 18px 12px;
+      border-bottom: 1px solid var(--line);
+      border-radius: 18px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .demo-ep-row.is-enter {
+      animation: demo-row-in 220ms var(--motion-ease) both;
+    }
+
+    .demo-ep-row:hover {
+      background: var(--fill);
+    }
+
+    .demo-ep-row:active {
+      transform: scale(0.99);
+    }
+
+    .demo-cover {
+      width: 92px;
+      height: 92px;
+      border-radius: 16px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 32px;
+      font-weight: 800;
+      box-shadow: var(--shadow);
+    }
+
+    .demo-ep-meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .demo-ep-title {
+      font-size: 24px;
+      line-height: 32px;
+      font-weight: 700;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .demo-ep-sub {
+      font-size: 18px;
+      line-height: 24px;
+      color: var(--sub);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .demo-progress-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      background: var(--accent-fill);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .demo-play-circle {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      overflow: hidden;
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+      background: var(--fill);
+      color: var(--accent);
+      font-size: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .demo-play-circle:active {
+      transform: scale(0.92);
+    }
+
+    .demo-play-circle.is-playing {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+    }
+
+    .demo-chroma-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .demo-chroma-card {
+      min-height: 112px;
+      border-radius: 20px;
+      overflow: hidden;
+      padding: 20px 22px;
+      border: 1px solid transparent;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      text-align: left;
+      cursor: pointer;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .demo-chroma-card:active {
+      transform: scale(0.96);
+    }
+
+    .demo-chroma-card.is-peach { background: var(--peach-bg); border-color: var(--peach-border); color: var(--peach-fg); }
+    .demo-chroma-card.is-lime { background: var(--lime-bg); border-color: var(--lime-border); color: var(--lime-fg); }
+    .demo-chroma-card.is-lavender { background: var(--lavender-bg); border-color: var(--lavender-border); color: var(--lavender-fg); }
+    .demo-chroma-card.is-accent { background: var(--accent-fill); border-color: var(--accent-border); color: var(--accent-text); }
+
+    .xyz-shell[data-nav-layout="narrow"] .demo-cover {
+      width: 72px;
+      height: 72px;
+      font-size: 24px;
+    }
+
+    .xyz-shell[data-nav-layout="narrow"] .demo-ep-title {
+      font-size: 20px;
+      line-height: 28px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script src="./car-kit.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var esc = XyzCarKit.esc;
+      var safeColor = XyzCarKit.safeColor;
+
+      // 纯脱敏合成样例数据，不包含任何真实账号或个人内容
+      var EPISODES = [
+        {
+          id: 'ep1',
+          title: 'Vol.42 为什么车机界面不能直接照搬手机 App：触控热区与视线成本拆解',
+          podcast: '车内电台样本',
+          badge: '车',
+          accent: '#2E9BCF',
+          accentDark: '#102636',
+          date: '今天',
+          durationSec: 3420,
+          progressSec: 1245,
+          status: 'listening',
+        },
+        {
+          id: 'ep2',
+          title: 'Vol.19 从 1/3 分屏到 3K 宽屏：响应式车机排版的五个真实踩坑',
+          podcast: '界面手记样本',
+          badge: '界',
+          accent: '#B4501A',
+          accentDark: '#2E180D',
+          date: '昨天',
+          durationSec: 2780,
+          progressSec: 0,
+          status: 'unplayed',
+        },
+        {
+          id: 'ep3',
+          title: 'Vol.08 跨端音频进度同步的设计细节：防反向覆盖与离线补发队列',
+          podcast: '音频工程样本',
+          badge: '音',
+          accent: '#4B48B8',
+          accentDark: '#18173A',
+          date: '3 天前',
+          durationSec: 4100,
+          progressSec: 2890,
+          status: 'listening',
+        },
+        {
+          id: 'ep4',
+          title: 'Vol.03 长途自驾时的播客选集策略：如何在 3 秒内继续上次收听',
+          podcast: '路上杂谈样本',
+          badge: '路',
+          accent: '#4A6A0C',
+          accentDark: '#192409',
+          date: '上周',
+          durationSec: 1960,
+          progressSec: 1960,
+          status: 'finished',
+        },
+      ];
+
+      var filter = 'unplayed_listening'; // unplayed_listening | listening | all
+
+      function findEpisode(id) {
+        for (var i = 0; i < EPISODES.length; i++) {
+          if (EPISODES[i].id === id) return EPISODES[i];
+        }
+        return null;
+      }
+
+      function computeStatus(ep) {
+        if (ep.durationSec > 0 && ep.progressSec >= ep.durationSec) return 'finished';
+        if (ep.progressSec > 0) return 'listening';
+        return 'unplayed';
+      }
+
+      function badgeHtml(ep) {
+        var st = computeStatus(ep);
+        if (st === 'listening') {
+          var pct = Math.min(99, Math.max(1, Math.round((ep.progressSec / Math.max(1, ep.durationSec)) * 100)));
+          return '<span class="demo-progress-pill xyz-tnum">已听 ' + pct + '%</span>';
+        }
+        if (st === 'finished') return '<span>已听完</span>';
+        return '<span>未听</span>';
+      }
+
+      function filteredEpisodes() {
+        if (filter === 'listening') {
+          return EPISODES.filter(function (e) { return computeStatus(e) === 'listening'; });
+        }
+        if (filter === 'unplayed_listening') {
+          return EPISODES.filter(function (e) { return computeStatus(e) !== 'finished'; });
+        }
+        return EPISODES;
+      }
+
+      function renderSkeleton() {
+        return [1, 2, 3].map(function () {
+          return (
+            '<div style="display:flex;gap:18px;padding:18px 12px;border-bottom:1px solid var(--line);align-items:center">' +
+              '<div class="xyz-skeleton" style="width:92px;height:92px;border-radius:16px;flex-shrink:0"></div>' +
+              '<div style="flex:1;display:flex;flex-direction:column;gap:10px">' +
+                '<div class="xyz-skeleton" style="height:26px;width:82%"></div>' +
+                '<div class="xyz-skeleton" style="height:20px;width:48%"></div>' +
+              '</div>' +
+              '<div class="xyz-skeleton" style="width:72px;height:72px;border-radius:50%;flex-shrink:0"></div>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      function renderEpisodeRowsHtml(ctx, animate) {
+        var list = filteredEpisodes();
+        if (!list.length) {
+          return (
+            '<div class="xyz-empty">' +
+              '<div class="xyz-title">当前筛选下暂无单集</div>' +
+              '<div class="xyz-sub">可切换「全部」查看已听完的历史单集</div>' +
+            '</div>'
+          );
+        }
+        var curId = ctx.model.nowPlaying && ctx.model.nowPlaying.id;
+        return list.map(function (ep, idx) {
+          var isCurPlaying = ep.id === curId && ctx.model.playing;
+          var delay = animate ? ' style="animation-delay:' + (idx * 35) + 'ms"' : '';
+          return (
+            '<div class="demo-ep-row' + (animate ? ' is-enter' : '') + '" data-ep="' + esc(ep.id) + '"' + delay + '>' +
+              '<div class="demo-cover" style="background-color:' + safeColor(ep.accent) + '">' + esc(ep.badge) + '</div>' +
+              '<div class="demo-ep-meta">' +
+                '<div class="demo-ep-title">' + esc(ep.title) + '</div>' +
+                '<div class="demo-ep-sub xyz-tnum">' +
+                  '<span>' + esc(ep.podcast) + '</span>' +
+                  '<span>·</span><span>' + esc(ep.date) + '</span>' +
+                  '<span>·</span><span>' + Math.round(ep.durationSec / 60) + ' 分钟</span>' +
+                  '<span data-role="ep-status">' + badgeHtml(ep) + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<button class="demo-play-circle' + (isCurPlaying ? ' is-playing' : '') + '" data-play-ep="' + esc(ep.id) + '" data-touch="play-' + esc(ep.id) + '" title="播放">' +
+                (isCurPlaying ? '❚❚' : '▶') +
+              '</button>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      function renderSubscriptions(ctx) {
+        var st = ctx.model.pageState;
+        var head =
+          '<div class="xyz-page-head">' +
+            '<h1 class="xyz-h1">订阅更新</h1>' +
+            '<div class="xyz-chips">' +
+              '<button class="xyz-chip' + (filter === 'unplayed_listening' ? ' is-active' : '') + '" data-filter="unplayed_listening" data-touch="filter-ul">未听 + 在听</button>' +
+              '<button class="xyz-chip' + (filter === 'listening' ? ' is-active' : '') + '" data-filter="listening" data-touch="filter-l">正在听</button>' +
+              '<button class="xyz-chip' + (filter === 'all' ? ' is-active' : '') + '" data-filter="all" data-touch="filter-all">全部</button>' +
+            '</div>' +
+          '</div>';
+
+        if (st === 'loading') return head + renderSkeleton();
+        if (st === 'empty') {
+          return head +
+            '<div class="xyz-empty">' +
+              '<div class="xyz-title">当前筛选下暂无单集</div>' +
+              '<div class="xyz-sub">可切换「全部」查看历史更新，或前往发现页探索节目</div>' +
+              '<button class="xyz-btn is-accent-soft" data-reset-filter="1" data-touch="empty-reset">查看全部单集</button>' +
+            '</div>';
+        }
+        if (st === 'error') {
+          return head +
+            '<div class="xyz-empty">' +
+              '<div class="xyz-title" style="color:var(--error)">网络连接不可用</div>' +
+              '<div class="xyz-sub">离线时仍可继续播放已缓存或上次续播单集</div>' +
+              '<button class="xyz-btn is-primary" data-retry="1" data-touch="error-retry">重新加载</button>' +
+            '</div>';
+        }
+
+        return head + '<div class="demo-ep-list" data-role="ep-list">' + renderEpisodeRowsHtml(ctx, false) + '</div>';
+      }
+
+      function renderDiscover() {
+        return (
+          '<div class="xyz-page-head"><h1 class="xyz-h1">发现广场</h1></div>' +
+          '<div class="demo-chroma-grid">' +
+            '<button class="demo-chroma-card is-accent" data-demo-card="最热榜" data-touch="card-hot"><div class="xyz-title-lg">最热榜</div><div class="xyz-body-md" style="opacity:.82">15 集实时热度排行</div></button>' +
+            '<button class="demo-chroma-card is-peach" data-demo-card="锋芒榜" data-touch="card-sharp"><div class="xyz-title-lg">锋芒榜</div><div class="xyz-body-md" style="opacity:.82">近期上升最快节目</div></button>' +
+            '<button class="demo-chroma-card is-lime" data-demo-card="新星榜" data-touch="card-star"><div class="xyz-title-lg">新星榜</div><div class="xyz-body-md" style="opacity:.82">值得关注的新创播客</div></button>' +
+            '<button class="demo-chroma-card is-lavender" data-demo-card="编辑精选" data-touch="card-pick"><div class="xyz-title-lg">编辑精选</div><div class="xyz-body-md" style="opacity:.82">每日人工推荐好内容</div></button>' +
+          '</div>' +
+          '<div class="xyz-card">' +
+            '<div class="xyz-title" style="margin-bottom:8px">底座能力说明</div>' +
+            '<div class="xyz-body-md" style="color:var(--sub)">请尝试点击顶部调试栏的「3K 标准」「1/3 窄屏」「深色」「特大」「热区标尺 ≥72dp」，以及底部迷你播放条展开全屏播放页，验证各断点、动画与缩放行为是否与真实车机一致。</div>' +
+          '</div>'
+        );
+      }
+
+      // 将播放器的单一事实源同步回列表 DOM（成员未变时局部更新保滚动；成员因进度归零/听完变化时同步列表）
+      function syncEpisodeListDom(root, ctx) {
+        if (!root) return;
+        var curId = ctx.model.nowPlaying && ctx.model.nowPlaying.id;
+        var curEp = findEpisode(curId);
+        if (curEp) {
+          curEp.progressSec = ctx.model.progressSec;
+          curEp.status = computeStatus(curEp);
+        }
+
+        var listEl = root.querySelector('[data-role="ep-list"]');
+        if (!listEl) return;
+
+        var expectedIds = filteredEpisodes().map(function (e) { return e.id; });
+        var renderedIds = Array.from(listEl.querySelectorAll('.demo-ep-row[data-ep]')).map(function (el) {
+          return el.getAttribute('data-ep');
+        });
+        var membershipChanged = expectedIds.length !== renderedIds.length || expectedIds.some(function (id, i) {
+          return id !== renderedIds[i];
+        });
+
+        if (membershipChanged) {
+          listEl.innerHTML = renderEpisodeRowsHtml(ctx, false);
+          bindEpisodeRowClicks(listEl, root, ctx);
+          ctx.refreshTouchAudit(60);
+          return;
+        }
+
+        listEl.querySelectorAll('.demo-ep-row[data-ep]').forEach(function (row) {
+          var id = row.getAttribute('data-ep');
+          var ep = findEpisode(id);
+          if (!ep) return;
+          var btn = row.querySelector('[data-play-ep]');
+          var isPlaying = id === curId && ctx.model.playing;
+          if (btn) {
+            btn.classList.toggle('is-playing', isPlaying);
+            btn.textContent = isPlaying ? '❚❚' : '▶';
+          }
+          var statusEl = row.querySelector('[data-role="ep-status"]');
+          if (statusEl) {
+            statusEl.innerHTML = badgeHtml(ep);
+          }
+        });
+      }
+
+      function bindEpisodeRowClicks(listEl, root, ctx) {
+        if (!listEl) return;
+        listEl.querySelectorAll('[data-play-ep]').forEach(function (btn) {
+          btn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            var id = btn.getAttribute('data-play-ep');
+            var ep = findEpisode(id);
+            if (!ep) return;
+            var curId = ctx.model.nowPlaying && ctx.model.nowPlaying.id;
+            if (curId === id) {
+              if (!ctx.model.playing && ep.progressSec >= ep.durationSec) {
+                ep.progressSec = 0;
+                ctx.setNowPlaying(ep);
+              } else {
+                ctx.setPlaying(!ctx.model.playing);
+              }
+            } else {
+              // 已听完的单集重新播放时从 0 开始
+              if (ep.progressSec >= ep.durationSec) {
+                ep.progressSec = 0;
+                ep.status = 'listening';
+              }
+              ctx.setNowPlaying(ep);
+              ctx.toast('正在播放：' + ep.podcast);
+            }
+          });
+        });
+      }
+
+      XyzCarKit.mount({
+        mountEl: '#app',
+        title: '底座示范 · 订阅与发现',
+        activeTab: 'subscriptions',
+        nowPlaying: Object.assign({}, EPISODES[0]),
+        queueSize: 3,
+        states: [
+          { key: 'normal', label: '正常' },
+          { key: 'loading', label: '加载中' },
+          { key: 'empty', label: '空态' },
+          { key: 'error', label: '报错' },
+        ],
+        renderContent: function (ctx) {
+          if (ctx.model.activeTab === 'discover') return renderDiscover(ctx);
+          if (ctx.model.activeTab !== 'subscriptions') {
+            return (
+              '<div class="xyz-page-head"><h1 class="xyz-h1">' + esc(ctx.model.activeTab) + '</h1></div>' +
+              '<div class="xyz-empty">' +
+                '<div class="xyz-title">此处为底座示范占位页</div>' +
+                '<div class="xyz-sub">切回「订阅」或「发现」体验完整示例组件与边界态</div>' +
+                '<button class="xyz-btn is-accent-soft" data-back-sub="1" data-touch="back-sub">回到订阅示范</button>' +
+              '</div>'
+            );
+          }
+          return renderSubscriptions(ctx);
+        },
+        onPlaybackChange: function (root, ctx) {
+          syncEpisodeListDom(root, ctx);
+        },
+        bindEvents: function (root, ctx) {
+          // 筛选切换保留 Chip DOM 以播放真实选中颜色过渡，仅局部替换列表并执行行进场动画
+          root.querySelectorAll('[data-filter]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              var next = btn.getAttribute('data-filter');
+              if (next === filter) return;
+              filter = next;
+              root.querySelectorAll('[data-filter]').forEach(function (b) {
+                b.classList.toggle('is-active', b.getAttribute('data-filter') === filter);
+              });
+              var listEl = root.querySelector('[data-role="ep-list"]');
+              if (listEl) {
+                listEl.innerHTML = renderEpisodeRowsHtml(ctx, true);
+                bindEpisodeRowClicks(listEl, root, ctx);
+                ctx.refreshTouchAudit();
+              } else {
+                ctx.rerender({ preserveScroll: false });
+              }
+            });
+          });
+
+          bindEpisodeRowClicks(root.querySelector('[data-role="ep-list"]'), root, ctx);
+
+          root.querySelectorAll('[data-demo-card]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              ctx.toast('进入「' + btn.getAttribute('data-demo-card') + '」');
+            });
+          });
+
+          var resetBtn = root.querySelector('[data-reset-filter]');
+          if (resetBtn) {
+            resetBtn.addEventListener('click', function () {
+              filter = 'all';
+              ctx.model.pageState = 'normal';
+              ctx.rerender({ animate: true });
+            });
+          }
+
+          var retryBtn = root.querySelector('[data-retry]');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', function () {
+              ctx.model.pageState = 'normal';
+              ctx.toast('已恢复连接');
+              ctx.rerender({ animate: true });
+            });
+          }
+
+          var backSub = root.querySelector('[data-back-sub]');
+          if (backSub) {
+            backSub.addEventListener('click', function () {
+              ctx.setTab('subscriptions');
+            });
+          }
+        },
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 小宇宙 FM 非官方车机客户端。Kotlin + Jetpack Compose + Media3，个人非商用（PolyForm NC 1.0.0）。
 
-- 需求：`docs/PRD.md`；进度：`task.md`；开发 / 发布：`docs/development.md`
+- 需求：`docs/PRD.md`；进度：`task.md`；开发 / 发布：`docs/development.md`；复杂特性工作流：`.claude/rules/feature-workflow.md`（规格与原型：`docs/specs/`）
 - 接口：`app/src/main/java/com/ryan/xyzcar/data/api/XyzApi.kt`（参考 ultrazg/xyz，只参考路径和参数）
 - 回复用中文
 
@@ -21,6 +21,7 @@
 5. 提交遵守 `.claude/rules/git-commit.md`。
 6. 推送 GitHub 前检查私人信息。
 7. 每次发版前必须检查并同步各类文档（`CHANGELOG.md`、`README.md`、`docs/PRD.md`、`docs/development.md`、`docs/cloud-test.md`、`docs/screenshots/index.html`、`task.md`）。
+8. 复杂新特性与大型改版遵循 `.claude/rules/feature-workflow.md`（Spec 访谈 → 交互式 HTML Mockup → 分块实现 → 走偏即熔断重来），禁止 one-shot 梭哈。
 
 ## NEVER
 
