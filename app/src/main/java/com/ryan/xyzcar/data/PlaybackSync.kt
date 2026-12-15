@@ -13,6 +13,13 @@ object PlaybackSync {
     const val POSITION_TOLERANCE_MS = 5_000L
     const val DONE_MARGIN_SEC = 10
 
+    internal fun stage(queue: List<PendingProgress>, item: PendingProgress) =
+        (queue.filterNot { it.eid == item.eid } + item).takeLast(50)
+
+    /** 等待网络期间，同一集也可能产生更新的进度。按整条记录确认，不能只比 eid。 */
+    internal fun acknowledge(queue: List<PendingProgress>, sent: List<PendingProgress>) =
+        queue - sent.toSet()
+
     data class RemotePlayed(
         val episode: Episode,
         val progressSec: Int,
@@ -25,22 +32,26 @@ object PlaybackSync {
         data class SeekCurrent(val positionMs: Long, val playedAtMs: Long) : Decision
     }
 
-    /** 将 progressWithTime 合并到历史单集上，按 playedAtMs 降序选出真正最近收听的单集 */
+    /** 将 progressWithTime 合并到历史单集上，一次扫描选取最新记录，同一时间保留第一条 */
     fun pickLatest(
         history: List<Episode>,
         progressMap: Map<String, Pair<Int, String>>,
     ): RemotePlayed? {
-        if (history.isEmpty()) return null
-        val scored = history.mapIndexedNotNull { idx, ep ->
-            val entry = progressMap[ep.eid] ?: return@mapIndexedNotNull null
-            val ts = parseIsoMs(entry.second) ?: return@mapIndexedNotNull null
-            Triple(RemotePlayed(ep.copy(progressSec = entry.first), entry.first, ts), ts, idx)
+        val first = history.firstOrNull() ?: return null
+        var best: Episode? = null
+        var time = 0L
+        var progress = 0
+        for (ep in history) {
+            val (sec, iso) = progressMap[ep.eid] ?: continue
+            val ts = parseIsoMs(iso) ?: continue
+            if (best == null || ts > time) {
+                best = ep
+                time = ts
+                progress = sec
+            }
         }
-        if (scored.isNotEmpty()) {
-            return scored.sortedWith(compareByDescending<Triple<RemotePlayed, Long, Int>> { it.second }.thenBy { it.third }).first().first
-        }
-        val first = history.first()
-        return RemotePlayed(first, first.progressSec, 0L)
+        return if (best == null) RemotePlayed(first, first.progressSec, 0L)
+        else RemotePlayed(best.copy(progressSec = progress), progress, time)
     }
 
     /** 全端「正在听」列表：所有端已开始且未听完的单集，按最近收听时间倒序 */
@@ -49,16 +60,14 @@ object PlaybackSync {
         progressMap: Map<String, Pair<Int, String>>,
     ): List<Episode> {
         val seen = HashSet<String>()
-        return history.mapIndexedNotNull { idx, ep ->
-            if (!seen.add(ep.eid)) return@mapIndexedNotNull null
+        return history.mapNotNull { ep ->
+            if (!seen.add(ep.eid)) return@mapNotNull null
             val entry = progressMap[ep.eid]
             val sec = entry?.first ?: ep.progressSec
-            val ts = entry?.second?.let(::parseIsoMs) ?: 0L
-            val merged = ep.copy(progressSec = sec)
-            if (merged.progressSec > 0 && merged.isTodo()) Triple(merged, ts, idx) else null
-        }
-            .sortedWith(compareByDescending<Triple<Episode, Long, Int>> { it.second }.thenBy { it.third })
-            .map { it.first }
+            if (sec <= 0) return@mapNotNull null
+            val merged = if (sec == ep.progressSec) ep else ep.copy(progressSec = sec)
+            if (merged.isTodo()) merged to (entry?.second?.let(::parseIsoMs) ?: 0L) else null
+        }.sortedByDescending { it.second }.map { it.first }
     }
 
     /**
@@ -74,14 +83,13 @@ object PlaybackSync {
         latestRemote: RemotePlayed?,
         currentEpisodeRemote: Pair<Int, Long>?,
     ): Decision {
-        val latestPendingTs = localPending.mapNotNull { parseIsoMs(it.playedAt) }.maxOrNull() ?: 0L
+        val latestPendingTs = localPending.asSequence().mapNotNull { parseIsoMs(it.playedAt) }.maxOrNull() ?: 0L
 
         if (latestRemote != null) {
             val remoteNewerThanLocal = local == null || latestRemote.playedAtMs > local.savedAt
             val remoteNewerThanPending = latestPendingTs == 0L || latestRemote.playedAtMs > latestPendingTs
             if (local == null || (latestRemote.episode.eid != local.episode.eid && remoteNewerThanLocal && remoteNewerThanPending)) {
-                val done = isNearEnd(latestRemote.episode, latestRemote.progressSec)
-                val posMs = if (done) 0L else latestRemote.progressSec * 1000L
+                val posMs = resumeMs(latestRemote.episode, latestRemote.progressSec)
                 val ts = latestRemote.playedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
                 return Decision.SwitchEpisode(latestRemote.episode, posMs, ts)
             }
@@ -97,14 +105,16 @@ object PlaybackSync {
         if (serverTs > 0L && local.savedAt > 0L && serverTs <= local.savedAt) {
             return Decision.KeepLocal
         }
-        val done = isNearEnd(local.episode, serverSec)
-        val targetMs = if (done) 0L else serverSec * 1000L
+        val targetMs = resumeMs(local.episode, serverSec)
         return if (abs(targetMs - local.positionMs) > POSITION_TOLERANCE_MS) {
             Decision.SeekCurrent(targetMs, if (serverTs > 0L) serverTs else local.savedAt)
         } else {
             Decision.KeepLocal
         }
     }
+
+    fun resumeMs(ep: Episode, sec: Int): Long =
+        if (isNearEnd(ep, sec)) 0L else sec.coerceAtLeast(0) * 1000L
 
     fun isNearEnd(ep: Episode, progressSec: Int): Boolean =
         ep.finished || (ep.durationSec > 0 && progressSec >= ep.durationSec - DONE_MARGIN_SEC)

@@ -42,6 +42,7 @@ data class PlayerUi(
 class PlayerConnection(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val app = App.instance
+    private val episodes = EpisodeReader()
     private var controller: MediaController? = null
 
     private val _state = MutableStateFlow(
@@ -97,7 +98,7 @@ class PlayerConnection(private val context: Context) {
 
     private fun refresh() {
         val c = controller ?: return
-        val ep = c.currentMediaItem?.let { PlaybackService.episodeOf(it) } ?: _state.value.episode
+        val ep = c.currentMediaItem?.let(episodes::read) ?: _state.value.episode
         val dur = c.duration.takeIf { it > 0 } ?: ((ep?.durationSec ?: 0) * 1000L)
         _state.value = PlayerUi(
             episode = ep,
@@ -215,7 +216,7 @@ class PlayerConnection(private val context: Context) {
             val startSec = pending?.progressSec
                 ?: runCatching { app.repo.serverProgress(full) }.getOrNull()
                 ?: full.progressSec
-            val startMs = if (PlaybackSync.isNearEnd(full, startSec)) 0L else startSec * 1000L
+            val startMs = PlaybackSync.resumeMs(full, startSec)
             c.setMediaItem(PlaybackService.buildMediaItem(full), startMs)
             c.prepare()
             c.play()

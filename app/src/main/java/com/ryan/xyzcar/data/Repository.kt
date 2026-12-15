@@ -186,18 +186,14 @@ class Repository(
     data class RemoteSyncSnapshot(
         val latest: PlaybackSync.RemotePlayed?,
         val currentRemote: Pair<Int, Long>?,
-        val listening: List<Episode>,
     )
 
     /**
      * 一次只读同步快照：拉取历史第一页并连同当前单集 eid 一起批量查 progressWithTime。
-     * 既能找到跨端真正最近收听的单集，也能拿到当前单集的最新进度与时间戳，以及全端「正在听」列表。
+     * 既能找到跨端真正最近收听的单集，也能拿到当前单集的最新进度与时间戳。「正在听」页单独按需加载。
      */
     suspend fun remoteSyncSnapshot(currentEid: String?): RemoteSyncSnapshot {
-        if (demo) {
-            val listening = DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
-            return RemoteSyncSnapshot(null, null, listening)
-        }
+        if (demo) return RemoteSyncSnapshot(null, null)
         val history = api.history(null).items
         val eids = (history.map { it.eid } + listOfNotNull(currentEid)).distinct()
         val progMap = if (eids.isEmpty()) emptyMap() else api.progressWithTime(eids)
@@ -206,8 +202,7 @@ class Repository(
         val curRemote = currentEid?.let { eid ->
             progMap[eid]?.let { (sec, at) -> sec to (PlaybackSync.parseIsoMs(at) ?: 0L) }
         }
-        val listening = PlaybackSync.filterListening(history, progMap)
-        return RemoteSyncSnapshot(latest, curRemote, listening)
+        return RemoteSyncSnapshot(latest, curRemote)
     }
 
     /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
@@ -264,10 +259,11 @@ class Repository(
     private val playedAtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
 
     /** 同步暂存到本地待补发队列：保证服务销毁 / 进程被杀前也不会丢最后进度 */
-    fun stagePendingProgress(ep: Episode, progressSec: Int, account: String? = tokens.activeId) {
-        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null || account !in tokens.ids) return
+    fun stagePendingProgress(ep: Episode, progressSec: Int, account: String?): Boolean {
+        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null || account !in tokens.ids) return false
         val item = PendingProgress(ep.eid, ep.pid, progressSec, playedAtFmt.format(Instant.now()))
-        local.setPendingProgressOf(account, (local.pendingProgressOf(account).filter { it.eid != ep.eid } + item).takeLast(50))
+        local.updatePending(account) { PlaybackSync.stage(it, item) }
+        return true
     }
 
     /** 通知服务端写入 / 顶置收听历史，让移动端能立即看到最新播放的单集 */
@@ -285,44 +281,18 @@ class Repository(
         }
     }
 
-    /** [account] 是取到进度那一刻的账号；已经切走就记在它名下，切回来再补发 */
-    suspend fun reportProgress(ep: Episode, progressSec: Int, account: String? = tokens.activeId) = progressLock.withLock {
-        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null) return@withLock
-        val item = PendingProgress(ep.eid, ep.pid, progressSec, playedAtFmt.format(Instant.now()))
-        if (account != tokens.activeId) {
-            if (account !in tokens.ids) return@withLock
-            local.setPendingProgressOf(account, (local.pendingProgressOf(account).filter { it.eid != ep.eid } + item).takeLast(50))
-            return@withLock
-        }
-        val batch = (local.pendingProgress.filter { it.eid != ep.eid } + item).takeLast(50)
-        // 先落盘再发请求，避免中途取消或杀进程丢失进度
-        local.pendingProgress = batch
-        try {
-            api.updateProgress(batch)
-            local.pendingProgress = emptyList()
-            recordLocalProgress(ep.eid, progressSec, ep.durationSec)
-            invalidate("listening")
-            invalidate("history")
-            DebugLog.kv("sync", "progress_ok", "count" to batch.size, "sec" to progressSec)
-            markPlayed(ep, account)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            DebugLog.kv("sync", "progress_err", "sec" to progressSec, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
-        }
-    }
-
-    suspend fun flushPendingProgress() = progressLock.withLock {
-        if (demo) return@withLock
+    /** 如果已切走，保留原账号队列，等切回后再补发。 */
+    suspend fun flushPendingProgress(account: String? = tokens.activeId) = progressLock.withLock {
+        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn) return@withLock
         val pending = local.pendingProgress
-        if (pending.isEmpty() || !tokens.isLoggedIn) return@withLock
-        val account = tokens.activeId
+        val last = pending.lastOrNull() ?: return@withLock
         try {
             api.updateProgress(pending)
-            local.pendingProgress = emptyList()
+            local.updatePending(account) { PlaybackSync.acknowledge(it, pending) }
+            invalidate("listening")
+            invalidate("history")
             DebugLog.kv("sync", "flush_ok", "count" to pending.size)
-            pending.lastOrNull()?.let { last ->
-                if (account != null) markPlayed(Episode(last.eid, last.pid, ""), account)
-            }
+            markPlayed(Episode(last.eid, last.pid, ""), account)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DebugLog.kv("sync", "flush_err", "count" to pending.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
@@ -397,7 +367,6 @@ class Repository(
     suspend fun topList(category: String, force: Boolean = false): TopList =
         if (demo) TopList("榜单", category, DemoData.topLists[category] ?: DemoData.episodes, emptyList()) else cached("top:$category", force) { api.topList(category) }
     suspend fun editorPicks(key: JsonElement?): Page<Episode> = if (demo) Page(DemoData.editorPicks, null) else api.editorPicks(key)
-    suspend fun newEpisodes(): List<Episode> = if (demo) DemoData.episodes else cached("pilot", false) { api.newEpisodesSquare() }
     suspend fun categories(): List<Category> = if (demo) DemoData.categories else cached("cats", false) { api.categories() }
     /** 发现页（公共广场）：去掉个性化「为你推荐」，按 榜单 → 编辑精选 → 专题/精选节目 排布，与推荐页零重叠 */
     suspend fun discoverSquare(force: Boolean): List<DiscoverySection> {
@@ -448,11 +417,6 @@ class Repository(
         } else {
             api.categoryEpisodes(id, tab, key)
         }
-
-    suspend fun categoryTabs(id: String): List<Category> =
-        if (demo) listOf(Category("hot", "热门"), Category("new", "最新")) else cached("cattabs:$id", false) { api.categoryTabs(id) }
-    suspend fun categoryPodcasts(id: String, tab: String, key: JsonElement?): Page<Podcast> =
-        if (demo) Page(DemoData.podcasts, null) else api.categoryPodcasts(id, tab, key)
 
     /** type：ALL 综合（一页）/ PODCAST / EPISODE（可翻页）；服务端排序和官方一致（2026-11 实测），不自己重排 */
     suspend fun search(keyword: String, type: String = "ALL", key: JsonElement? = null): Pair<SearchResult, JsonElement?> {

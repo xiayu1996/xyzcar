@@ -32,9 +32,31 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
+private const val KEY_EPISODE = "episode_json"
+private val episodeJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+/** 每个播放器只记最后一份元数据。同一 eid 补全了封面、地址或简介时也必须重新解析。 */
+internal class EpisodeReader {
+    private var last: Pair<String, Episode?>? = null
+
+    @OptIn(UnstableApi::class)
+    fun read(item: MediaItem): Episode? = decode(
+        item.mediaMetadata.extras?.getString(KEY_EPISODE) ?: item.requestMetadata.extras?.getString(KEY_EPISODE),
+    )
+
+    fun decode(raw: String?): Episode? {
+        if (raw == null) return null
+        last?.let { if (it.first == raw) return it.second }
+        val episode = runCatching { episodeJson.decodeFromString(Episode.serializer(), raw) }.getOrNull()
+        last = raw to episode
+        return episode
+    }
+}
+
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
+    private val episodes = EpisodeReader()
     private var session: MediaSession? = null
     private lateinit var exo: ExoPlayer
     private val scope = MainScope()
@@ -169,7 +191,9 @@ class PlaybackService : MediaSessionService() {
         }
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
         if (ep != null && pos > 0 && wasDirty) {
-            kotlinx.coroutines.withTimeoutOrNull(5_000) { runCatching { app.repo.reportProgress(ep, (pos / 1000).toInt(), account) } }
+            if (app.repo.stagePendingProgress(ep, (pos / 1000).toInt(), account)) {
+                kotlinx.coroutines.withTimeoutOrNull(5_000) { app.repo.flushPendingProgress(account) }
+            }
         }
     }
 
@@ -221,8 +245,14 @@ class PlaybackService : MediaSessionService() {
         val sec = (pos / 1000).toInt()
         val account = app.tokens.activeId
         app.repo.recordLocalProgress(ep.eid, sec, ep.durationSec)
-        app.repo.stagePendingProgress(ep, sec, account)
-        app.ioScope.launch { runCatching { app.repo.reportProgress(ep, sec, account) } }
+        submitProgress(ep, sec, account)
+    }
+
+    private fun submitProgress(ep: Episode, sec: Int, account: String?) {
+        val app = App.instance
+        if (app.repo.stagePendingProgress(ep, sec, account)) {
+            app.ioScope.launch { runCatching { app.repo.flushPendingProgress(account) } }
+        }
     }
 
     private val listener = object : Player.Listener {
@@ -266,7 +296,7 @@ class PlaybackService : MediaSessionService() {
                     sessionDirty = false
                     App.instance.local.lastPlayed = LastPlayed(ep, dur * 1000L, exo.playbackParameters.speed)
                     App.instance.repo.recordLocalProgress(ep.eid, dur.toInt(), ep.durationSec, finished = true)
-                    App.instance.ioScope.launch { runCatching { App.instance.repo.reportProgress(ep, dur.toInt(), account) } }
+                    submitProgress(ep, dur.toInt(), account)
                 }
                 // 恢复到「已播完」位置也会触发 ENDED：只有一直在播时才接着播，避免自己出声
                 if (!exo.playWhenReady) return
@@ -296,7 +326,7 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val next = mediaItem?.let { episodeOf(it) }
+            val next = mediaItem?.let(episodes::read)
             if (suppressSyncDepth > 0) {
                 trackedEpisode = next
                 trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
@@ -309,8 +339,7 @@ class PlaybackService : MediaSessionService() {
                 val account = app.tokens.activeId
                 val sec = (prevPos / 1000).toInt()
                 app.repo.recordLocalProgress(prev.eid, sec, prev.durationSec)
-                app.repo.stagePendingProgress(prev, sec, account)
-                app.ioScope.launch { runCatching { app.repo.reportProgress(prev, sec, account) } }
+                submitProgress(prev, sec, account)
             }
             trackedEpisode = next
             trackedPositionMs = exo.currentPosition.coerceAtLeast(0)
@@ -328,7 +357,7 @@ class PlaybackService : MediaSessionService() {
         local.queue = queue.drop(1)
         scope.launch {
             val startSec = runCatching { App.instance.repo.serverProgress(next) }.getOrNull() ?: 0
-            val startMs = if (next.durationSec > 0 && startSec >= next.durationSec - 5) 0L else startSec * 1000L
+            val startMs = if (next.durationSec > 0 && startSec >= next.durationSec - 5) 0L else startSec.coerceAtLeast(0) * 1000L
             exo.setMediaItem(buildMediaItem(next), startMs)
             exo.prepare()
             exo.play()
@@ -379,7 +408,7 @@ class PlaybackService : MediaSessionService() {
         val full = runCatching { app.repo.ensurePlayable(pick.episode) }.getOrDefault(pick.episode)
         if (full.audioUrl.isEmpty()) return
         val startSec = runCatching { app.repo.serverProgress(full) }.getOrNull() ?: full.progressSec
-        val startMs = if (full.durationSec > 0 && startSec >= full.durationSec - 10) 0L else startSec * 1000L
+        val startMs = if (full.durationSec > 0 && startSec >= full.durationSec - 10) 0L else startSec.coerceAtLeast(0) * 1000L
         exo.setMediaItem(buildMediaItem(full), startMs)
         exo.prepare()
         exo.play()
@@ -406,7 +435,7 @@ class PlaybackService : MediaSessionService() {
         return true
     }
 
-    private fun currentEpisode(): Episode? = exo.currentMediaItem?.let { episodeOf(it) }
+    private fun currentEpisode(): Episode? = exo.currentMediaItem?.let(episodes::read)
 
     private fun saveAndReport(force: Boolean) {
         if (!::exo.isInitialized) return
@@ -428,8 +457,7 @@ class PlaybackService : MediaSessionService() {
             lastReportAt = now
             reportedCurrentOnce = true
             val account = app.tokens.activeId
-            app.repo.stagePendingProgress(ep, sec, account)
-            app.ioScope.launch { runCatching { app.repo.reportProgress(ep, sec, account) } }
+            submitProgress(ep, sec, account)
         }
     }
 
@@ -460,7 +488,7 @@ class PlaybackService : MediaSessionService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> =
-            Futures.immediateFuture(mediaItems.map { item -> episodeOf(item)?.let { buildMediaItem(it) } ?: item }.toMutableList())
+            Futures.immediateFuture(mediaItems.map { item -> episodes.read(item)?.let { buildMediaItem(it) } ?: item }.toMutableList())
 
         // 系统「继续播放」，如车机开机后点媒体卡片
         override fun onPlaybackResumption(
@@ -484,11 +512,9 @@ class PlaybackService : MediaSessionService() {
         const val SEEK_FORWARD_MS = 30_000L
         const val REPORT_INTERVAL_MS = 30_000L
         const val FIRST_REPORT_DELAY_MS = 3_000L
-        private const val KEY_EPISODE = "episode_json"
-        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
         fun buildMediaItem(ep: Episode): MediaItem {
-            val extras = Bundle().apply { putString(KEY_EPISODE, json.encodeToString(Episode.serializer(), ep)) }
+            val extras = Bundle().apply { putString(KEY_EPISODE, episodeJson.encodeToString(Episode.serializer(), ep)) }
             val meta = MediaMetadata.Builder()
                 .setTitle(ep.title)
                 .setArtist(ep.podcastTitle)
@@ -505,13 +531,6 @@ class PlaybackService : MediaSessionService() {
                 .setMediaMetadata(meta)
                 .setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build())
                 .build()
-        }
-
-        fun episodeOf(item: MediaItem): Episode? {
-            val s = item.mediaMetadata.extras?.getString(KEY_EPISODE)
-                ?: item.requestMetadata.extras?.getString(KEY_EPISODE)
-                ?: return null
-            return runCatching { json.decodeFromString(Episode.serializer(), s) }.getOrNull()
         }
     }
 }

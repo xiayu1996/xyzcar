@@ -45,16 +45,18 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getString(scoped("queue"), null)?.let { runCatching { json.decodeFromString(ListSerializer(Episode.serializer()), it) }.getOrNull() } ?: emptyList()
         set(v) = prefs.edit().putString(scoped("queue"), json.encodeToString(ListSerializer(Episode.serializer()), v)).apply()
 
-    var pendingProgress: List<PendingProgress>
-        get() = pendingProgressOf(account())
-        set(v) = setPendingProgressOf(account(), v)
+    val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
 
-    /** 旧账号最后一次上报可能晚于切换账号，要记在旧账号名下 */
-    fun pendingProgressOf(id: String?): List<PendingProgress> =
+    private fun pendingProgressOf(id: String?): List<PendingProgress> =
         prefs.getString(scoped("pending_progress", id), null)?.let { runCatching { json.decodeFromString(ListSerializer(PendingProgress.serializer()), it) }.getOrNull() } ?: emptyList()
 
-    fun setPendingProgressOf(id: String?, v: List<PendingProgress>) =
-        prefs.edit().putString(scoped("pending_progress", id), json.encodeToString(ListSerializer(PendingProgress.serializer()), v)).apply()
+    // 主线程暂存与 IO 线程确认都在同一把锁内读改写，不跨网络请求持锁。
+    @Synchronized
+    fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+        val next = change(pendingProgressOf(id))
+        val encoded = json.encodeToString(ListSerializer(PendingProgress.serializer()), next)
+        prefs.edit().putString(scoped("pending_progress", id), encoded).apply()
+    }
 
     var recentSearches: List<String>
         get() = prefs.getString(scoped("recent_searches"), null)?.let { runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() } ?: emptyList()
@@ -74,6 +76,7 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getBoolean("auto_fresh", false)
         set(v) = prefs.edit().putBoolean("auto_fresh", v).apply()
 
+    @Synchronized
     fun dropAccount(id: String) {
         val e = prefs.edit()
         prefs.all.keys.filter { k ->

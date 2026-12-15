@@ -15,9 +15,9 @@ object ShownotesParser {
     private val htmlTag = Regex("""<[^>]+>""")
     private val imgTag = Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE)
     private val htmlImg = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val imgOrigin = Regex("""\bdata-origin\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-    private val imgDataSrc = Regex("""\bdata-src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-    private val imgSrc = Regex("""\bsrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val imageSources = listOf("data-origin", "data-src", "src").map {
+        Regex("""\s$it\s*=\s*["']\s*(https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+    }
     private val leadSep = Regex("""^[\s\-—–·•:：、.|/]+""")
     private val htmlBlockWithStamp = Regex("""<(p|div|li)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
 
@@ -42,11 +42,8 @@ object ShownotesParser {
             val before = source.substring(cursor, m.range.first)
             if (plainText(before).isNotEmpty()) blocks += ContentBlock.RichText(before)
             // 优先取 data-origin / data-src 原图（部分外部 RSS 如喜马拉雅的 src 带失效裁图参数），并还原 &amp;
-            val rawUrl = (imgOrigin.find(m.value) ?: imgDataSrc.find(m.value) ?: imgSrc.find(m.value))
-                ?.groupValues?.get(1)?.trim().orEmpty()
-                .replace("&amp;", "&")
-            if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
-                blocks += ContentBlock.Image(rawUrl)
+            imageSources.firstNotNullOfOrNull { it.find(m.value)?.groupValues?.get(1) }?.let {
+                blocks += ContentBlock.Image(it.trimEnd().replace("&amp;", "&"))
             }
             cursor = m.range.last + 1
         }
@@ -94,12 +91,19 @@ object ShownotesParser {
     }
 
     /** 当前播放时间对应的章节索引，未到第一章时返回 -1 */
-    fun currentChapter(chapters: List<Chapter>, positionMs: Long): Int {
-        val sec = (positionMs / 1000L).toInt()
-        var ans = -1
-        for (i in chapters.indices) {
-            if (chapters[i].seconds <= sec) ans = i else break
-        }
-        return ans
+    fun currentChapter(chapters: List<Chapter>, positionMs: Long): Int =
+        chapters.activeIndex(positionMs) { it.seconds * 1000L }
+}
+
+/** 按起始时间非递减排列，找上界的前一项；同一时间命中最后一条。 */
+internal inline fun <T> List<T>.activeIndex(positionMs: Long, start: (T) -> Long): Int {
+    var lo = 0
+    var hi = size
+    // 典型短章节列表顺扫更快，长表先二分缩小候选区间。
+    while (hi - lo > 32) {
+        val mid = (lo + hi) ushr 1
+        if (start(this[mid]) <= positionMs) lo = mid + 1 else hi = mid
     }
+    for (i in lo until hi) if (start(this[i]) > positionMs) return i - 1
+    return hi - 1
 }

@@ -129,11 +129,11 @@ class PagedHolder<T>(
         scope.launch {
             runCatching { loader(null) }.onSuccess { page ->
                 if (page.items.isEmpty()) return@onSuccess
-                val freshByKey = page.items.associateBy(dedupeKey)
-                val freshKeys = freshByKey.keys
-                val tail = items.filter { dedupeKey(it) !in freshKeys }
+                val seen = HashSet<String>()
+                val fresh = page.items.filter { seen.add(dedupeKey(it)) }
+                val tail = items.filter { seen.add(dedupeKey(it)) }
                 items.clear()
-                items.addAll(page.items)
+                items.addAll(fresh)
                 items.addAll(tail)
                 if (tail.isEmpty()) {
                     key = page.loadMoreKey
@@ -150,7 +150,7 @@ class PagedHolder<T>(
             try {
                 val page = loader(if (reset) null else key)
                 if (reset) items.clear()
-                val seen = items.map(dedupeKey).toHashSet()
+                val seen = items.mapTo(HashSet(), dedupeKey)
                 items.addAll(page.items.filter { seen.add(dedupeKey(it)) })
                 key = page.loadMoreKey
                 end = page.loadMoreKey == null || page.items.isEmpty()

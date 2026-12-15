@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.Density
 
 /**
  * 车机屏幕基准尺寸（参考海豹 08 实车整屏 1920×1080 @ 240dpi = 1280×720 dp）。
- * 任何比例的屏幕取 min(长边/1280, 短边/720)，保证横向 ≥ 1280dp、纵向 ≥ 720dp，
+ * 任何比例的屏幕取 min(长边/1280, 短边/720)，未触发密度下限时长边 ≥ 1280dp、短边 ≥ 720dp，
  * 既能把 160dpi 的 2K/2.5K/3K 车机放大回清晰可读的物理尺寸，又能在带鱼屏和 720P 屏上防止纵向压扁或溢出。
  */
 const val BASE_LONG_DP = 1280f
@@ -49,7 +49,7 @@ fun autoDensityFor(displayWidthPx: Int, displayHeightPx: Int): Float {
 /**
  * 读取整屏最大物理像素（分屏时不变）与当前窗口像素（随分屏变化）。
  * - API 30+：WindowManager.maximumWindowMetrics / currentWindowMetrics
- * - API 26–29：defaultDisplay.getRealSize + resources.displayMetrics
+ * - API 24–29：defaultDisplay.getRealSize + resources.displayMetrics
  */
 fun readDisplayInfo(context: Context): DisplayMetricsInfo {
     val dm = context.resources.displayMetrics
