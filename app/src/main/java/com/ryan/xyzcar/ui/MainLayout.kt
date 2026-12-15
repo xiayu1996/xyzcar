@@ -5,7 +5,7 @@ import com.ryan.xyzcar.ui.components.TranscriptUi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -75,6 +75,9 @@ import com.ryan.xyzcar.ui.screens.ContentArea
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 
+internal val MotionEase = CubicBezierEasing(0.35f, 0f, 0.35f, 1f)
+private val PlayerEase = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+
 fun Tab.icon(selected: Boolean): ImageVector = when (this) {
     Tab.Discover -> if (selected) Icons.Filled.Explore else Icons.Outlined.Explore
     Tab.Recommend -> if (selected) Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome
@@ -85,8 +88,10 @@ fun Tab.icon(selected: Boolean): ImageVector = when (this) {
 
 @Composable
 fun MainLayout(vm: AppViewModel) {
-    val ps by vm.player.state.collectAsState()
-    val queue = remember(ps.episode?.eid, vm.queueVersion) { vm.repo.queue }
+    // 进度只在播放控件内读取，避免每 500ms 使整个导航布局失效。
+    val player = vm.player.state.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
+    val queue = remember(currentEid, vm.queueVersion) { vm.repo.queue }
     val queueSize = queue.size
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
@@ -144,14 +149,18 @@ fun MainLayout(vm: AppViewModel) {
         }
     }
 
+    val playbackBar = @Composable { modifier: Modifier ->
+        val ps = player.value
+        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier)
+        MiniPlayer(ps, queueSize, actions, modifier)
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
         val narrow = maxWidth < Dims.narrow
         val medium = maxWidth < 780.dp
         if (narrow) {
             Column(Modifier.fillMaxSize()) {
                 contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
-                AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, Modifier.padding(horizontal = 12.dp))
-                MiniPlayer(ps, queueSize, actions, Modifier.padding(horizontal = 12.dp))
+                playbackBar(Modifier.padding(horizontal = 12.dp))
                 BottomNav(vm.currentTab, vm::selectTab)
             }
         } else {
@@ -160,17 +169,17 @@ fun MainLayout(vm: AppViewModel) {
                 Column(Modifier.weight(1f).fillMaxHeight().padding(end = if (medium) 14.dp else 24.dp, bottom = 16.dp)) {
                     contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, top = 12.dp))
                     Spacer(Modifier.height(12.dp))
-                    AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext)
-                    MiniPlayer(ps, queueSize, actions)
+                    playbackBar(Modifier)
                 }
             }
         }
         AnimatedVisibility(
             vm.playerExpanded,
-            enter = slideInVertically(tween(420, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(300)),
-            exit = slideOutVertically(tween(360, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(300)),
+            enter = slideInVertically(tween(300, easing = PlayerEase)) { it * 12 / 100 } + fadeIn(tween(220, easing = PlayerEase)),
+            exit = slideOutVertically(tween(220, easing = PlayerEase)) { it * 12 / 100 } + fadeOut(tween(180, easing = PlayerEase)),
         ) {
             Box(Modifier.fillMaxSize()) {
+                val ps = player.value
                 val curEp = ps.episode
                 val trEid = curEp?.eid
                 // 补齐完整 shownotes 用于章节刻度与右侧简介面板（走 5 分钟缓存，不重复请求）

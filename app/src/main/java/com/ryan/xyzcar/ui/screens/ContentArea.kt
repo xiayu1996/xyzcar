@@ -1,13 +1,10 @@
 package com.ryan.xyzcar.ui.screens
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -17,37 +14,42 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.ui.AppViewModel
+import com.ryan.xyzcar.ui.MotionEase
 import com.ryan.xyzcar.ui.NavDir
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.Tab
-import com.ryan.xyzcar.ui.components.EmptyBox
-import com.ryan.xyzcar.ui.components.ScreenHeader
 
-private const val MS = 360
-
-private fun AnimatedContentTransitionScope<Route>.transition(dir: NavDir): ContentTransform {
-    val ease = tween<androidx.compose.ui.unit.IntOffset>(MS, easing = FastOutSlowInEasing)
-    val fade = tween<Float>(MS - 60)
-    return when (dir) {
-        NavDir.Forward -> (slideInHorizontally(ease) { it / 3 } + fadeIn(fade)) togetherWith
-            (slideOutHorizontally(ease) { -it / 8 } + fadeOut(fade))
-        NavDir.Back -> (slideInHorizontally(ease) { -it / 8 } + fadeIn(fade)) togetherWith
-            (slideOutHorizontally(ease) { it / 3 } + fadeOut(fade) + scaleOut(targetScale = 0.98f))
-        NavDir.TabDown -> (slideInVertically(ease) { it / 10 } + fadeIn(fade)) togetherWith
-            (slideOutVertically(ease) { -it / 14 } + fadeOut(tween(MS / 2)))
-        NavDir.TabUp -> (slideInVertically(ease) { -it / 10 } + fadeIn(fade)) togetherWith
-            (slideOutVertically(ease) { it / 14 } + fadeOut(tween(MS / 2)))
+private fun Density.transition(dir: NavDir): ContentTransform {
+    val tab = dir == NavDir.TabUp || dir == NavDir.TabDown
+    val slide = tween<IntOffset>(360, easing = MotionEase)
+    val enter = fadeIn(tween(300, easing = MotionEase))
+    val exit = fadeOut(tween(if (tab) 220 else 300, easing = MotionEase))
+    return if (tab) {
+        val offset = 12.dp.roundToPx() * if (dir == NavDir.TabDown) 1 else -1
+        (slideInVertically(slide) { offset } + enter) togetherWith
+            (slideOutVertically(slide) { -offset / 2 } + exit)
+    } else {
+        val forward = dir == NavDir.Forward
+        val near = 32.dp.roundToPx()
+        val far = -16.dp.roundToPx()
+        (slideInHorizontally(slide) { if (forward) near else far } + enter) togetherWith
+            (slideOutHorizontally(slide) { if (forward) far else near } + exit)
     }
 }
 
 @Composable
 fun ContentArea(vm: AppViewModel) {
+    val density = LocalDensity.current
     AnimatedContent(
         targetState = vm.current,
         contentKey = { it.key },
-        transitionSpec = { transition(vm.navDir) },
+        transitionSpec = { density.transition(vm.navDir) },
         label = "route",
         modifier = Modifier.fillMaxSize(),
     ) { route ->
@@ -84,10 +86,4 @@ class EpisodeActions(private val vm: AppViewModel) {
         vm.bumpQueue()
         vm.player.messages.value = "已加入播放列表：${ep.title}"
     }
-}
-
-@Composable
-fun Placeholder(title: String, onBack: (() -> Unit)?) {
-    ScreenHeader(title, onBack)
-    EmptyBox("即将推出")
 }

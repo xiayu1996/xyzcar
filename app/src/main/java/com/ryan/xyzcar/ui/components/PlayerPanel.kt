@@ -20,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -71,6 +72,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -82,7 +84,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -114,6 +117,8 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.data.TranscriptLine
 import com.ryan.xyzcar.player.PlayerUi
+import com.ryan.xyzcar.ui.MotionEase
+import com.ryan.xyzcar.ui.activeIndex
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
 import com.ryan.xyzcar.ui.theme.Dims
@@ -340,8 +345,8 @@ private fun PlayFab(
             targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
             label = "breathVal",
-        ).value
-    } else 0f
+        )
+    } else null
     val ringAlpha by animateFloatAsState(if (playing) 1f else 0.62f, tween(350), label = "ringAlpha")
     val strokeDp = (size * 0.042f).coerceIn(3.dp, 5.dp)
     val gapDp = (size * 0.055f).coerceIn(4.dp, 7.dp)
@@ -395,7 +400,7 @@ private fun PlayFab(
                 )
                 val sweep = 360f * animatedProgress
                 if (enabled && sweep > 0.5f) {
-                    val glowAlpha = (0.18f + 0.14f * breath) * ringAlpha
+                    val glowAlpha = (0.18f + 0.14f * (breath?.value ?: 0f)) * ringAlpha
                     drawArc(
                         color = bg.copy(alpha = glowAlpha),
                         startAngle = -90f,
@@ -426,7 +431,7 @@ private fun PlayFab(
             modifier = Modifier
                 .size(innerSize)
                 .graphicsLayer {
-                    val s = bounce.value * (1f + 0.014f * breath)
+                    val s = bounce.value * (1f + 0.014f * (breath?.value ?: 0f))
                     scaleX = s
                     scaleY = s
                 }
@@ -536,54 +541,42 @@ private fun AmbientBackdrop(c: ThemeColor?, playing: Boolean, modifier: Modifier
             targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(14_000, easing = LinearEasing), RepeatMode.Reverse),
             label = "driftPhase",
-        ).value
-    } else 0.5f
+        )
+    } else null
 
-    Canvas(modifier.fillMaxSize()) {
+    Box(modifier.fillMaxSize().drawWithCache {
         val w = size.width
         val h = size.height
-        drawRect(base)
-        // 左上主光晕：呼应封面与标题
-        val c1 = Offset(w * (0.16f + 0.05f * drift), h * (0.20f + 0.04f * drift))
-        drawCircle(
-            brush = Brush.radialGradient(
-                listOf(orbPrimary.copy(alpha = 0.52f), orbPrimary.copy(alpha = 0.16f), Color.Transparent),
-                center = c1,
-                radius = w * 0.58f,
-            ),
-            radius = w * 0.58f,
-            center = c1,
+        if (w <= 0f || h <= 0f) return@drawWithCache onDrawBehind { drawRect(base) }
+        // 渐变只跟随尺寸和主题重建。播放时仅平移画布，不逐帧创建 Shader。
+        val primary = Brush.radialGradient(
+            listOf(orbPrimary.copy(alpha = 0.52f), orbPrimary.copy(alpha = 0.16f), Color.Transparent),
+            center = Offset.Zero, radius = w * 0.58f,
         )
-        // 右中柔和背光：托起右侧磨砂玻璃卡片
-        val c2 = Offset(w * (0.78f - 0.04f * drift), h * (0.46f - 0.05f * drift))
-        drawCircle(
-            brush = Brush.radialGradient(
-                listOf(orbHighlight.copy(alpha = 0.24f), orbPrimary.copy(alpha = 0.08f), Color.Transparent),
-                center = c2,
-                radius = w * 0.52f,
-            ),
-            radius = w * 0.52f,
-            center = c2,
+        val highlight = Brush.radialGradient(
+            listOf(orbHighlight.copy(alpha = 0.24f), orbPrimary.copy(alpha = 0.08f), Color.Transparent),
+            center = Offset.Zero, radius = w * 0.52f,
         )
-        // 底部深色暗角：保证底部图标与进度区对比清晰
-        val c3 = Offset(w * 0.35f, h * 0.95f)
-        drawCircle(
-            brush = Brush.radialGradient(
-                listOf(orbDeep.copy(alpha = 0.42f), Color.Transparent),
-                center = c3,
-                radius = w * 0.55f,
-            ),
-            radius = w * 0.55f,
-            center = c3,
+        val shadeCenter = Offset(w * 0.35f, h * 0.95f)
+        val shade = Brush.radialGradient(
+            listOf(orbDeep.copy(alpha = 0.42f), Color.Transparent), center = shadeCenter, radius = w * 0.55f,
         )
-        drawRect(
-            Brush.verticalGradient(
-                0f to Color.Black.copy(alpha = 0.10f),
-                0.55f to Color.Transparent,
-                1f to Color.Black.copy(alpha = 0.32f),
-            ),
+        val veil = Brush.verticalGradient(
+            0f to Color.Black.copy(alpha = 0.10f), 0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.32f),
         )
-    }
+        onDrawBehind {
+            val t = drift?.value ?: 0.5f
+            drawRect(base)
+            translate(w * (0.16f + 0.05f * t), h * (0.20f + 0.04f * t)) {
+                drawCircle(primary, w * 0.58f, Offset.Zero)
+            }
+            translate(w * (0.78f - 0.04f * t), h * (0.46f - 0.05f * t)) {
+                drawCircle(highlight, w * 0.52f, Offset.Zero)
+            }
+            drawCircle(shade, w * 0.55f, shadeCenter)
+            drawRect(veil)
+        }
+    })
 }
 
 @Composable
@@ -602,6 +595,12 @@ fun SeekBar(
     val live = (state.positionMs.toFloat() / dur).coerceIn(0f, 1f)
     val shown by animateFloatAsState(dragging ?: live, tween(if (dragging != null) 0 else 450), label = "seek")
     val enabled = state.episode != null && state.durationMs > 0
+    val progressBrush = remember(accent) {
+        Brush.horizontalGradient(listOf(accent.copy(alpha = 0.85f), lerp(accent, Color.White, 0.22f)))
+    }
+    val ticks = remember(chapters, state.durationMs) {
+        chapters.map { it.seconds * 1000f / dur }.filter { it in 0.01f..0.99f }.toFloatArray()
+    }
     Box(
         modifier
             .fillMaxWidth()
@@ -644,25 +643,20 @@ fun SeekBar(
             drawRoundRect(track, Offset(0f, y), Size(size.width, h), CornerRadius(h / 2))
             if (shown > 0.001f) {
                 drawRoundRect(
-                    Brush.horizontalGradient(listOf(accent.copy(alpha = 0.85f), lerp(accent, Color.White, 0.22f))),
+                    progressBrush,
                     Offset(0f, y),
                     Size(size.width * shown, h),
                     CornerRadius(h / 2),
                 )
             }
-            if (chapters.isNotEmpty() && state.durationMs > 0) {
-                val tickW = 2.dp.toPx()
-                chapters.forEach { ch ->
-                    val ratio = (ch.seconds * 1000f / state.durationMs).coerceIn(0f, 1f)
-                    if (ratio in 0.01f..0.99f) {
-                        drawRoundRect(
-                            Color.White.copy(alpha = 0.55f),
-                            Offset(size.width * ratio - tickW / 2, y),
-                            Size(tickW, h),
-                            CornerRadius(tickW / 2),
-                        )
-                    }
-                }
+            val tickW = 2.dp.toPx()
+            for (ratio in ticks) {
+                drawRoundRect(
+                    Color.White.copy(alpha = 0.55f),
+                    Offset(size.width * ratio - tickW / 2, y),
+                    Size(tickW, h),
+                    CornerRadius(tickW / 2),
+                )
             }
             val cx = size.width * shown
             val cy = size.height / 2
@@ -684,6 +678,16 @@ private fun IconAction(
     iconSize: Dp = 28.dp,
     onClick: () -> Unit,
 ) {
+    DockButton(desc, accent, width, height, active, onClick) { fg ->
+        Icon(icon, null, tint = fg, modifier = Modifier.size(iconSize))
+    }
+}
+
+@Composable
+private fun DockButton(
+    desc: String, accent: Color, width: Dp, height: Dp, active: Boolean,
+    onClick: () -> Unit, content: @Composable (Color) -> Unit,
+) {
     val fg by animateColorAsState(if (active) accent else Color.White.copy(alpha = 0.88f), tween(220), label = "actFg")
     val bg by animateColorAsState(if (active) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f), tween(220), label = "actBg")
     val border by animateColorAsState(if (active) accent.copy(alpha = 0.48f) else Color.White.copy(alpha = 0.09f), tween(220), label = "actBorder")
@@ -697,9 +701,7 @@ private fun IconAction(
             .border(1.dp, border, RoundedCornerShape(20.dp))
             .semantics { contentDescription = desc }
             .pressable(pressedScale = 0.92f) { onClick() },
-    ) {
-        Icon(icon, null, tint = fg, modifier = Modifier.size(iconSize))
-    }
+    ) { content(fg) }
 }
 
 @Composable
@@ -712,20 +714,7 @@ private fun SpeedAction(
 ) {
     val custom = kotlin.math.abs(speed - 1f) >= 0.01f
     val label = speedText(speed)
-    val fg by animateColorAsState(if (custom) accent else Color.White.copy(alpha = 0.88f), tween(220), label = "spdFg")
-    val bg by animateColorAsState(if (custom) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f), tween(220), label = "spdBg")
-    val border by animateColorAsState(if (custom) accent.copy(alpha = 0.48f) else Color.White.copy(alpha = 0.09f), tween(220), label = "spdBorder")
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .width(width)
-            .height(height)
-            .clip(RoundedCornerShape(20.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(20.dp))
-            .semantics { contentDescription = "播放倍速 $label" }
-            .pressable(pressedScale = 0.92f) { onClick() },
-    ) {
+    DockButton("播放倍速 $label", accent, width, height, custom, onClick) { fg ->
         AnimatedContent(
             targetState = if (custom) label else null,
             transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
@@ -774,6 +763,7 @@ fun FullPlayer(
     val chapters = remember(ep?.eid, ep?.shownotes, ep?.description) {
         if (ep == null) emptyList() else ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
     }
+    val notesPosition = rememberUpdatedState(state.positionMs)
     BoxWithConstraints(
         modifier
             .fillMaxSize()
@@ -819,6 +809,56 @@ fun FullPlayer(
                 }
             }
         }
+        val paneOffset = with(LocalDensity.current) { 10.dp.roundToPx() }
+        val paneContent = @Composable { container: Modifier ->
+            AnimatedContent(
+                effectivePane, container,
+                transitionSpec = {
+                    (fadeIn(tween(320, easing = MotionEase)) +
+                        slideInVertically(tween(320, easing = MotionEase)) { paneOffset }) togetherWith
+                        fadeOut(tween(220, easing = MotionEase))
+                },
+                contentAlignment = Alignment.Center,
+                label = "playerPane",
+            ) { p ->
+                val paneSize = if (landscape) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(coverSize + 40.dp)
+                when (p) {
+                    PlayerPane.Cover -> if (landscape) Box(paneSize, contentAlignment = Alignment.Center) { cover() } else cover()
+                    PlayerPane.Queue -> QueueCard(
+                        queue = queue,
+                        accent = accent,
+                        onPlay = a.playQueueItem,
+                        onTop = a.moveQueueTop,
+                        onRemove = a.removeQueueItem,
+                        onClear = a.clearQueue,
+                        modifier = paneSize,
+                    )
+                    PlayerPane.Transcript -> TranscriptCard(
+                        t = transcript ?: TranscriptUi.Loading,
+                        positionMs = state.positionMs,
+                        accent = accent,
+                        sizeLevel = transcriptSize,
+                        onSeek = a.seekTo,
+                        onCycleSize = a.cycleTranscriptSize,
+                        onRetry = a.retryTranscript,
+                        modifier = paneSize,
+                    )
+                    PlayerPane.Notes -> if (ep != null) NotesCard(
+                        ep = ep,
+                        chapters = chapters,
+                        positionMs = notesPosition,
+                        durationMs = state.durationMs,
+                        playing = state.isPlaying,
+                        accent = accent,
+                        onSeek = a.seekTo,
+                        onOpenEpisode = a.openEpisode,
+                        onOpenPodcastById = a.openPodcastById,
+                        onOpenEpisodeById = a.openEpisodeById,
+                        modifier = paneSize,
+                    )
+                }
+            }
+        }
         val canTranscript = landscape || bigCover
         if (landscape) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -848,49 +888,7 @@ fun FullPlayer(
                             )
                         }
                     }
-                    AnimatedContent(
-                        effectivePane,
-                        Modifier.weight(1.05f).fillMaxHeight(),
-                        transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
-                        contentAlignment = Alignment.Center,
-                        label = "rightPane",
-                    ) { p ->
-                        when (p) {
-                            PlayerPane.Cover -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { cover() }
-                            PlayerPane.Queue -> QueueCard(
-                                queue = queue,
-                                accent = accent,
-                                onPlay = a.playQueueItem,
-                                onTop = a.moveQueueTop,
-                                onRemove = a.removeQueueItem,
-                                onClear = a.clearQueue,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            PlayerPane.Transcript -> TranscriptCard(
-                                t = transcript ?: TranscriptUi.Loading,
-                                positionMs = state.positionMs,
-                                accent = accent,
-                                sizeLevel = transcriptSize,
-                                onSeek = a.seekTo,
-                                onCycleSize = a.cycleTranscriptSize,
-                                onRetry = a.retryTranscript,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            PlayerPane.Notes -> if (ep != null) NotesCard(
-                                ep = ep,
-                                chapters = chapters,
-                                positionMs = state.positionMs,
-                                durationMs = state.durationMs,
-                                playing = state.isPlaying,
-                                accent = accent,
-                                onSeek = a.seekTo,
-                                onOpenEpisode = a.openEpisode,
-                                onOpenPodcastById = a.openPodcastById,
-                                onOpenEpisodeById = a.openEpisodeById,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
+                    paneContent(Modifier.weight(1.05f).fillMaxHeight())
                 }
             }
         } else {
@@ -903,50 +901,7 @@ fun FullPlayer(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (shortWin) 8.dp else 20.dp, Alignment.CenterVertically),
                 ) {
-                    if (bigCover) {
-                        AnimatedContent(
-                            effectivePane,
-                            transitionSpec = { (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.97f)) togetherWith fadeOut(tween(180)) },
-                            contentAlignment = Alignment.Center,
-                            label = "coverOrPaneV",
-                        ) { p ->
-                            when (p) {
-                                PlayerPane.Queue -> QueueCard(
-                                    queue = queue,
-                                    accent = accent,
-                                    onPlay = a.playQueueItem,
-                                    onTop = a.moveQueueTop,
-                                    onRemove = a.removeQueueItem,
-                                    onClear = a.clearQueue,
-                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
-                                )
-                                PlayerPane.Transcript -> TranscriptCard(
-                                    t = transcript ?: TranscriptUi.Loading,
-                                    positionMs = state.positionMs,
-                                    accent = accent,
-                                    sizeLevel = transcriptSize,
-                                    onSeek = a.seekTo,
-                                    onCycleSize = a.cycleTranscriptSize,
-                                    onRetry = a.retryTranscript,
-                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
-                                )
-                                PlayerPane.Notes -> if (ep != null) NotesCard(
-                                    ep = ep,
-                                    chapters = chapters,
-                                    positionMs = state.positionMs,
-                                    durationMs = state.durationMs,
-                                    playing = state.isPlaying,
-                                    accent = accent,
-                                    onSeek = a.seekTo,
-                                    onOpenEpisode = a.openEpisode,
-                                    onOpenPodcastById = a.openPodcastById,
-                                    onOpenEpisodeById = a.openEpisodeById,
-                                    modifier = Modifier.fillMaxWidth().height(coverSize + 40.dp),
-                                )
-                                else -> cover()
-                            }
-                        }
-                    }
+                    if (bigCover) paneContent(Modifier)
                     PlayerControls(
                         state = state,
                         accent = accent,
@@ -984,9 +939,7 @@ private fun PlayerControls(
 ) {
     val ep = state.episode
     var draggingMs by remember(ep?.eid) { mutableStateOf<Long?>(null) }
-    val activeChapterIdx = remember(chapters, state.positionMs / 1000L) {
-        ShownotesParser.currentChapter(chapters, state.positionMs)
-    }
+    val activeChapterIdx = ShownotesParser.currentChapter(chapters, state.positionMs)
 
     val tight = inlineCover != null
     val shownPos = draggingMs ?: state.positionMs
@@ -1187,16 +1140,8 @@ private fun PlayerControls(
 }
 
 /** 正在说的那一句：最后一个开始时间不晚于 [positionMs] 的句子；还没开始时是 -1 */
-fun currentLine(lines: List<TranscriptLine>, positionMs: Long): Int {
-    var lo = 0
-    var hi = lines.size - 1
-    var ans = -1
-    while (lo <= hi) {
-        val mid = (lo + hi) ushr 1
-        if (lines[mid].startMs <= positionMs) { ans = mid; lo = mid + 1 } else hi = mid - 1
-    }
-    return ans
-}
+fun currentLine(lines: List<TranscriptLine>, positionMs: Long): Int =
+    lines.activeIndex(positionMs) { it.startMs }
 
 @Composable
 private fun GlassPane(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
@@ -1475,7 +1420,7 @@ private fun TranscriptLines(
 private fun NotesCard(
     ep: Episode,
     chapters: List<ShownotesParser.Chapter>,
-    positionMs: Long,
+    positionMs: State<Long>,
     durationMs: Long,
     playing: Boolean,
     accent: Color,
@@ -1544,47 +1489,10 @@ private fun NotesCard(
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(22.dp))
             }
 
-            // 节目简介（默认首屏直接展示完整图文 Shownotes，剥离下方已独立呈现的章节行避免重复）
-            val hasBody = remember(ep.eid, ep.shownotes, ep.description, chapters.size) {
-                val raw = ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
-                ShownotesParser.parseBlocks(raw, omitChapters = chapters.isNotEmpty()).isNotEmpty()
-            }
-            if (hasBody || chapters.isEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("节目简介", color = Color.White.copy(alpha = 0.90f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    com.ryan.xyzcar.ui.screens.RichShownotesContent(
-                        ep = ep,
-                        textColor = Color.White.copy(alpha = 0.84f),
-                        linkColor = accent,
-                        imagePlaceholder = Color.White.copy(alpha = 0.08f),
-                        imageBorder = Color.White.copy(alpha = 0.10f),
-                        fontSize = 19.sp,
-                        omitChapters = chapters.isNotEmpty(),
-                        onSeek = onSeek,
-                        onOpenPodcast = onOpenPodcastById,
-                        onOpenEpisode = onOpenEpisodeById,
-                    )
-                }
-            }
-
-            // 章节列表：自然衔接在简介下方，与文字稿/播放列表完全统一的视觉语言
-            if (chapters.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("章节", color = Color.White.copy(alpha = 0.90f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        Text("${chapters.size}", color = Color.White.copy(alpha = 0.48f), style = MaterialTheme.typography.labelMedium.merge(NumberStyle))
-                    }
-                    com.ryan.xyzcar.ui.screens.ChapterList(
-                        chapters = chapters,
-                        positionMs = positionMs,
-                        durationMs = durationMs,
-                        playing = playing,
-                        accent = accent,
-                        darkGlass = true,
-                        onSeek = onSeek,
-                    )
-                }
-            }
+            com.ryan.xyzcar.ui.screens.ShownotesView(
+                ep, chapters, positionMs, durationMs, playing, accent, darkGlass = true,
+                onSeek, onOpenPodcastById, onOpenEpisodeById,
+            )
             Spacer(Modifier.height(12.dp))
         }
     }
@@ -1712,14 +1620,5 @@ private fun QueueCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-fun ProgressRing(progress: Float, color: Color, size: Dp) {
-    Canvas(Modifier.size(size).rotate(-90f)) {
-        val w = 3.dp.toPx()
-        drawArc(color.copy(alpha = 0.2f), 0f, 360f, false, style = Stroke(w))
-        drawArc(color, 0f, 360f * progress.coerceIn(0f, 1f), false, style = Stroke(w, cap = StrokeCap.Round))
     }
 }

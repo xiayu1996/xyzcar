@@ -214,18 +214,20 @@ internal fun TopListsBlock(
     }
 }
 
+internal fun episodeColumns(widthDp: Float): Int = when {
+    widthDp >= 1760f -> 3
+    widthDp >= 880f -> 2
+    else -> 1
+}
+
 /** 一屏只放整数列：露出下一列半截时只剩一排播放键，像每集有两个播放键 */
 @Composable
 fun EpisodePager(eps: List<Episode>, playingEid: String?, onOpen: (Episode) -> Unit, onPlay: (Episode) -> Unit, ranked: Boolean = false) {
-    val cols = eps.chunked(3)
+    val cols = remember(eps) { eps.chunked(3) }
     val state = rememberLazyListState()
     val gap = 28.dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val perScreen = when {
-            maxWidth >= 1760.dp -> 3
-            maxWidth >= 880.dp -> 2
-            else -> 1
-        }
+        val perScreen = episodeColumns(maxWidth.value)
         val colWidth = (maxWidth - gap * (perScreen - 1)) / perScreen
         Column {
             LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state), horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -248,7 +250,9 @@ fun EpisodePager(eps: List<Episode>, playingEid: String?, onOpen: (Episode) -> U
             }
             val pages = (cols.size - perScreen + 1).coerceAtLeast(1)
             if (pages > 1) {
-                val current by remember { derivedStateOf { if (state.canScrollForward) state.firstVisibleItemIndex else pages - 1 } }
+                val current by remember(state, pages) {
+                    derivedStateOf { if (state.canScrollForward) state.firstVisibleItemIndex.coerceAtMost(pages - 1) else pages - 1 }
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),

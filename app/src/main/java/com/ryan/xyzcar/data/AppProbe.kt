@@ -9,9 +9,6 @@ import org.xmlpull.v1.XmlPullParser
 
 /** 比亚迪原生分屏按 `byd.intent.category.START_IVI_*` 类别启动应用 */
 object AppProbe {
-    const val CAT_ONE_THIRD = "byd.intent.category.START_IVI_PRIMARY"
-    const val CAT_TWO_THIRDS = "byd.intent.category.START_IVI_SECOND"
-
     data class AppInfo(
         val label: String,
         val pkg: String,
@@ -26,12 +23,6 @@ object AppProbe {
         fun agentLine() = "app pkg=$pkg label=${DebugLog.fmtValue(label)} self=$self installer=$installer split=$split " +
             "summary=${DebugLog.fmtValue(summary)} intents=${customIntents.joinToString(",")} meta=${metaData.joinToString(",")}"
     }
-
-    fun bydSplitPackages(ctx: Context): List<String> = listOf(CAT_ONE_THIRD, CAT_TWO_THIRDS).flatMap { cat ->
-        runCatching {
-            ctx.packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(cat), 0).map { it.activityInfo.packageName }
-        }.getOrDefault(emptyList())
-    }.distinct().sorted()
 
     fun thirdPartyApps(ctx: Context): List<AppInfo> {
         val pm = ctx.packageManager

@@ -180,12 +180,8 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                     ep.copy(progressSec = sec).withLiveProgress(liveProgress)
                 }
             }
-            val merged = buildList {
-                if (currentEp != null && currentEp.progressSec > 0 && currentEp.isTodo()) add(currentEp)
-                remoteList.forEach { ep ->
-                    if (ep.progressSec > 0 && ep.isTodo() && none { it.eid == ep.eid }) add(ep)
-                }
-            }
+            val merged = (listOfNotNull(currentEp) + remoteList)
+                .filter { it.progressSec > 0 && it.isTodo() }.distinctBy { it.eid }
             Swap(loadPhase(listening.data == null && listening.loading, listening.error != null && merged.isEmpty(), listening.data != null && merged.isEmpty())) { phase ->
                 when (phase) {
                     0 -> SkeletonRows()

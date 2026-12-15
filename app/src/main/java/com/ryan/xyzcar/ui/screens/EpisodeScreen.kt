@@ -6,6 +6,7 @@ import com.ryan.xyzcar.ui.components.SeekBar
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -137,34 +138,10 @@ fun Shownotes(vm: AppViewModel, ep: Episode) {
     val isPlaying = livePlayer?.isPlaying == true
     val durMs = (ep.durationSec * 1000L).coerceAtLeast(livePlayer?.durationMs ?: 0L)
 
-    val hasBody = remember(ep.eid, ep.shownotes, ep.description, chapters.size) {
-        val raw = ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
-        com.ryan.xyzcar.ui.ShownotesParser.parseBlocks(raw, omitChapters = chapters.isNotEmpty()).isNotEmpty()
-    }
-
     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        if (hasBody || chapters.isEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("节目简介", style = MaterialTheme.typography.titleLarge)
-                ShownotesView(vm, ep, omitChapters = chapters.isNotEmpty())
-            }
-        }
-        if (chapters.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("章节", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    Text("${chapters.size}", style = MaterialTheme.typography.labelLarge.merge(NumberStyle), color = Xyz.sub)
-                }
-                ChapterList(
-                    chapters = chapters,
-                    positionMs = posMs,
-                    durationMs = durMs,
-                    playing = isPlaying,
-                    accent = MaterialTheme.colorScheme.primary,
-                    darkGlass = false,
-                    onSeek = { ms -> vm.player.playAt(ep, ms) },
-                )
-            }
-        }
+        ShownotesView(
+            ep, chapters, rememberUpdatedState(posMs), durMs, isPlaying, MaterialTheme.colorScheme.primary, darkGlass = false,
+            onSeek = { vm.player.playAt(ep, it) }, onOpenPodcast = vm::openPodcast, onOpenEpisode = vm::openEpisodeById,
+        )
     }
 }

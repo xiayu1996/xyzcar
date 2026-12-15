@@ -41,6 +41,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -58,7 +60,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -68,7 +69,6 @@ import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
 import coil.size.Scale
 import com.ryan.xyzcar.data.Episode
-import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
 import com.ryan.xyzcar.ui.components.LocalCoverOverride
@@ -77,59 +77,73 @@ import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
 
 @Composable
-fun ShownotesView(vm: AppViewModel, ep: Episode, omitChapters: Boolean = false, modifier: Modifier = Modifier) {
-    RichShownotesContent(
-        ep = ep,
-        textColor = MaterialTheme.colorScheme.onSurface,
-        linkColor = MaterialTheme.colorScheme.primary,
-        imagePlaceholder = Xyz.fill,
-        imageBorder = Xyz.border,
-        fontSize = 23.sp,
-        omitChapters = omitChapters,
-        onSeek = { ms -> vm.player.playAt(ep, ms) },
-        onOpenPodcast = vm::openPodcast,
-        onOpenEpisode = vm::openEpisodeById,
-        modifier = modifier,
-    )
+internal fun ShownotesView(
+    ep: Episode,
+    chapters: List<ShownotesParser.Chapter>,
+    positionMs: State<Long>,
+    durationMs: Long,
+    playing: Boolean,
+    accent: Color,
+    darkGlass: Boolean,
+    onSeek: (Long) -> Unit,
+    onOpenPodcast: (String) -> Unit,
+    onOpenEpisode: (String) -> Unit,
+) {
+    val blocks = remember(ep.shownotes, ep.description, chapters.isNotEmpty()) {
+        val raw = ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
+        ShownotesParser.parseBlocks(raw, omitChapters = chapters.isNotEmpty())
+    }
+    val heading = if (darkGlass) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge
+    val titleColor = if (darkGlass) Color.White.copy(alpha = 0.90f) else Color.Unspecified
+    val weight = if (darkGlass) FontWeight.Bold else null
+    if (blocks.isNotEmpty() || chapters.isEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(if (darkGlass) 12.dp else 10.dp)) {
+            Text("节目简介", color = titleColor, style = heading, fontWeight = weight)
+            RichShownotesContent(ep.eid, blocks, darkGlass, accent, onSeek, onOpenPodcast, onOpenEpisode)
+        }
+    }
+    if (chapters.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("章节", color = titleColor, style = heading, fontWeight = weight, modifier = Modifier.weight(1f))
+                Text(
+                    "${chapters.size}", color = if (darkGlass) Color.White.copy(alpha = 0.48f) else Xyz.sub,
+                    style = (if (darkGlass) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge).merge(NumberStyle),
+                )
+            }
+            ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, onSeek)
+        }
+    }
 }
 
-/**
- * 图文混排 Shownotes 渲染器：
- * - 完整保留段落、加粗、小宇宙节目/单集内链与高亮可点击时间戳
- * - 原生渲染 shownotes 中的配图（圆角卡片 + 微描边，兼容离线截图覆盖）
- */
 @Composable
-fun RichShownotesContent(
-    ep: Episode,
-    textColor: Color,
+private fun RichShownotesContent(
+    eid: String,
+    blocks: List<ShownotesParser.ContentBlock>,
+    darkGlass: Boolean,
     linkColor: Color,
-    imagePlaceholder: Color,
-    imageBorder: Color = Color.White.copy(alpha = 0.10f),
-    fontSize: TextUnit = 20.sp,
-    omitChapters: Boolean = false,
     onSeek: (Long) -> Unit,
-    onOpenPodcast: (String) -> Unit = {},
-    onOpenEpisode: (String) -> Unit = {},
-    modifier: Modifier = Modifier,
+    onOpenPodcast: (String) -> Unit,
+    onOpenEpisode: (String) -> Unit,
 ) {
-    val rawHtml = remember(ep.eid, ep.shownotes, ep.description) {
-        ep.shownotes.ifEmpty { ep.description.replace("\n", "<br>") }
-    }
-    val blocks = remember(rawHtml, omitChapters) { ShownotesParser.parseBlocks(rawHtml, omitChapters = omitChapters) }
+    val textColor = if (darkGlass) Color.White.copy(alpha = 0.84f) else MaterialTheme.colorScheme.onSurface
+    val imagePlaceholder = if (darkGlass) Color.White.copy(alpha = 0.08f) else Xyz.fill
+    val imageBorder = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.border
+    val fontSize = if (darkGlass) 19.sp else 23.sp
     val fgArgb = textColor.toArgb()
     val linkArgb = linkColor.toArgb()
     // AndroidView 不读取 Compose 的 LocalDensity，手动换算成像素以跟随自动适配与显示大小
     val textSizePx = with(LocalDensity.current) { fontSize.toPx() }
 
     if (blocks.isEmpty()) {
-        Text("暂无节目简介", style = MaterialTheme.typography.bodyLarge, color = textColor.copy(alpha = 0.55f), modifier = modifier)
+        Text("暂无节目简介", style = MaterialTheme.typography.bodyLarge, color = textColor.copy(alpha = 0.55f))
         return
     }
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = modifier.fillMaxWidth()) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
         blocks.forEachIndexed { idx, block ->
             when (block) {
                 is ShownotesParser.ContentBlock.RichText -> {
-                    val spanned = remember(ep.eid, idx, block.html) {
+                    val spanned = remember(eid, idx, block.html) {
                         buildSpannedBlock(block.html, onSeek, onOpenPodcast, onOpenEpisode)
                     }
                     AndroidView(
@@ -144,7 +158,10 @@ fun RichShownotesContent(
                             tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
                             tv.setTextColor(fgArgb)
                             tv.setLinkTextColor(linkArgb)
-                            tv.text = spanned
+                            if (tv.tag !== spanned) {
+                                tv.text = spanned
+                                tv.tag = spanned
+                            }
                         },
                     )
                 }
@@ -208,7 +225,9 @@ private fun ShownotesImage(url: String, placeholderBg: Color, borderColor: Color
     }
 }
 
-private val XYZ_LINK = Regex("""xiaoyuzhoufm\.com/(podcast|episode)/([0-9a-zA-Z]+)""")
+internal val XYZ_LINK = Regex(
+    """^(?i:(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*xiaoyuzhoufm\.com)/(podcast|episode)/([0-9a-zA-Z]+)(?=[/?#]|$)""",
+)
 
 private fun buildSpannedBlock(
     html: String,
@@ -252,9 +271,9 @@ private fun buildSpannedBlock(
  * Spotify 风格章节列表：与文字稿、播放列表共享同一套设计语言（圆角磨砂卡片 + 当前项左侧弹性 4dp 主题色竖条 + 微音律条 + 章内细进度条）。
  */
 @Composable
-fun ChapterList(
+private fun ChapterList(
     chapters: List<ShownotesParser.Chapter>,
-    positionMs: Long,
+    positionMs: State<Long>,
     durationMs: Long,
     playing: Boolean,
     accent: Color,
@@ -262,22 +281,16 @@ fun ChapterList(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val activeIdx = remember(chapters, positionMs / 1000L) { ShownotesParser.currentChapter(chapters, positionMs) }
+    // 半秒一次的播放进度只更新当前行，跨章节时再更新列表。
+    val activeIdx by remember(chapters) { derivedStateOf { ShownotesParser.currentChapter(chapters, positionMs.value) } }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = modifier.fillMaxWidth()) {
         chapters.forEachIndexed { i, ch ->
-            val nextSec = chapters.getOrNull(i + 1)?.seconds ?: (durationMs / 1000L).toInt().coerceAtLeast(ch.seconds + 1)
-            val isActive = i == activeIdx
-            val chapterProgress = when {
-                activeIdx >= 0 && i < activeIdx -> 1f
-                isActive && nextSec > ch.seconds -> ((positionMs / 1000f - ch.seconds) / (nextSec - ch.seconds)).coerceIn(0f, 1f)
-                else -> 0f
-            }
             SpotifyChapterRow(
                 index = i,
                 chapter = ch,
-                isActive = isActive,
-                playing = playing && isActive,
-                chapterProgress = chapterProgress,
+                positionMs = positionMs.takeIf { i == activeIdx },
+                endMs = chapters.getOrNull(i + 1)?.seconds?.times(1000L) ?: durationMs,
+                playing = playing && i == activeIdx,
                 accent = accent,
                 darkGlass = darkGlass,
                 onClick = { onSeek(ch.seconds * 1000L) },
@@ -290,14 +303,15 @@ fun ChapterList(
 private fun SpotifyChapterRow(
     index: Int,
     chapter: ShownotesParser.Chapter,
-    isActive: Boolean,
+    positionMs: State<Long>?,
+    endMs: Long,
     playing: Boolean,
-    chapterProgress: Float,
     accent: Color,
     darkGlass: Boolean,
     onClick: () -> Unit,
 ) {
     val x = Xyz
+    val isActive = positionMs != null
     val textMain = if (darkGlass) Color.White else x.text
     val bg by animateColorAsState(
         targetValue = when {
@@ -328,7 +342,6 @@ private fun SpotifyChapterRow(
         animationSpec = spring(dampingRatio = 0.75f, stiffness = 300f),
         label = "chShift",
     )
-    val animProg by animateFloatAsState(chapterProgress, tween(420), label = "chProg")
 
     Column(
         modifier = Modifier
@@ -379,8 +392,12 @@ private fun SpotifyChapterRow(
                 )
             }
         }
-        if (isActive && animProg > 0.01f) {
-            Canvas(Modifier.fillMaxWidth().height(2.5.dp)) {
+        if (positionMs != null) {
+            val startMs = chapter.seconds * 1000L
+            val span = (endMs - startMs).coerceAtLeast(1000L)
+            val fraction = ((positionMs.value - startMs).toFloat() / span).coerceIn(0f, 1f)
+            val animProg by animateFloatAsState(fraction, tween(420), label = "chProg")
+            if (fraction > 0.01f) Canvas(Modifier.fillMaxWidth().height(2.5.dp)) {
                 val r = CornerRadius(size.height / 2f)
                 drawRoundRect(textMain.copy(alpha = 0.12f), cornerRadius = r)
                 drawRoundRect(accent, size = Size(size.width * animProg, size.height), cornerRadius = r)
@@ -398,15 +415,15 @@ private fun MiniWaveBars(playing: Boolean, color: Color, height: Dp) {
             targetValue = (2 * Math.PI).toFloat(),
             animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
             label = "wavePhase",
-        ).value
-    } else 0f
+        )
+    } else null
     Canvas(Modifier.size(width = 15.dp, height = height)) {
         val barW = 2.8.dp.toPx()
         val gap = (size.width - barW * 3f) / 2f
         val r = CornerRadius(barW / 2f)
         for (i in 0 until 3) {
-            val frac = if (playing) {
-                0.35f + 0.65f * ((kotlin.math.sin(phase + i * 1.45f) + 1f) / 2f)
+            val frac = if (phase != null) {
+                0.35f + 0.65f * ((kotlin.math.sin(phase.value + i * 1.45f) + 1f) / 2f)
             } else {
                 listOf(0.45f, 0.75f, 0.35f)[i]
             }

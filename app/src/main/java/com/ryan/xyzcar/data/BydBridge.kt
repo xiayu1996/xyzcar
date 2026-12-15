@@ -219,7 +219,6 @@ object BydBridge {
         "byd.intent.action.START_MEDIA", "byd.intent.action.SWITCH_MEDIA_MODE",
         "byd.intent.action.HANDLE_MEDIA_KEY", "byd.intent.action.KILL_MEDIA_CENTER",
     )
-    private const val MAX_APK_EXPORT = 300L * 1024 * 1024
 
     /** com.fce.* 是海外固件的助手包 */
     fun mediaProbe(ctx: Context): List<Pair<String, String>> {
@@ -252,25 +251,5 @@ object BydBridge {
                 .map { it.activityInfo.packageName }.filter { it.startsWith("com.fce.") }.distinct().joinToString(",")
         }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
         return out
-    }
-
-    /** 导出给开发者离线分析音乐源名单怎么定的；只读本来就公开可读的系统文件 */
-    fun exportMediaApks(ctx: Context): List<String> {
-        val pm = ctx.packageManager
-        return MEDIA_PKGS.flatMap { pkg ->
-            val pi = runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull() ?: return@flatMap emptyList()
-            val ai = pi.applicationInfo ?: return@flatMap emptyList()
-            (listOf(ai.sourceDir) + ai.splitSourceDirs.orEmpty()).flatMapIndexed { i, path ->
-                val f = File(path)
-                val name = "$pkg-${pi.versionName}" + (if (i == 0) "" else "-split$i") + ".apk"
-                if (f.length() > MAX_APK_EXPORT) {
-                    DebugLog.kv("media", "apk_export_skip", "pkg" to pkg, "size" to f.length())
-                    listOf("$name 太大，跳过（${f.length() / 1024 / 1024} MB）")
-                } else runCatching {
-                    PublicFiles.save(ctx, name, "application/octet-stream") { out -> f.inputStream().use { it.copyTo(out) } }
-                }.getOrElse { listOf("$name 复制失败：${it.javaClass.simpleName}") }
-                    .also { DebugLog.kv("media", "apk_export", "pkg" to pkg, "file" to name, "size" to f.length(), "places" to it.size) }
-            }
-        }
     }
 }
