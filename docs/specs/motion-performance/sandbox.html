@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>轻快过渡 · 小宇宙车机动效样片</title>
+<link rel="stylesheet" href="../_kit/car-kit.css">
+<style>
+  :root { --quick:cubic-bezier(.2,0,0,1) }
+  .xyz-player-overlay { transform:translateY(12%); transition:transform 220ms var(--quick),opacity 180ms ease }
+  .xyz-player-overlay.is-open { transition:transform 300ms var(--quick),opacity 220ms ease }
+  .xyz-view-wrap.xyz-animate-in { animation:appear var(--ms,360ms) cubic-bezier(.35,0,.35,1) both }
+  @keyframes appear { from { opacity:0;transform:translate(var(--dx,0),var(--dy,12px)) } }
+  .xyz-nav-pill { transition:var(--theme-trans),transform 160ms var(--quick) }
+  .xyz-nav-item:active .xyz-nav-pill { transform:scale(.96) }
+  .station { margin:10px 16px 20px 4px;container-type:inline-size }
+  .station header,.episode,.entry,.panes { display:flex;align-items:center;gap:18px }
+  .station header { min-height:86px;justify-content:space-between }
+  .station button,.panes button { color:inherit;background:none;border:none;cursor:pointer;font:inherit;transition:transform 140ms var(--quick),var(--theme-trans) }
+  .station button:active,.panes button:active { transform:scale(.97) }
+  .episode { border-bottom:1px solid var(--line);padding:9px 0 }
+  .entry { flex:1;min-width:0;text-align:left;padding:0;min-height:108px }
+  .art { flex:none;width:90px;height:90px;display:grid;place-items:center;border-radius:19px;color:white;font:800 36px system-ui;
+    background:radial-gradient(circle at 75% 28%,#ffffff52 0 17%,transparent 18%),linear-gradient(155deg,var(--ink) 0 58%,#142a4480 59%),var(--ink) }
+  .copy { display:grid;gap:8px;min-width:0 }
+  .copy strong { font-size:26px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere }
+  .copy small, .hint { font-size:20px;color:var(--sub) }
+  .station .play,.station .back { flex:none;width:var(--touch);height:var(--touch);border-radius:50%;background:var(--accent-fill);color:var(--accent-text);font-size:26px }
+  .station .play[aria-pressed=true] { background:var(--accent);color:white }
+  .station .back { width:auto;padding:0 22px;border-radius:28px }
+  .station article { max-width:860px;line-height:1.75;font-size:24px }
+  .panes { gap:4px;flex-wrap:wrap }
+  .panes button { min-width:84px;min-height:84px;font-size:19px;border-radius:24px;color:#ddd }
+  .panes [aria-selected=true] { background:#ffffff20;color:white }
+  .sheet { font-size:22px;line-height:1.65;animation:appear 320ms cubic-bezier(.35,0,.35,1) both;--dy:10px }
+  .sheet p { color:#ffffffb8 }
+  .sheet strong { font-size:26px }
+  .xyz-skeleton { margin:18px 0;height:94px;border-radius:16px }
+  @container (width < 540px) {
+    .hint,.art { display:none }
+    .episode { gap:8px }
+    .copy strong { font-size:22px }
+    .copy small { font-size:17px }
+    .xyz-h1 { font-size:30px }
+  }
+</style>
+<div id="app"></div>
+<script src="../_kit/car-kit.js"></script>
+<script>
+  const {mount,esc,safeColor,SIZE_SCALES} = XyzCarKit
+  const tabs = {discover:'发现',recommend:'推荐',subscriptions:'订阅',search:'搜索',me:'我的'}
+  const shows = [
+    ['听见海岸线，潮汐背后的城市记忆','风物志','#208698','潮'],
+    ['凌晨四点，面包房亮起了灯','城市切片','#c2764d','麦'],
+    ['穿过山谷的慢火车','沿途电台','#618056','山'],
+    ['留一段空白，听雨落在玻璃上','声音散步','#7364a4','雨'],
+    ['候鸟的地图里没有国界','风物志','#4180b9','远'],
+    ['黄昏的渡轮和一座岛','沿途电台','#99624d','岛'],
+    ['在巷口等一场落日','城市切片','#408678','光'],
+    ['山间旧书店的夏天','声音散步','#99804d','夏']
+  ].map(([title,podcast,accent,badge],id)=>({id,title,podcast,accent,badge,progressSec:420+60*id,durationSec:2580+id*180}))
+  let detail=null, previous='subscriptions', dx=0,dy=12
+  function sync(root,{model}) {
+    for (const b of root.querySelectorAll('[data-play]')) {
+      const active=+b.dataset.play===model.nowPlaying.id && model.playing
+      b.setAttribute('aria-pressed',active)
+      b.textContent=active?'Ⅱ':'▶'
+    }
+  }
+  const demo=mount({
+    mountEl:'#app',title:'轻快过渡 · 点标题、切栏目、展开播放条',nowPlaying:shows[0],
+    states:[['normal','正常'],['long','长标题'],['loading','加载'],['empty','空态'],['error','断网']].map(([key,label])=>({key,label})),
+    onTabChange(tab) {
+      dx=0; dy=Object.keys(tabs).indexOf(tab)>Object.keys(tabs).indexOf(previous)?12:-12
+      previous=tab;detail=null
+    },
+    onPlaybackChange:sync,
+    renderContent({model:m}) {
+      const start=Object.keys(tabs).indexOf(m.activeTab)
+      const title=e=>esc(e.title+(m.pageState==='long'?' · 沿着海边公路，寻找即将消失的声音和那些从未被记录的故事'.repeat(3):''))
+      const play=e=>`<button class="play" data-play="${e.id}" data-touch="play" aria-label="播放或暂停"></button>`
+      let body=`<header><h1 class="xyz-h1">${tabs[m.activeTab]}</h1><span class="hint">最近更新</span></header>`
+      if (m.pageState==='loading') body+='<div class="xyz-skeleton"></div>'.repeat(6)
+      else if (m.pageState==='error'||m.pageState==='empty') body+=`<p class="xyz-title">${m.pageState==='error'?'网络连接中断':'暂时没有新单集'}</p><button class="back" data-touch="retry" data-retry>重新加载</button>`
+      else if(detail) body=`<header><button class="back" data-back data-touch="back">‹ 返回</button>${play(detail)}</header><article><h1 class="xyz-h2">${title(detail)}</h1><p>${esc(detail.podcast)} · ${detail.durationSec/60} 分钟</p>我们带着录音机出发，沿路收集人声、街道和自然的回响。<p>00:00　启程<br>07:00　远方来信<br>20:30　声音日记</p></article>`
+      else body+=shows.map((_,i)=>{
+        const e=shows[(i+start+shows.length-2)%shows.length]
+        return `<div class="episode"><button class="entry" data-detail="${e.id}" data-touch="detail"><span class="art" style="--ink:${safeColor(e.accent)}">${esc(e.badge)}</span><span class="copy"><strong>${title(e)}</strong><small>${esc(e.podcast)} · ${e.durationSec/60} 分钟</small></span></button>${play(e)}</div>`
+      }).join('')
+      return `<section class="station" style="--touch:${Math.max(86,Math.ceil(72/SIZE_SCALES[m.sizeLevel]))}px">${body}</section>`
+    },
+    bindEvents(root,ctx) {
+      const view=root.firstElementChild
+      view.style.cssText=`--dx:${dx}px;--dy:${dy}px`
+      sync(root,ctx)
+      root.onclick=({target})=>{
+        const b=target.closest('button')
+        if(!b)return
+        if(b.hasAttribute('data-play')) {
+          const e=shows[+b.dataset.play]
+          if(ctx.model.nowPlaying.id===e.id)ctx.setPlaying(!ctx.model.playing)
+          else ctx.setNowPlaying(e)
+          return
+        }
+        if(b.hasAttribute('data-retry')) { ctx.model.pageState='normal';detail=null;dx=0;dy=12 }
+        else { detail=shows[b.dataset.detail]||null;dx=detail?32:-16;dy=0 }
+        ctx.rerender({animate:true})
+      }
+    }
+  })
+  const panel=document.querySelector('.xyz-fp-right')
+  panel.classList.add('xyz-scrollbar')
+  panel.innerHTML='<div class="panes">'+['简介','文字稿','播放列表'].map((l,i)=>`<button data-pane="${i}" data-touch="pane">${l}</button>`).join('')+'</div><div></div>'
+  function changePane(i) {
+    for(const b of panel.querySelectorAll('button'))b.setAttribute('aria-selected',+b.dataset.pane===i)
+    const copy=['<strong>本期简介</strong><p>城市的清晨，从一段录音开始。我们把麦克风交给沿途遇见的人。</p>00:00　启程<p>07:00　远方来信</p>20:30　声音日记',
+      '<p>录音机按下的第一秒，周围突然安静下来。</p><strong>再仔细听，就能听见风穿过车窗。</strong><p>前面就是这一趟的第一站。</p>',
+      shows.slice(1,4).map(e=>'<p>'+esc(e.title)+'</p>').join('')]
+    panel.lastElementChild.innerHTML='<div class="sheet">'+copy[i]+'</div>'
+    panel.scrollTop=0
+  }
+  panel.onclick=e=>{if(e.target.hasAttribute('data-pane'))changePane(+e.target.dataset.pane)}
+  changePane(0)
+</script>
+</html>

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>动效对照 · 小宇宙车机版</title>
+<style>
+  :root { color-scheme:light dark; font:15px/1.5 system-ui,sans-serif; --ink:var(--foreground,CanvasText);--blue:#118bc0;--rule:color-mix(in srgb,var(--ink) 15%,transparent) }
+  * { box-sizing:border-box }
+  body { margin:0 auto;max-width:1500px;color:var(--ink) }
+  .controls, .actions, header {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+  button {font:inherit;font-size:14px;min-height:38px;padding:6px 12px;background:transparent;color:inherit;border:1px solid var(--rule);border-radius:12px;cursor:pointer}
+  [aria-pressed=true], #replay {color:white;background:#117ea9;border-color:#117ea9}
+  .controls {margin:8px 0 12px}
+  .actions {margin:12px 0}
+  output {min-width:60px;text-align:right;font-variant-numeric:tabular-nums}
+  input {min-width:76px;flex:1;accent-color:var(--blue);cursor:ew-resize}
+  header {justify-content:space-between;padding:8px 0;font-size:14px}
+  header b {font-size:16px}
+  .new b {color:var(--blue)}
+  #pair {display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .screen {aspect-ratio:32/15;position:relative;overflow:hidden;border-radius:10px;outline:1px solid var(--rule);background:white}
+  .screen div,.screen img {display:block;width:100%;height:100%;position:absolute;inset:0}
+  .screen img {user-select:none;pointer-events:none}
+  .screen img[hidden]{display:none}
+  .screen .mask {background:white;overflow:hidden}
+  .progress {height:4px;background:var(--rule);margin-top:8px;border-radius:4px}
+  .progress div {transform-origin:left;height:100%;background:#8c949e;border-radius:inherit}
+  .new .progress div {background:var(--blue)}
+  p {margin:9px 0;font-size:14px}
+  small {display:block;opacity:.74;line-height:1.6}
+  a {color:var(--blue)}
+  @media(max-width:620px){#pair{grid-template-columns:1fr;gap:4px}button{font-size:13px;padding:5px 8px}}
+</style>
+<main>
+<nav class="controls" aria-label="对照场景"></nav>
+<p id="why"></p>
+<div id="pair"></div>
+<div class="actions">
+  <button id="replay">同步重播</button>
+  <button id="speed" aria-pressed="false">原速</button>
+  <input aria-label="动画时间" type="range" min="0" step="1" value="120">
+  <output></output>
+</div>
+<small>两边均为现有 Compose 组件的合成样例截图，按转场参数模拟。拖动到末尾可核对相同的落点。时长是动画设定值，实际掉帧需在设备上测量。</small>
+<p><a href="sandbox.html">多尺寸与热区检查页（示意布局）</a></p>
+<div hidden id="assets">
+  <img id="updates" src="frames/updatesLight.png" alt="">
+  <img id="recommend" src="frames/recommendLight.png" alt="">
+  <img id="notes" src="frames/playerNotes.png" alt="">
+  <img id="transcript" src="frames/playerTranscript.png" alt="">
+  <img id="queue" src="frames/queueLight.png" alt="">
+</div>
+</main>
+<script>
+const $=s=>document.querySelector(s), old='cubic-bezier(.4,0,.2,1)', quick='cubic-bezier(.2,0,0,1)', gentle='cubic-bezier(.35,0,.35,1)'
+const scenes=[
+  ['展开播放页','updates','notes','点底部播放条。缩短上滑距离，播放键更早在驾驶位一侧停稳。','整屏上滑','上滑屏高的 12%',420,300],
+  ['收起播放页','notes','updates','点左上角收起。播放页小幅下移并淡出，露出原来的列表。','整屏下滑','下移屏高的 12%',360,220],
+  ['切换栏目','updates','recommend','订阅 → 推荐，保留 360ms。侧栏和播放条保持原位，内容只沿栏目方向轻移。','移动内容高度的 10%','移动 12dp',360,360],
+  ['进入二级页','updates','queue','打开播放列表，左右均为 360ms。右侧减少横向扫动，保留起步、减速和停稳过程。','滑入内容宽度的 ⅓','滑入 32dp',360,360],
+  ['切换面板','notes','transcript','简介 → 文字稿，保留 320ms。左边播放控件保持原位，右侧文字淡入时不再缩放。','从 97% 放大','上移 10dp',320,320]
+]
+const range=$('input'), speed=$('#speed'), replay=$('#replay')
+let idx=0, frame, animations=[],slow=false
+function render(t){
+  range.value=Math.round(t)
+  $('output').textContent=range.value+' ms'
+  for(const a of animations)a.currentTime=t
+  document.querySelectorAll('.progress div').forEach((bar,n)=>{
+    const progress=Math.min(1,t/scenes[idx][6+n])
+    bar.style.transform='scaleX('+progress+')'
+    bar.parentElement.previousElementSibling.lastElementChild.hidden=progress<1
+  })
+}
+function stop(){cancelAnimationFrame(frame);frame=null;replay.textContent='同步重播'}
+function run(start=0){
+  stop()
+  const origin=performance.now()
+  function tick(now){
+    const t=Math.min(+range.max,start+Math.max(0,now-origin)*(slow ? .25 : 1))
+    render(t)
+    if(t<+range.max)frame=requestAnimationFrame(tick)
+    else stop()
+  }
+  replay.textContent='暂停'
+  frame=requestAnimationFrame(tick)
+}
+function setup(i,play){
+  stop();idx=i
+  const [,from,to,desc,...info]=scenes[i]
+  $('#why').textContent=desc
+  range.max=info[2]
+  document.querySelectorAll('nav button').forEach((b,k)=>b.setAttribute('aria-pressed',k===i))
+  animations.forEach(a=>a.cancel());animations=[]
+  $('#pair').replaceChildren()
+  for(let n=0;n<2;n++){
+    const duration=info[n+2], easing=n?(i<2?quick:gentle):old
+    const box=document.createElement('section')
+    box.className=n?'new':'old'
+    box.innerHTML='<header><b>'+(n?'调整后':'原版')+'</b><span>'+info[n]+' · '+duration+' ms</span></header><div class="screen"></div><div class="progress"><div></div></div>'
+    $('#pair').append(box)
+    const screen=box.querySelector('.screen')
+    function layer(id,parent=screen){
+      const el=$('#'+id).cloneNode()
+      el.removeAttribute('id');parent.append(el)
+      return el
+    }
+    function tween(el,prop,a,b,ms,ease=easing){
+      const effect=el.animate([{[prop]:a},{[prop]:b}],{duration:ms,easing:ease,fill:'both'})
+      effect.pause(); animations.push(effect)
+    }
+    if(i<2){
+      layer('updates')
+      const overlay=layer('notes')
+      const offset='translateY('+(n?12:100)+'%)'
+      tween(overlay,'transform',i? 'none':offset,i?offset:'none',duration)
+      tween(overlay,'opacity',i?1:0,i?0:1,n?(i?180:220):300)
+    }else{
+      layer(from)
+      const chrome=layer(to)
+      tween(chrome,'opacity',0,1,250,old)
+      const mask=document.createElement('div');mask.className='mask'
+      mask.style.clipPath=i===4?'inset(2.9% 2.5% 2.9% 49.4% round 2%)':'inset(2% 1.875% 18.67% 9.375%)'
+      if(i===4)mask.style.background='#2b1713'
+      screen.append(mask)
+      const outgoing=layer(from,mask),incoming=layer(to,mask)
+      const x=i===3
+      if(i===4){
+        incoming.style.transformOrigin='73.5% 50%'
+        tween(incoming,'transform',n?'translateY(1.667%)':'scale(.97)','none',duration)
+      }else{
+        const slide=d=>'translate'+(x?'X':'Y')+'('+d+'%)'
+        tween(incoming,'transform',slide(n?(x?2:-1.6):(x?29.58:-7.93)),'none',duration)
+        tween(outgoing,'transform','none',slide(n?(x?-1:.8):(x?-11.1:5.67)),duration)
+      }
+      tween(incoming,'opacity',0,1,i===4?320:300)
+      tween(outgoing,'opacity',1,0,i===3?300:n?220:180)
+    }
+    layer(to)
+  }
+  render(120);if(play)run()
+}
+scenes.forEach(([name],i)=>{
+  const button=document.createElement('button')
+  button.textContent=name;button.onclick=()=>setup(i,true);$('nav').append(button)
+})
+range.oninput=()=>{stop();render(+range.value)}
+replay.onclick=()=>frame?stop():run()
+speed.onclick=()=>{slow=!slow;speed.setAttribute('aria-pressed',slow);speed.textContent=slow?'¼ 速':'原速';run()}
+setup(3,false)
+</script>
+</html>
