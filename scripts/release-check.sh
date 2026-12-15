@@ -58,7 +58,7 @@ if [ -n "$prev_tag" ]; then
       if [ -n "$(git diff --name-only "${prev_tag}"..HEAD -- "$doc" 2>/dev/null || true)" ]; then
         echo "  [已更新] $doc"
       else
-        echo "  [未改动] $doc（请确认是否无需同步）"
+        echo "  [未改动] ${doc}（请确认是否无需同步）"
       fi
     done
   fi
