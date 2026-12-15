@@ -1,12 +1,21 @@
 package com.ryan.xyzcar
 
 import com.ryan.xyzcar.data.AuthTokens
+import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.api.ApiException
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -18,8 +27,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
-import java.io.IOException
-import java.util.concurrent.atomic.AtomicInteger
 
 class AuthFlowTest {
     private class MemTokens : AuthTokens {
@@ -171,7 +178,7 @@ class AuthFlowTest {
     @Test fun syncProgressAndPlayedHistoryPayloads() = runBlocking {
         val t = MemTokens().apply { accessToken = "new-access" }
         val a = api(t)
-        a.updateProgress(listOf(com.ryan.xyzcar.data.PendingProgress("e42", "p9", 615, "2026-12-07T05:00:00.000Z")))
+        a.updateProgress(listOf(PendingProgress("e42", "p9", 615, "2026-12-07T05:00:00.000Z")))
         a.markEpisodePlayed("e42")
         val progBody = recordedBodies["/v1/playback-progress/update"].orEmpty()
         assertTrue(progBody.contains("\"eid\":\"e42\""))
@@ -185,11 +192,59 @@ class AuthFlowTest {
     @Test fun categoryEpisodesSupportsPagination() = runBlocking {
         val t = MemTokens().apply { accessToken = "new-access" }
         val a = api(t)
-        val page = a.categoryEpisodes("cat1", "ALL", kotlinx.serialization.json.JsonPrimitive(10))
+        val page = a.categoryEpisodes("cat1", "ALL", JsonPrimitive(10))
         assertEquals(listOf("e1"), page.items.map { it.eid })
         assertEquals("10", page.loadMoreKey?.toString())
         val reqBody = recordedBodies["/v1/category/podcast/list-by-tab"].orEmpty()
         assertTrue(reqBody.contains("\"loadMoreKey\":10"))
         assertTrue(reqBody.contains("\"tab\":\"ALL\""))
+    }
+
+    @Test fun qrStatusAndFailureCodesHaveDistinctOutcomes() = runBlocking {
+        val session = MemTokens()
+        val a = api(session)
+        for (status in listOf("WAITTING", "WAITING", "SCANNED", "CONFIRMED", "USED")) {
+            qrResponses.add(MockResponse().setBody("""{"status":"$status"}"""))
+            val expected = when (status) {
+                "WAITTING", "WAITING" -> XyzApi.QrState.WAITING
+                "SCANNED" -> XyzApi.QrState.SCANNED
+                else -> XyzApi.QrState.CONFIRMED
+            }
+            assertEquals(expected, a.pollLoginQr("sample"))
+        }
+        for (http in listOf(400, 401, 429, 503)) for (code in 20..22) for (toast in listOf("无效二维码", "请重试")) {
+            qrResponses.add(MockResponse().setResponseCode(http).setBody("""{"code":$code,"toast":"$toast"}"""))
+            val result = runCatching { a.pollLoginQr("sample") }
+            if ((http == 401 && code == 21) || (http == 400 && toast == "无效二维码")) {
+                assertEquals(XyzApi.QrState.EXPIRED, result.getOrThrow())
+            } else assertTrue(result.exceptionOrNull() is ApiException)
+            assertTrue(session.isLoggedIn)
+        }
+        assertEquals(0, refreshCalls.get())
+    }
+
+    @Test fun progressBatchesPreserveEveryEpisodeTimestampAndOrder() = runBlocking {
+        val a = api(MemTokens())
+        for (size in listOf(0, 1, 2, 9, 49, 50)) {
+            val batch = List(size) { i ->
+                PendingProgress("e$i", "p${i % 3}", i * 257, java.time.Instant.ofEpochSecond(i.toLong()).toString())
+            }
+            val before = server.requestCount
+            a.updateProgress(batch)
+            a.markEpisodePlayed(batch.lastOrNull()?.eid.orEmpty())
+            assertEquals(if (size == 0) 0 else 2, server.requestCount - before)
+            if (size == 0) continue
+            val body = Json.parseToJsonElement(recordedBodies.getValue("/v1/playback-progress/update"))
+            val expected = JsonArray(batch.map { item ->
+                buildJsonObject {
+                    put("eid", item.eid)
+                    put("pid", item.pid)
+                    put("progress", item.progressSec)
+                    put("playedAt", item.playedAt)
+                }
+            })
+            assertEquals(expected, body.jsonObject["data"])
+            assertEquals("""{"eid":"${batch.last().eid}"}""", recordedBodies["/v1/episode-played/create"])
+        }
     }
 }

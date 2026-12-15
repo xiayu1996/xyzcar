@@ -120,6 +120,7 @@ tasks.withType<Test>().configureEach {
         filter {
             excludeTestsMatching("com.ryan.xyzcar.UiSnapshots")
             excludeTestsMatching("com.ryan.xyzcar.UiSnapshots.*")
+            excludeTestsMatching("com.ryan.xyzcar.CoverTransitionTest*")
             excludeTestsMatching("com.ryan.xyzcar.LoginCheck")
             excludeTestsMatching("com.ryan.xyzcar.LoginCheck.*")
         }

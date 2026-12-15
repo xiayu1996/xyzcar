@@ -31,6 +31,12 @@ for f in docs/testlab/*.json .claude/settings.json; do
   python3 -m json.tool "$f" >/dev/null || err "JSON 语法错误：$f"
 done
 
+# 2b. 回归 44b277c，旧车机需要 API 24 和兼容签名，最终签名仍以打包结果为准
+for setting in 'minSdk = 24' 'isCoreLibraryDesugaringEnabled = true' 'enableV1Signing = true' 'enableV2Signing = true'; do
+  grep -Eq "^[[:space:]]*${setting// /[[:space:]]*}[[:space:]]*(//.*)?$" app/build.gradle.kts \
+    || err "车机兼容配置缺失：$setting"
+done
+
 # 3. 截图目录与 docs/screenshots/index.html 双向对账
 python3 - <<'PY' || errors=$((errors + 1))
 import os, re, sys
