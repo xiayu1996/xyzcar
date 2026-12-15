@@ -1023,3 +1023,33 @@
 - [x] `car-kit.css`：主内容区 `.xyz-content-scaler`、侧栏 `.xyz-rail` 与 `.xyz-scroll` 默认保留滚动能力但隐藏原生滚动条（`scrollbar-width: none` + `::-webkit-scrollbar { display: none }`），同时移除多余的 `padding-right: 10px`；抽离 `.xyz-scrollbar` 专供显式需要可见滚动条的局部卡片按需使用。
 - [x] `car-kit.css` & `demo.html`：进场动画改为轻微向下归位（`translateY(-6px) → 0`），不再把末行向下推离容器底边撑大 `scrollHeight`。
 - [x] `README.md` 补充滚动条一致性约定；Chrome 实测 1/2 分屏切「全部」全程滚动条宽度为 `0`、`scrollHeightDelta = 0`；`./scripts/check-code.sh` 与 `git diff --check` 通过。
+
+
+## 2026-12-14 记录 066 · 播放流畅度优化、转场微调与不变量/属性回归验证（分支 `feat/motion-performance`）
+
+起因：
+- 按 `.claude/rules/feature-workflow.md` 在独立分支 `feat/motion-performance` 推进播放/渲染减负、动效优化、代码去重精简，以及历史修复的属性测试化与不变量论证。
+
+本次改动：
+- [x] **渲染与热路径减负**：
+  - `MainLayout.kt` 将 `vm.player.state` 收集读取下沉到迷你播放条与全屏播放页内，每 500ms 进度刷新不再重组导航壳。
+  - `PlayerPanel.kt` & `ShownotesView.kt`：`AmbientBackdrop` 改用 `drawWithCache` 缓存径向渐变并在绘制阶段平移画布；`PlayFab` 与 `MiniWaveBars` 延迟动画值读取到绘制/图形层；`SeekBar` 缓存渐变笔刷与章节刻度；`ShownotesView` 合并双次解析、避免 `AndroidView` 重复设文本，并将章节进度隔离到当前激活行（`State<Long>` + `derivedStateOf`）。
+  - `PlaybackService.kt` / `PlayerConnection.kt` 新增 `EpisodeReader` 缓存上次单集 JSON 反序列化；`ShownotesParser.kt` 统一 `activeIndex`（≤32 条顺扫、长表二分）；`PlaybackSync.kt` 的 `pickLatest` 改为单遍扫描。
+- [x] **动效调整与同画面对照原型（`docs/specs/motion-performance/`）**：
+  - 保留全屏播放页底部 12% 短距展开/收起（300ms / 220ms，`CubicBezierEasing(0.2f, 0f, 0f, 1f)`）。
+  - 采纳用户反馈，栏目（360ms）、二级页（360ms）、播放面板（320ms）与导航高亮（250ms）恢复原始时长，仅收短多余位移并改用柔和曲线 `(0.35f, 0f, 0.35f, 1f)`。
+- [x] **属性测试、不变量证明与 7 项边界缺陷修复**：
+  - 新增 `RegressionPropertiesTest.kt`、`EpisodeReaderTest.kt`、`CoverTransitionTest.kt`，扩充 `AuthFlowTest.kt` 与 `scripts/check-code.sh` Android 7 兼容配置检查，整理反例与证明义务到 `docs/specs/motion-performance/invariants.md`。
+  - 修复：在途进度上报成功清空整队丢新拖动（`LocalStore.updatePending` + `PlaybackSync.acknowledge`）、章节时间负值/超大值边界越界、RSS 图片空白高优先级属性遮蔽可用 `src`、`PagedHolder.refreshSilent` 新页自身未去重、远端负进度产生负数 seek、`XYZ_LINK` 外站路径误命中、发现页分屏变宽后页码沿用旧 `pages`。
+- [x] **代码精简**：合并播放器横竖屏面板分发、`DockButton` 壳与双份 `ShownotesView` 排版，清理无调用死代码；主源码从 11,130 行净减至 10,991 行（不删功能、不压行）。
+- [x] **验证结果**：
+  - `docs/specs/motion-performance/measure.sh`：稳态 30fps 播放 1 秒（32 次绘制）`AmbientBackdrop`/`PlayFab`/`MiniWaveBars` 重组均为 `31 → 1`，背景渐变重建 `32 → 1`；加 4 次 500ms 进度更新 `ChapterList` 重组 `5 → 1`；`EpisodeReader` 同集轮询提速 `60.9×–82.3×`，`currentChapter` 在 4096/16384 条提速 `13.8× / 41.5×`。
+  - 本地门禁：`./scripts/check-code.sh`（0 警告）、`git diff --check`、91 项纯单测、`verifyPaparazziDebug`（29 张截图 + `CoverTransitionTest`）、`lintDebug`、`compileReleaseKotlin`、`assembleDebug` 全部通过。
+  - 云端 Test Lab（`.testlab/20261214-174559`，`matrix-2j1essuux7yii`）：`MediumTablet.arm` API 32 横屏（41 张截图）与竖屏（60 张截图）均 `Passed`，日志 0 崩溃 0 ANR；尚未 commit / push，待用户确认。
+
+
+## 2026-12-15 记录 067 · 发布 v0.1.5（versionCode 13）
+
+- [x] `app/build.gradle.kts` 递增 `versionCode` `12 → 13`、`versionName` `0.1.4 → 0.1.5`。
+- [x] 同步 `CHANGELOG.md`（新增 `## v0.1.5` 中文更新说明）、`docs/PRD.md` 及对应版本号的 Paparazzi 界面截图。
+- [x] 全套发版门禁 `./scripts/release-check.sh v0.1.5` 通过后合并至 `main` 并推送 `main` 与 `v0.1.5` 标签触发 CI 发布。
