@@ -1,0 +1,1130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>xyzcar · 4 Tab 导航与界面精简原型 (nav-streamline)</title>
+  <link rel="stylesheet" href="../_kit/car-kit.css" />
+  <style>
+    /* 页面级布局：让顶部工具栏固定，下方列表区独立滚动（对齐 Compose Column + LazyGrid） */
+    .ns-page {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      min-height: 100%;
+      position: relative;
+    }
+
+    /* 单行顶栏（替代原 ScreenHeader 84dp + 筛选行 80dp = 164dp，直接省去 >=84dp） */
+    .ns-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 72px;
+      padding-bottom: 10px;
+      flex-shrink: 0;
+    }
+
+    .ns-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ns-bar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .ns-vdiv {
+      width: 1px;
+      height: 28px;
+      background: var(--border);
+      margin: 0 2px;
+      flex-shrink: 0;
+    }
+
+    /* 严格对齐 Components.kt Chip：72dp 最小触控高、胶囊圆角、accentFill 高亮 */
+    .ns-chip {
+      min-height: 72px;
+      padding: 0 22px;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid transparent;
+      background: var(--fill);
+      color: var(--sub);
+      font-size: 21px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-chip:active {
+      transform: scale(0.95);
+    }
+
+    .ns-chip.is-active {
+      background: var(--accent-fill);
+      color: var(--accent-text);
+      border-color: var(--accent-border);
+      font-weight: 700;
+    }
+
+    .ns-chip.is-outline {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .ns-chip.is-outline.is-active {
+      background: var(--accent-fill);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+
+    .ns-chip-count {
+      font-size: 16px;
+      font-weight: 700;
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: rgba(128, 134, 148, 0.16);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ns-chip.is-active .ns-chip-count {
+      background: rgba(46, 155, 207, 0.18);
+      color: var(--accent-text);
+    }
+
+    .ns-icon-btn {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      overflow: hidden;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-icon-btn:hover {
+      background: var(--fill);
+    }
+
+    .ns-icon-btn:active {
+      transform: scale(0.92);
+    }
+
+    .ns-icon-btn.is-filled {
+      background: var(--fill);
+    }
+
+    /* 改版前对照组（双通栏示意） */
+    .ns-legacy-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 84px;
+      padding-bottom: 8px;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .ns-legacy-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--peach-bg);
+      color: var(--peach-fg);
+      border: 1px solid var(--peach-border);
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    /* 窄屏筛选单选面板（大触控浮层，零横滑） */
+    .ns-sheet-backdrop {
+      position: sticky;
+      top: 0;
+      z-index: 25;
+      margin-bottom: 12px;
+      background: var(--card);
+      border: 1px solid var(--accent-border);
+      border-radius: 22px;
+      padding: 14px;
+      box-shadow: var(--shadow);
+      animation: xyz-view-in 200ms var(--motion-ease) both;
+    }
+
+    .ns-sheet-title {
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--sub);
+      margin: 0 0 10px 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .ns-sheet-opts {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+
+    .ns-sheet-opt {
+      min-height: 72px;
+      padding: 12px 18px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      background: var(--fill);
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-sheet-opt:active {
+      transform: scale(0.97);
+    }
+
+    .ns-sheet-opt.is-active {
+      background: var(--accent-fill);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+
+    .ns-sheet-opt-name {
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .ns-sheet-opt-desc {
+      font-size: 16px;
+      color: var(--sub);
+    }
+
+    .ns-sheet-opt.is-active .ns-sheet-opt-desc {
+      color: var(--accent-text);
+      opacity: 0.85;
+    }
+
+    /* 单集网格（对齐 SubscriptionsScreen GridCells.Adaptive(560.dp)） */
+    .ns-ep-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(520px, 1fr));
+      gap: 6px 26px;
+      padding-bottom: 24px;
+    }
+
+    .ns-ep-grid.is-single {
+      grid-template-columns: 1fr;
+    }
+
+    .ns-ep-row {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 12px 8px;
+      border-bottom: 1px solid var(--line);
+      cursor: pointer;
+      border-radius: 14px;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-ep-row:hover {
+      background: var(--fill);
+    }
+
+    .ns-cover {
+      width: 92px;
+      height: 92px;
+      border-radius: 14px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 28px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .ns-ep-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ns-ep-title {
+      font-size: 22px;
+      line-height: 30px;
+      font-weight: 600;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .ns-ep-row.is-playing .ns-ep-title {
+      color: var(--accent-text);
+    }
+
+    .ns-ep-meta {
+      margin-top: 6px;
+      font-size: 18px;
+      line-height: 24px;
+      color: var(--sub);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .ns-tag {
+      font-size: 15px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--accent-fill);
+      color: var(--accent-text);
+    }
+
+    .ns-tag.is-peach {
+      background: var(--peach-bg);
+      color: var(--peach-fg);
+    }
+
+    .ns-play-btn {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--fill);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      font-size: 22px;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-play-btn:active {
+      transform: scale(0.92);
+    }
+
+    .ns-play-btn.is-playing {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+    }
+
+    /* 节目封面网格（对齐 SubsShowsScreen 180dp 网格） */
+    .ns-show-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      gap: 18px;
+      padding-bottom: 24px;
+    }
+
+    .ns-show-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 14px;
+      cursor: pointer;
+      text-align: left;
+      color: inherit;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-show-card:active {
+      transform: scale(0.96);
+    }
+
+    .ns-show-cover {
+      width: 100%;
+      aspect-ratio: 1;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 44px;
+      font-weight: 800;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .ns-star-pill {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.55);
+      color: #ffd54f;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .ns-show-name {
+      font-size: 21px;
+      line-height: 27px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ns-show-sub {
+      font-size: 17px;
+      color: var(--sub);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* 发现页：榜单三栏 & 分类网格 */
+    .ns-sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 14px 0 10px;
+    }
+
+    .ns-sec-title {
+      font-size: 26px;
+      font-weight: 800;
+      color: var(--accent-text);
+      margin: 0;
+    }
+
+    .ns-cat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .ns-cat-pill {
+      min-height: 72px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      background: var(--fill);
+      color: var(--text);
+      font-size: 20px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: var(--theme-trans), transform 140ms var(--motion-ease);
+    }
+
+    .ns-cat-pill.is-active {
+      background: var(--accent-fill);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+      font-weight: 700;
+    }
+
+    /* 搜索页首行直达输入框（去掉 84dp 大标题） */
+    .ns-search-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 14px;
+    }
+
+    .ns-search-box {
+      flex: 1;
+      min-height: 72px;
+      border-radius: 20px;
+      background: var(--fill);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      padding: 0 18px;
+      gap: 12px;
+    }
+
+    .ns-search-input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 22px;
+      outline: none;
+      min-width: 0;
+    }
+
+    .ns-search-input::placeholder {
+      color: var(--sub);
+    }
+
+    /* 我的页双栏卡片 */
+    .ns-me-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 16px;
+      padding-bottom: 24px;
+    }
+
+    .ns-me-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .ns-me-row {
+      min-height: 72px;
+      padding: 0 18px;
+      border-radius: 16px;
+      background: var(--fill);
+      border: 1px solid transparent;
+      color: var(--text);
+      font-size: 21px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+
+    .ns-sub-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 76px;
+      padding-bottom: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script src="../_kit/car-kit.js"></script>
+  <script>
+    (function () {
+      // 4 Tab 一级导航（更新与订阅合一，发现与推荐合一）
+      var TABS_4 = [
+        {
+          key: 'subscriptions',
+          label: '订阅',
+          svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="7" width="16" height="13" rx="2.5"/><path d="M7 4h10"/><polygon points="10,11 15.5,13.5 10,16" fill="currentColor" stroke="none"/></svg>',
+        },
+        {
+          key: 'discover',
+          label: '发现',
+          svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polygon points="15.5,8.5 13.4,13.4 8.5,15.5 10.6,10.6" fill="currentColor" stroke="none"/></svg>',
+        },
+        {
+          key: 'search',
+          label: '搜索',
+          svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5" stroke-linecap="round"/></svg>',
+        },
+        {
+          key: 'me',
+          label: '我的',
+          svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.5-3.3 4.1-5 7-5s5.5 1.7 7 5" stroke-linecap="round"/></svg>',
+        },
+      ];
+
+      // 脱敏合成数据
+      var SHOWS = [
+        { pid: 'p1', title: '公路电台样本', badge: '公', color: '#2E9BCF', star: true, updated: '2 小时前更新', count: 148 },
+        { pid: 'p2', title: '技术漫谈室', badge: '技', color: '#4B48B8', star: true, updated: '昨天更新', count: 96 },
+        { pid: 'p3', title: '城市声音笔记', badge: '城', color: '#B4501A', star: false, updated: '2 天前更新', count: 64 },
+        { pid: 'p4', title: '晚风故事集', badge: '风', color: '#2E7D32', star: false, updated: '3 天前更新', count: 210 },
+        { pid: 'p5', title: '科学通勤课', badge: '科', color: '#00838F', star: false, updated: '4 天前更新', count: 82 },
+        { pid: 'p6', title: '设计观察局', badge: '设', color: '#6A1B9A', star: false, updated: '5 天前更新', count: 55 },
+        { pid: 'p7', title: '商业解码站', badge: '商', color: '#C62828', star: false, updated: '6 天前更新', count: 120 },
+        { pid: 'p8', title: '极简音乐志', badge: '乐', color: '#37474F', star: false, updated: '1 周前更新', count: 41 },
+      ];
+
+      var EPISODES = [
+        { id: 'e1', pid: 'p1', title: 'Vol.148 车机屏幕为什么不是大号手机：从视线停留时间谈起', podcast: '公路电台样本', badge: '公', accent: '#2E9BCF', accentDark: '#102636', durationSec: 3420, progressSec: 1245, status: 'listening', time: '2 小时前', subscribed: true },
+        { id: 'e2', pid: 'p2', title: 'EP.96 本地离线优先与多端状态同步的工程取舍', podcast: '技术漫谈室', badge: '技', accent: '#4B48B8', accentDark: '#191738', durationSec: 4100, progressSec: 0, status: 'unread', time: '5 小时前', subscribed: true },
+        { id: 'e3', pid: 'p3', title: '第 64 期 清晨高架与隧道里的环境声录音实录', podcast: '城市声音笔记', badge: '城', accent: '#B4501A', accentDark: '#361A0C', durationSec: 2580, progressSec: 890, status: 'listening', time: '昨天', subscribed: true },
+        { id: 'e4', pid: 'p5', title: '为什么电动车的高速续航和风阻系数是非线性关系', podcast: '科学通勤课', badge: '科', accent: '#00838F', accentDark: '#0A2B30', durationSec: 2160, progressSec: 0, status: 'unread', time: '昨天', subscribed: true },
+        { id: 'e5', pid: 'p4', title: '雨夜服务区：三位长途司机的音频陪伴清单', podcast: '晚风故事集', badge: '风', accent: '#2E7D32', accentDark: '#102A14', durationSec: 2940, progressSec: 2940, status: 'done', time: '2 天前', subscribed: true },
+        { id: 'e6', pid: 'p6', title: '车载 HMI 字体大小、视距与分屏布局的实战笔记（含超长标题折行边界测试样本）', podcast: '设计观察局', badge: '设', accent: '#6A1B9A', accentDark: '#260E38', durationSec: 3720, progressSec: 0, status: 'unread', time: '3 天前', subscribed: true },
+        { id: 'e7', pid: 'p9', title: '【未订阅·跨端续听】从手机切到车机：一次未听完的科幻专题对谈', podcast: '星空漫游（未订阅）', badge: '星', accent: '#AD1457', accentDark: '#360B20', durationSec: 3600, progressSec: 1920, status: 'listening', time: '手机端 30 分钟前', subscribed: false },
+      ];
+
+      var DISCOVER_REC = [
+        { id: 'r1', title: '为什么好听的播客前 90 秒往往决定听众留存', podcast: '音频研究所', badge: '音', accent: '#00695C', accentDark: '#0A2924', durationSec: 2820, progressSec: 0, time: '为你推荐 · 47 分钟' },
+        { id: 'r2', title: '新能源补能网络演进：超充站选址背后的电网逻辑', podcast: '能源观察员', badge: '能', accent: '#1565C0', accentDark: '#0D2442', durationSec: 3300, progressSec: 0, time: '为你推荐 · 55 分钟' },
+        { id: 'r3', title: '声音设计中的减法：如何让听众长时间收听不疲劳', podcast: '声学实验室', badge: '声', accent: '#6D4C41', accentDark: '#291D19', durationSec: 2460, progressSec: 0, time: '为你推荐 · 41 分钟' },
+        { id: 'r4', title: '周末短途自驾路线规划与车载歌单搭配指南', podcast: '周末出发吧', badge: '周', accent: '#E65100', accentDark: '#381805', durationSec: 2100, progressSec: 0, time: '为你推荐 · 35 分钟' },
+      ];
+
+      var CATEGORIES = ['科技', '商业', '人文', '播客', '科学', '历史', '设计', '汽车', '音乐', '影视', '职场', '生活'];
+
+      var ui = {
+        subsView: 'feed',         // 'feed' | 'shows'
+        subsFilter: 'todo',       // 'todo' | 'all'
+        subsFilterOpen: false,    // 极窄屏筛选浮层
+        openShowPid: null,        // 二级节目详情下钻
+        discoverMode: 'rec',      // 'rec' | 'charts' | 'cat'
+        chartTab: 'hot',          // 'hot' | 'sharp' | 'new'
+        selectedCat: '科技',
+        catSort: 'recommend',     // 'recommend' | 'hot' | 'all'
+        catDrawerOpen: false,
+        searchQuery: '',
+        searchTab: 'all',
+      };
+
+      var iconRefresh = '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+      var iconShows = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+      var iconBack = '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
+      var iconSearch = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5" stroke-linecap="round"/></svg>';
+
+      function filterLabel(key) {
+        return key === 'todo' ? '未听 + 在听' : '全部';
+      }
+
+      function renderEpisodeRow(ep, ctx) {
+        var isCur = ctx.model.nowPlaying && ctx.model.nowPlaying.id === ep.id;
+        var isPlaying = isCur && ctx.model.playing;
+        var progText = '';
+        if (ep.status === 'listening' && ep.progressSec > 0) {
+          var leftMin = Math.max(1, Math.round((ep.durationSec - ep.progressSec) / 60));
+          progText = '<span class="ns-tag">剩 ' + leftMin + ' 分钟</span>';
+        } else if (ep.status === 'done') {
+          progText = '<span class="ns-tag is-peach">已听完</span>';
+        }
+        return (
+          '<div class="ns-ep-row' + (isCur ? ' is-playing' : '') + '" data-ep-open="' + ep.id + '">' +
+            '<div class="ns-cover" style="background:' + ep.accent + '">' + XyzCarKit.esc(ep.badge) + '</div>' +
+            '<div class="ns-ep-info">' +
+              '<div class="ns-ep-title">' + XyzCarKit.esc(ep.title) + '</div>' +
+              '<div class="ns-ep-meta">' +
+                '<span>' + XyzCarKit.esc(ep.podcast) + '</span>' +
+                '<span>·</span>' +
+                '<span>' + XyzCarKit.esc(ep.time) + '</span>' +
+                progText +
+              '</div>' +
+            '</div>' +
+            '<button class="ns-play-btn' + (isPlaying ? ' is-playing' : '') + '" data-ep-play="' + ep.id + '" data-touch="ep-play-' + ep.id + '" title="播放 / 暂停">' +
+              (isPlaying ? '❚❚' : '▶') +
+            '</button>' +
+          '</div>'
+        );
+      }
+
+      function renderStateFallback(ctx) {
+        var st = ctx.model.pageState;
+        if (st === 'loading') {
+          return (
+            '<div class="ns-ep-grid">' +
+              [1, 2, 3, 4].map(function () {
+                return '<div style="display:flex;gap:16px;padding:14px 4px;align-items:center"><div class="xyz-skeleton" style="width:92px;height:92px;flex-shrink:0"></div><div style="flex:1"><div class="xyz-skeleton" style="height:26px;width:85%;margin-bottom:10px"></div><div class="xyz-skeleton" style="height:20px;width:55%"></div></div></div>';
+              }).join('') +
+            '</div>'
+          );
+        }
+        if (st === 'empty') {
+          return (
+            '<div class="xyz-empty">' +
+              '<div class="xyz-title-lg" style="color:var(--text)">暂时没有待听更新</div>' +
+              '<div class="xyz-body-md">已订阅节目的最新单集都已听完，可以切到「节目」回顾往期，或去「发现」逛逛。</div>' +
+              '<button class="xyz-btn is-accent-soft" data-go-discover="1" data-touch="empty-discover">去发现页看看</button>' +
+            '</div>'
+          );
+        }
+        if (st === 'error') {
+          return (
+            '<div class="xyz-empty">' +
+              '<div class="xyz-title-lg" style="color:var(--error)">网络连接不太稳定</div>' +
+              '<div class="xyz-body-md">拉取最新订阅失败，可点击下方按钮重试或切换到已缓存的订阅节目。</div>' +
+              '<button class="xyz-btn is-primary" data-retry="1" data-touch="err-retry">重新加载</button>' +
+            '</div>'
+          );
+        }
+        return null;
+      }
+
+      function renderSubscriptions(ctx) {
+        var m = ctx.metrics;
+        var compactBar = m.contentLogicalW < 600;
+        var singleCol = m.contentLogicalW < 1080;
+        var isLegacy = ctx.model.pageState === 'legacy';
+
+        // 二级路由：从订阅节目网格点进节目详情
+        if (ui.openShowPid) {
+          var show = SHOWS.filter(function (s) { return s.pid === ui.openShowPid; })[0] || SHOWS[0];
+          var showEps = EPISODES.filter(function (e) { return e.pid === show.pid; });
+          if (!showEps.length) showEps = EPISODES.slice(0, 3);
+          return (
+            '<div class="ns-page">' +
+              '<div class="ns-sub-header">' +
+                '<button class="ns-icon-btn is-filled" data-show-back="1" data-touch="show-back" title="返回订阅节目">' + iconBack + '</button>' +
+                '<div class="xyz-h2" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + XyzCarKit.esc(show.title) + '</div>' +
+                '<span class="xyz-sub">' + show.count + ' 集 · 返回保留网格滚动位</span>' +
+              '</div>' +
+              '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+                showEps.map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        // 顶部栏：支持切换「改版前双通栏」进行直观对比
+        var headerHtml = '';
+        if (isLegacy) {
+          headerHtml =
+            '<div class="ns-legacy-header">' +
+              '<div style="display:flex;align-items:center;gap:12px">' +
+                '<h1 class="xyz-h1">更新</h1>' +
+                '<span class="ns-legacy-badge">旧版双通栏（顶栏占 ≥164dp）</span>' +
+              '</div>' +
+              '<div class="ns-bar-right">' +
+                '<button class="ns-icon-btn" data-refresh="1" data-touch="legacy-refresh">' + iconRefresh + '</button>' +
+                '<button class="ns-chip is-active" data-subs-view="shows" data-touch="legacy-shows">' + iconShows + '<span>我的订阅</span></button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="ns-bar">' +
+              '<div class="ns-bar-left">' +
+                '<button class="ns-chip' + (ui.subsFilter === 'todo' ? ' is-active' : '') + '" data-subs-filter="todo" data-touch="f-todo">未听 + 在听</button>' +
+                '<button class="ns-chip' + (ui.subsFilter === 'listening' ? ' is-active' : '') + '" data-subs-filter="listening" data-touch="f-listening">正在听</button>' +
+                '<button class="ns-chip' + (ui.subsFilter === 'all' ? ' is-active' : '') + '" data-subs-filter="all" data-touch="f-all">全部</button>' +
+              '</div>' +
+            '</div>';
+        } else if (compactBar) {
+          // 窄屏 / 高缩放单行工具栏：永远只有 3 个大触控目标，零溢出零横滑
+          headerHtml =
+            '<div class="ns-bar">' +
+              '<div class="ns-bar-left">' +
+                '<button class="ns-chip' + (ui.subsView === 'feed' ? ' is-active' : '') + '" data-compact-filter="1" data-touch="compact-filter">' +
+                  '<span>' + filterLabel(ui.subsFilter) + '</span><span>▾</span>' +
+                '</button>' +
+                '<button class="ns-chip' + (ui.subsView === 'shows' ? ' is-active' : '') + '" data-subs-view="shows" data-touch="subs-shows">' +
+                  iconShows + '<span>节目</span>' +
+                '</button>' +
+              '</div>' +
+              '<div class="ns-bar-right">' +
+                '<button class="ns-icon-btn" data-refresh="1" data-touch="subs-refresh" title="刷新">' + iconRefresh + '</button>' +
+              '</div>' +
+            '</div>';
+        } else {
+          // 常规单行工具栏（含 1/2 分屏标准/大档）：未听+在听 · 全部 | 节目 | 刷新
+          headerHtml =
+            '<div class="ns-bar">' +
+              '<div class="ns-bar-left">' +
+                '<button class="ns-chip' + (ui.subsView === 'feed' && ui.subsFilter === 'todo' ? ' is-active' : '') + '" data-subs-filter="todo" data-touch="f-todo">未听 + 在听</button>' +
+                '<button class="ns-chip' + (ui.subsView === 'feed' && ui.subsFilter === 'all' ? ' is-active' : '') + '" data-subs-filter="all" data-touch="f-all">全部</button>' +
+                '<span class="ns-vdiv"></span>' +
+                '<button class="ns-chip' + (ui.subsView === 'shows' ? ' is-active' : '') + '" data-subs-view="shows" data-touch="subs-shows">' +
+                  iconShows + '<span>节目</span><span class="ns-chip-count">' + SHOWS.length + '</span>' +
+                '</button>' +
+              '</div>' +
+              '<div class="ns-bar-right">' +
+                '<button class="ns-icon-btn" data-refresh="1" data-touch="subs-refresh" title="刷新">' + iconRefresh + '</button>' +
+              '</div>' +
+            '</div>';
+        }
+
+        // 极窄屏筛选单选浮层
+        var sheetHtml = '';
+        if (compactBar && ui.subsFilterOpen && ui.subsView === 'feed') {
+          sheetHtml =
+            '<div class="ns-sheet-backdrop">' +
+              '<div class="ns-sheet-title"><span>选择更新流视图</span><span>点击即切换</span></div>' +
+              '<div class="ns-sheet-opts">' +
+                '<button class="ns-sheet-opt' + (ui.subsFilter === 'todo' ? ' is-active' : '') + '" data-pick-filter="todo" data-touch="opt-todo"><span class="ns-sheet-opt-name">未听 + 在听</span><span class="ns-sheet-opt-desc">订阅更新中尚未听完的单集</span></button>' +
+                '<button class="ns-sheet-opt' + (ui.subsFilter === 'all' ? ' is-active' : '') + '" data-pick-filter="all" data-touch="opt-all"><span class="ns-sheet-opt-name">全部更新</span><span class="ns-sheet-opt-desc">包含已听完的历史更新</span></button>' +
+              '</div>' +
+            '</div>';
+        }
+
+        var fallback = renderStateFallback(ctx);
+        if (fallback) return '<div class="ns-page">' + headerHtml + fallback + '</div>';
+
+        var bodyHtml = '';
+        if (ui.subsView === 'shows') {
+          bodyHtml =
+            '<div class="ns-show-grid">' +
+              SHOWS.map(function (s) {
+                return (
+                  '<button class="ns-show-card" data-open-show="' + s.pid + '" data-touch="show-' + s.pid + '">' +
+                    '<div class="ns-show-cover" style="background:' + s.color + '">' +
+                      XyzCarKit.esc(s.badge) +
+                      (s.star ? '<span class="ns-star-pill">★ 星标</span>' : '') +
+                    '</div>' +
+                    '<div class="ns-show-name">' + XyzCarKit.esc(s.title) + '</div>' +
+                    '<div class="ns-show-sub">' + XyzCarKit.esc(s.updated) + '</div>' +
+                  '</button>'
+                );
+              }).join('') +
+            '</div>';
+        } else {
+          var list = EPISODES.filter(function (e) {
+            if (ui.subsFilter === 'todo') return e.subscribed && e.status !== 'done';
+            return e.subscribed;
+          });
+          bodyHtml =
+            '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+              list.map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+            '</div>';
+        }
+
+        return '<div class="ns-page">' + headerHtml + sheetHtml + bodyHtml + '</div>';
+      }
+
+      function renderDiscover(ctx) {
+        var m = ctx.metrics;
+        var singleCol = m.contentLogicalW < 1080;
+
+        // 发现页合并：单行顶栏（为你推荐 | 榜单精选 | 分类 + 右侧动态动作，无重复搜索栏）
+        var rightAction = '';
+        if (ui.discoverMode === 'rec') {
+          rightAction = '<button class="ns-chip is-outline" data-rec-refresh="1" data-touch="disc-swap">' + iconRefresh + '<span>换一批</span></button>';
+        } else if (ui.discoverMode === 'charts') {
+          rightAction = '<button class="ns-icon-btn" data-refresh="1" data-touch="disc-refresh" title="刷新榜单">' + iconRefresh + '</button>';
+        } else {
+          // 明确区分于搜索框：描边芯片样式 + 下拉箭头
+          rightAction = '<button class="ns-chip is-outline' + (ui.catDrawerOpen ? ' is-active' : '') + '" data-toggle-cat="1" data-touch="disc-cat-pick"><span>分类：' + XyzCarKit.esc(ui.selectedCat) + '</span><span>' + (ui.catDrawerOpen ? '▴' : '▾') + '</span></button>';
+        }
+
+        var headerHtml =
+          '<div class="ns-bar">' +
+            '<div class="ns-bar-left">' +
+              '<button class="ns-chip' + (ui.discoverMode === 'rec' ? ' is-active' : '') + '" data-disc-mode="rec" data-touch="dm-rec">为你推荐</button>' +
+              '<button class="ns-chip' + (ui.discoverMode === 'charts' ? ' is-active' : '') + '" data-disc-mode="charts" data-touch="dm-charts">榜单精选</button>' +
+              '<button class="ns-chip' + (ui.discoverMode === 'cat' ? ' is-active' : '') + '" data-disc-mode="cat" data-touch="dm-cat">分类</button>' +
+            '</div>' +
+            '<div class="ns-bar-right">' + rightAction + '</div>' +
+          '</div>';
+
+        var fallback = renderStateFallback(ctx);
+        if (fallback) return '<div class="ns-page">' + headerHtml + fallback + '</div>';
+
+        var bodyHtml = '';
+        if (ui.discoverMode === 'rec') {
+          bodyHtml =
+            '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+              DISCOVER_REC.map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+            '</div>';
+        } else if (ui.discoverMode === 'charts') {
+          bodyHtml =
+            '<div class="ns-sec-head">' +
+              '<h2 class="ns-sec-title">小宇宙热播榜</h2>' +
+              '<div style="display:flex;gap:8px">' +
+                '<button class="ns-chip' + (ui.chartTab === 'hot' ? ' is-active' : '') + '" data-chart-tab="hot" data-touch="ch-hot">最热</button>' +
+                '<button class="ns-chip' + (ui.chartTab === 'sharp' ? ' is-active' : '') + '" data-chart-tab="sharp" data-touch="ch-sharp">锋芒</button>' +
+                '<button class="ns-chip' + (ui.chartTab === 'new' ? ' is-active' : '') + '" data-chart-tab="new" data-touch="ch-new">新星</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+              DISCOVER_REC.concat(EPISODES.slice(0, 2)).map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+            '</div>';
+        } else {
+          var drawer = ui.catDrawerOpen
+            ? '<div class="ns-sheet-backdrop">' +
+                '<div class="ns-sheet-title"><span>选择官方分类（共 19 类示例）</span><span>样式区分于搜索框</span></div>' +
+                '<div class="ns-cat-grid">' +
+                  CATEGORIES.map(function (c) {
+                    return '<button class="ns-cat-pill' + (ui.selectedCat === c ? ' is-active' : '') + '" data-pick-cat="' + c + '" data-touch="cat-' + c + '">' + c + '</button>';
+                  }).join('') +
+                '</div>' +
+              '</div>'
+            : '';
+          bodyHtml =
+            drawer +
+            '<div class="ns-sec-head">' +
+              '<h2 class="ns-sec-title">' + XyzCarKit.esc(ui.selectedCat) + ' · 精选单集</h2>' +
+              '<div style="display:flex;gap:8px">' +
+                '<button class="ns-chip' + (ui.catSort === 'recommend' ? ' is-active' : '') + '" data-cat-sort="recommend" data-touch="cs-rec">推荐</button>' +
+                '<button class="ns-chip' + (ui.catSort === 'hot' ? ' is-active' : '') + '" data-cat-sort="hot" data-touch="cs-hot">热门</button>' +
+                '<button class="ns-chip' + (ui.catSort === 'all' ? ' is-active' : '') + '" data-cat-sort="all" data-touch="cs-all">全部</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+              DISCOVER_REC.map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+            '</div>';
+        }
+
+        return '<div class="ns-page">' + headerHtml + bodyHtml + '</div>';
+      }
+
+      function renderSearch(ctx) {
+        var singleCol = ctx.metrics.contentLogicalW < 1080;
+        var q = ui.searchQuery.trim();
+        var hotWords = ['新能源汽车', '车载交互', '人工智能', '历史故事', '科幻对谈'];
+
+        // 去掉 84dp ScreenHeader("搜索")，首行直接输入框
+        var barHtml =
+          '<div class="ns-search-bar">' +
+            '<div class="ns-search-box">' +
+              iconSearch +
+              '<input class="ns-search-input" data-role="search-input" value="' + XyzCarKit.esc(ui.searchQuery) + '" placeholder="搜索节目或单集（全局唯一搜索入口）" />' +
+              (q ? '<button class="ns-icon-btn" data-clear-search="1" data-touch="s-clear" title="清空">✕</button>' : '') +
+            '</div>' +
+          '</div>';
+
+        if (!q) {
+          return (
+            '<div class="ns-page">' +
+              barHtml +
+              '<div class="ns-sec-head"><h2 class="ns-sec-title">推荐词 · 一键免打字</h2></div>' +
+              '<div style="display:flex;flex-wrap:wrap;gap:12px">' +
+                hotWords.map(function (w) {
+                  return '<button class="ns-chip" data-hot-word="' + w + '" data-touch="hw-' + w + '">' + w + '</button>';
+                }).join('') +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        var matched = EPISODES.concat(DISCOVER_REC).filter(function (e) {
+          return (e.title + e.podcast).indexOf(q) >= 0;
+        });
+        if (!matched.length) matched = DISCOVER_REC.slice(0, 2);
+
+        return (
+          '<div class="ns-page">' +
+            barHtml +
+            '<div class="ns-ep-grid' + (singleCol ? ' is-single' : '') + '">' +
+              matched.map(function (e) { return renderEpisodeRow(e, ctx); }).join('') +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      function renderMe(ctx) {
+        // 去掉一级页纯装饰大标题，账号与显示大小设置更早露出
+        return (
+          '<div class="ns-page">' +
+            '<div class="ns-me-grid">' +
+              '<div class="ns-me-card">' +
+                '<div style="display:flex;align-items:center;gap:16px">' +
+                  '<div class="ns-cover" style="width:76px;height:76px;border-radius:50%;background:var(--accent)">车</div>' +
+                  '<div style="flex:1;min-width:0">' +
+                    '<div class="xyz-title-lg">车机测试账号</div>' +
+                    '<div class="xyz-sub">已同步 28 个订阅 · 多端进度已对齐</div>' +
+                  '</div>' +
+                '</div>' +
+                '<button class="ns-me-row" data-me-toast="打开收听历史" data-touch="me-history"><span>收听历史</span><span class="xyz-sub">全部 / 正在听 ›</span></button>' +
+                '<button class="ns-me-row" data-me-toast="打开播放列表" data-touch="me-queue"><span>播放列表</span><span class="xyz-sub">3 集待播 ›</span></button>' +
+              '</div>' +
+              '<div class="ns-me-card">' +
+                '<div class="xyz-title">外观与显示大小（更早露出，无需深滑）</div>' +
+                '<button class="ns-me-row" data-me-toast="请在顶部调试条切换浅/深色预览" data-touch="me-theme"><span>外观模式</span><span class="xyz-sub">浅色 / 深色 / 跟随系统</span></button>' +
+                '<button class="ns-me-row" data-me-toast="请在顶部调试条切换 5 档显示大小预览" data-touch="me-scale"><span>显示大小</span><span class="xyz-sub">5 档全局缩放（当前：' + XyzCarKit.SIZE_LABELS[ctx.model.sizeLevel] + '）</span></button>' +
+                '<button class="ns-me-row" data-me-toast="打开车机信息与更新" data-touch="me-update"><span>检查更新与车机信息</span><span class="xyz-sub">v0.1.x ›</span></button>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      XyzCarKit.mount({
+        mountEl: '#app',
+        title: '4 Tab 导航与界面精简 (nav-streamline)',
+        tabs: TABS_4,
+        activeTab: 'subscriptions',
+        states: [
+          { key: 'normal', label: '新版单行' },
+          { key: 'legacy', label: '旧版双通栏对比' },
+          { key: 'loading', label: '加载中' },
+          { key: 'empty', label: '空态' },
+          { key: 'error', label: '报错' },
+        ],
+        nowPlaying: EPISODES[0],
+        renderContent: function (ctx) {
+          if (ctx.model.activeTab === 'subscriptions') return renderSubscriptions(ctx);
+          if (ctx.model.activeTab === 'discover') return renderDiscover(ctx);
+          if (ctx.model.activeTab === 'search') return renderSearch(ctx);
+          return renderMe(ctx);
+        },
+        bindEvents: function (el, ctx) {
+          el.addEventListener('click', function (e) {
+            var btn = e.target.closest('button, [data-ep-open]');
+            if (!btn) return;
+
+            var playId = btn.getAttribute('data-ep-play');
+            if (playId) {
+              var ep = EPISODES.concat(DISCOVER_REC).filter(function (x) { return x.id === playId; })[0];
+              if (ep) {
+                if (ctx.model.nowPlaying && ctx.model.nowPlaying.id === ep.id) {
+                  ctx.setPlaying(!ctx.model.playing);
+                } else {
+                  ctx.setNowPlaying(ep);
+                }
+                ctx.rerender({ preserveScroll: true });
+              }
+              return;
+            }
+
+            var f = btn.getAttribute('data-subs-filter');
+            if (f) {
+              ui.subsView = 'feed';
+              ui.subsFilter = f;
+              ui.subsFilterOpen = false;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-compact-filter')) {
+              if (ui.subsView !== 'feed') {
+                ui.subsView = 'feed';
+                ui.subsFilterOpen = false;
+              } else {
+                ui.subsFilterOpen = !ui.subsFilterOpen;
+              }
+              ctx.rerender({ preserveScroll: true });
+              return;
+            }
+
+            var pickF = btn.getAttribute('data-pick-filter');
+            if (pickF) {
+              ui.subsView = 'feed';
+              ui.subsFilter = pickF;
+              ui.subsFilterOpen = false;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var sv = btn.getAttribute('data-subs-view');
+            if (sv) {
+              ui.subsView = sv;
+              ui.subsFilterOpen = false;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var openShow = btn.getAttribute('data-open-show');
+            if (openShow) {
+              ui.openShowPid = openShow;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-show-back')) {
+              ui.openShowPid = null;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var dm = btn.getAttribute('data-disc-mode');
+            if (dm) {
+              ui.discoverMode = dm;
+              ui.catDrawerOpen = false;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var ct = btn.getAttribute('data-chart-tab');
+            if (ct) {
+              ui.chartTab = ct;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-toggle-cat')) {
+              ui.catDrawerOpen = !ui.catDrawerOpen;
+              ctx.rerender({ preserveScroll: true });
+              return;
+            }
+
+            var pickCat = btn.getAttribute('data-pick-cat');
+            if (pickCat) {
+              ui.selectedCat = pickCat;
+              ui.catDrawerOpen = false;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var cs = btn.getAttribute('data-cat-sort');
+            if (cs) {
+              ui.catSort = cs;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-rec-refresh')) {
+              DISCOVER_REC.push(DISCOVER_REC.shift());
+              ctx.toast('已换一批个性推荐');
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-refresh') || btn.hasAttribute('data-retry')) {
+              ctx.toast('已刷新当前内容');
+              return;
+            }
+
+            if (btn.hasAttribute('data-go-discover')) {
+              ctx.setTab('discover');
+              return;
+            }
+
+            var hw = btn.getAttribute('data-hot-word');
+            if (hw) {
+              ui.searchQuery = hw;
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            if (btn.hasAttribute('data-clear-search')) {
+              ui.searchQuery = '';
+              ctx.rerender({ animate: true });
+              return;
+            }
+
+            var toastMsg = btn.getAttribute('data-me-toast');
+            if (toastMsg) {
+              ctx.toast(toastMsg);
+              return;
+            }
+          });
+
+          var input = el.querySelector('[data-role="search-input"]');
+          if (input) {
+            input.addEventListener('input', function () {
+              ui.searchQuery = input.value;
+            });
+            input.addEventListener('keydown', function (ev) {
+              if (ev.key === 'Enter') ctx.rerender({ animate: true });
+            });
+          }
+        },
+        onPlaybackChange: function (el, ctx) {
+          ctx.rerender({ preserveScroll: true });
+        },
+      });
+    })();
+  </script>
+</body>
+</html>

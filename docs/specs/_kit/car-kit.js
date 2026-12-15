@@ -97,6 +97,7 @@
       : config.mountEl;
     if (!host) throw new Error('XyzCarKit: mountEl not found');
 
+    var tabs = Array.isArray(config.tabs) && config.tabs.length ? config.tabs : TABS;
     var states = Array.isArray(config.states) && config.states.length
       ? config.states
       : [{ key: 'normal', label: '正常' }];
@@ -268,7 +269,7 @@
       var contentWide = contentLogicalW >= 960;
 
       // 侧栏高度动态计算（MainLayout.kt:247-250）
-      var railItemH = Math.max(72, Math.min(104, Math.floor((logicalH - 32 - 6 * (TABS.length - 1)) / TABS.length)));
+      var railItemH = Math.max(72, Math.min(104, Math.floor((logicalH - 32 - 6 * (tabs.length - 1)) / tabs.length)));
       var railShowLabel = railItemH >= 84;
 
       // 全屏播放页自适应参数（PlayerPanel.kt:783-813）
@@ -327,7 +328,7 @@
         return;
       }
 
-      var navHtml = TABS.map(function (t) {
+      var navHtml = tabs.map(function (t) {
         return (
           '<button class="xyz-nav-item" data-tab="' + t.key + '" data-touch="nav-' + t.key + '">' +
             '<span class="xyz-nav-pill">' + t.svg + '</span>' +

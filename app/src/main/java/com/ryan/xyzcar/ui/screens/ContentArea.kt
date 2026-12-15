@@ -57,17 +57,16 @@ fun ContentArea(vm: AppViewModel) {
         Column(Modifier.fillMaxSize()) {
             when (route) {
                 is Route.Home -> when (route.tab) {
-                    Tab.Discover -> DiscoverScreen(vm)
-                    Tab.Recommend -> RecommendScreen(vm)
                     Tab.Subscriptions -> SubscriptionsScreen(vm)
+                    Tab.Discover -> DiscoverScreen(vm)
                     Tab.Search -> SearchScreen(vm)
                     Tab.Me -> MeScreen(vm)
                 }
                 is Route.PodcastDetail -> PodcastScreen(vm, route.pid, onBack)
                 is Route.EpisodeDetail -> EpisodeScreen(vm, route.episode, onBack)
                 is Route.TopListRoute -> TopListScreen(vm, route.category, route.title, onBack)
+                is Route.CategoryDetail -> CategoryDetailScreen(vm, route.id, route.name, onBack)
                 is Route.EditorPicks -> EditorPicksScreen(vm, onBack)
-                is Route.SubsShows -> SubsShowsScreen(vm, onBack)
                 is Route.History -> HistoryScreen(vm, onBack)
                 is Route.Queue -> QueueScreen(vm, onBack)
                 is Route.Diagnostics -> DiagnosticsScreen(onBack, vm.sizeLevel)

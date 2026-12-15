@@ -1,13 +1,16 @@
 package com.ryan.xyzcar.ui.screens
 
-import com.ryan.xyzcar.ui.components.loadPhase
-import com.ryan.xyzcar.ui.components.Swap
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,7 +21,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -26,6 +31,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
@@ -44,40 +51,41 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
-import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.Route
-import com.ryan.xyzcar.ui.components.BigButton
+import com.ryan.xyzcar.ui.SubsFeedFilter
+import com.ryan.xyzcar.ui.SubsView
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.RoundIconButton
-import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SkeletonRows
+import com.ryan.xyzcar.ui.components.Swap
+import com.ryan.xyzcar.ui.components.loadPhase
 import com.ryan.xyzcar.ui.components.pressable
+import com.ryan.xyzcar.ui.isCompactSubsBar
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 
-private enum class SubsFilter(val label: String) {
-    Todo("未听 + 在听"),
-    Listening("正在听"),
-    All("全部"),
-}
-
 private class SubsState {
-    var filter by mutableStateOf(SubsFilter.Todo)
+    var view by mutableStateOf(SubsView.Feed)
+    var filter by mutableStateOf(SubsFeedFilter.Todo)
+    var filterSheetOpen by mutableStateOf(false)
     var offline by mutableStateOf(false)
-    var force = false
+    var forceInbox = false
+    var forceShows = false
 }
 
 @Composable
@@ -113,125 +121,125 @@ fun <T> AutoLoadGrid(
     }
 }
 
+/** 订阅页单行工具栏：常规宽一字排开「未听 + 在听 / 全部 | 节目 | 刷新」，极窄屏自动折叠筛选为大触控单选面板 */
 @Composable
-fun SubscriptionsScreen(vm: AppViewModel) {
-    val st = vm.holder("tab:Subscriptions:state") { SubsState() }
-    val h = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
-        vm.repo.inbox(key, st.force).also { st.force = false }
-    }
-    val listening = vm.loadHolder("tab:Subscriptions:listening") { force -> vm.repo.listeningNow(force) }
-    val syncVersion by vm.player.syncVersion.collectAsState()
-    val liveProgress by vm.repo.progressFlow.collectAsState()
-    val currentEid by vm.player.currentEid.collectAsState()
-    val playingEid by vm.player.playingEid.collectAsState()
-
-    LaunchedEffect(Unit) { h.ensureLoaded() }
-    LaunchedEffect(st.filter) {
-        if (st.filter == SubsFilter.Listening) listening.ensureLoaded()
-    }
-    // 回到前台 / 登录 / 切账号 / 网络恢复完成多端同步后，静默刷新最新列表与进度
-    LaunchedEffect(syncVersion) {
-        if (syncVersion > 0) {
-            if (h.loadedOnce) { st.force = true; h.refreshSilent() }
-            if (listening.data != null || st.filter == SubsFilter.Listening) listening.refreshSilent()
-        }
-    }
-
-    val actions = EpisodeActions(vm)
-    val inboxGrid = remember { LazyGridState() }
-    val listeningGrid = remember { LazyGridState() }
-
-    val refreshing = if (st.filter == SubsFilter.Listening) listening.loading else h.loading
-    ScreenHeader("更新", onBack = null) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing) {
-            if (st.filter == SubsFilter.Listening) {
-                listening.load(force = true)
-            } else {
-                st.force = true
-                h.refresh()
-            }
-        }
-        BigButton("我的订阅", tinted = true, icon = Icons.Filled.Layers) { vm.push(Route.SubsShows) }
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-        SubsFilter.entries.forEach { f ->
-            Chip(f.label, selected = st.filter == f) { st.filter = f }
-        }
-    }
-
-    val inboxWithLive = h.items.map { it.withLiveProgress(liveProgress) }
-    val shownInbox = if (st.filter == SubsFilter.Todo) inboxWithLive.filter { it.isTodo() } else inboxWithLive
-    // 只看未听时一页可能大半已听完：不满一屏就再拉一页，最多到 100 集
-    LaunchedEffect(st.filter, shownInbox.size, h.loading, h.end) {
-        if (st.filter == SubsFilter.Todo && h.loadedOnce && shownInbox.size < 8 && !h.end && !h.loading && h.error == null && h.items.size < 100) h.loadMore()
-    }
-
-    AnimatedContent(
-        targetState = st.filter == SubsFilter.Listening,
-        transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
-        label = "subsMode",
-    ) { isListeningTab ->
-        if (isListeningTab) {
-            val remoteList = listening.data.orEmpty().map { it.withLiveProgress(liveProgress) }
-            val currentEp = currentEid?.let {
-                val snap = vm.player.state.value
-                snap.episode?.takeIf { e -> e.eid == it }?.let { ep ->
-                    val sec = (snap.positionMs / 1000).toInt().coerceAtLeast(ep.progressSec)
-                    ep.copy(progressSec = sec).withLiveProgress(liveProgress)
-                }
-            }
-            val merged = (listOfNotNull(currentEp) + remoteList)
-                .filter { it.progressSec > 0 && it.isTodo() }.distinctBy { it.eid }
-            Swap(loadPhase(listening.data == null && listening.loading, listening.error != null && merged.isEmpty(), listening.data != null && merged.isEmpty())) { phase ->
-                when (phase) {
-                    0 -> SkeletonRows()
-                    1 -> ErrorBox(listening.error.orEmpty()) { listening.load(force = true) }
-                    2 -> EmptyBox("暂无正在听的单集")
-                    else -> LazyVerticalGrid(
-                        state = listeningGrid,
-                        columns = GridCells.Adaptive(560.dp),
-                        horizontalArrangement = Arrangement.spacedBy(28.dp),
-                        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(merged, key = { it.eid }) { ep ->
-                            EpisodeRow(
-                                ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                                playing = playingEid == ep.eid, modifier = Modifier.animateItem(),
-                            )
-                        }
+internal fun SubscriptionsTopBar(
+    view: SubsView,
+    filter: SubsFeedFilter,
+    filterSheetOpen: Boolean,
+    showsCountText: String?,
+    refreshing: Boolean,
+    onSelectFilter: (SubsFeedFilter) -> Unit,
+    onToggleFilterSheet: () -> Unit,
+    onSelectShows: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val x = Xyz
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = isCompactSubsBar(maxWidth.value)
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            ) {
+                if (compact) {
+                    val arrowIcon = if (filterSheetOpen && view == SubsView.Feed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore
+                    Chip(filter.label, selected = view == SubsView.Feed, icon = arrowIcon) {
+                        if (view != SubsView.Feed) onSelectFilter(filter) else onToggleFilterSheet()
                     }
-                }
-            }
-        } else {
-            Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase ->
-                when (phase) {
-                    0 -> SkeletonRows()
-                    1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-                    2 -> EmptyBox("暂无更新")
-                    else -> AutoLoadGrid(h, inboxGrid, 560.dp) {
-                        if (shownInbox.isEmpty() && h.end) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂无未听单集") }
-                        items(shownInbox, key = { it.eid }) { ep ->
-                            EpisodeRow(
-                                ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                                playing = playingEid == ep.eid, modifier = Modifier.animateItem(),
-                            )
-                        }
+                    Chip("节目", selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
+                } else {
+                    SubsFeedFilter.entries.forEach { f ->
+                        Chip(f.label, selected = view == SubsView.Feed && filter == f) { onSelectFilter(f) }
                     }
+                    Box(Modifier.width(1.dp).height(28.dp).background(x.border))
+                    val showsLabel = if (showsCountText != null) "节目 · $showsCountText" else "节目"
+                    Chip(showsLabel, selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
+                }
+                Spacer(Modifier.weight(1f))
+                RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing, onClick = onRefresh)
+            }
+
+            AnimatedVisibility(
+                visible = compact && filterSheetOpen && view == SubsView.Feed,
+                enter = expandVertically(tween(240, easing = FastOutSlowInEasing)) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200, easing = FastOutSlowInEasing)) + fadeOut(tween(150)),
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(x.card)
+                        .border(1.dp, x.accentBorder, RoundedCornerShape(20.dp))
+                        .padding(12.dp),
+                ) {
+                    SubsFilterOptionRow(
+                        title = SubsFeedFilter.Todo.label,
+                        subtitle = "订阅更新中尚未听完的单集",
+                        selected = filter == SubsFeedFilter.Todo,
+                        onClick = { onSelectFilter(SubsFeedFilter.Todo) },
+                    )
+                    SubsFilterOptionRow(
+                        title = SubsFeedFilter.All.label,
+                        subtitle = "包含已听完的历史订阅更新",
+                        selected = filter == SubsFeedFilter.All,
+                        onClick = { onSelectFilter(SubsFeedFilter.All) },
+                    )
                 }
             }
         }
     }
 }
 
-/** 顺序沿用服务端：按最新单集时间（和官方一致） */
 @Composable
-fun SubsShowsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
-    val st = vm.holder("subs-shows:state") { SubsState() }
-    val h = vm.pagedHolder<Podcast>("subs-shows:list", { it.pid }) { key ->
+private fun SubsFilterOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val x = Xyz
+    Column(
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = Dims.touch)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) x.accentFill else x.fill)
+            .border(1.dp, if (selected) x.accentBorder else x.border, RoundedCornerShape(16.dp))
+            .pressable(pressedScale = 0.98f, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.titleSmall,
+            color = if (selected) x.accentText else x.text,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (selected) x.accentText else x.sub,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun SubscriptionsScreen(vm: AppViewModel) {
+    val st = vm.holder("tab:Subscriptions:state") { SubsState() }
+    val inbox = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
+        vm.repo.inbox(key, st.forceInbox).also { st.forceInbox = false }
+    }
+    val shows = vm.pagedHolder<Podcast>("tab:Subscriptions:shows", { it.pid }) { key ->
         if (key == null) {
-            val first = vm.repo.subscriptionsFirstPage(st.force)
-            st.force = false
+            val first = vm.repo.subscriptionsFirstPage(st.forceShows)
+            st.forceShows = false
             st.offline = first.fromDisk
             Page(first.items, first.loadMoreKey)
         } else {
@@ -239,45 +247,144 @@ fun SubsShowsScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
             Page(more.items, more.loadMoreKey)
         }
     }
-    LaunchedEffect(Unit) { h.ensureLoaded() }
-    val grid = remember { LazyGridState() }
-    val x = Xyz
+    val syncVersion by vm.player.syncVersion.collectAsState()
+    val liveProgress by vm.repo.progressFlow.collectAsState()
+    val playingEid by vm.player.playingEid.collectAsState()
 
-    ScreenHeader("我的订阅", onBack) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { st.force = true; h.refresh() }
+    LaunchedEffect(Unit) { inbox.ensureLoaded() }
+    LaunchedEffect(st.view) {
+        if (st.view == SubsView.Shows) shows.ensureLoaded()
     }
-    Text(
-        if (h.loadedOnce) "${h.items.size}${if (h.end) "" else "+"} 个订阅" else "",
-        style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.padding(bottom = 12.dp),
-    )
-    AnimatedVisibility(st.offline) {
-        Text("当前离线，显示上次缓存", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+    // 回到前台 / 登录 / 切账号 / 网络恢复完成多端同步后，静默刷新最新列表与进度
+    LaunchedEffect(syncVersion) {
+        if (syncVersion > 0) {
+            if (inbox.loadedOnce) { st.forceInbox = true; inbox.refreshSilent() }
+            if (shows.loadedOnce) { st.forceShows = true; shows.refreshSilent() }
+        }
     }
-    Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase -> when (phase) {
-        0 -> SkeletonRows()
-        1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-        2 -> EmptyBox("还没有订阅节目")
-        else -> AutoLoadGrid(h, grid, 180.dp) {
-            items(h.items, key = { it.pid }) { p ->
-                Column(
-                    Modifier
-                        .animateItem()
-                        .padding(bottom = 20.dp)
-                        .clip(RoundedCornerShape(Dims.radius))
-                        .pressable { vm.push(Route.PodcastDetail(p.pid)) }
-                        .padding(4.dp),
-                ) {
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        Cover(p.coverUrl, maxWidth, title = p.title, color = p.color)
-                        if (p.starred) Icon(Icons.Filled.Star, "星标", tint = x.accent, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
+
+    val actions = EpisodeActions(vm)
+    val refreshing = if (st.view == SubsView.Shows) shows.loading else inbox.loading
+    val showsCountText = if (shows.loadedOnce) "${shows.items.size}${if (shows.end) "" else "+"}" else null
+
+    val inboxWithLive = inbox.items.map { it.withLiveProgress(liveProgress) }
+    val shownInbox = if (st.filter == SubsFeedFilter.Todo) inboxWithLive.filter { it.isTodo() } else inboxWithLive
+    // 只看未听时一页可能大半已听完：不满一屏就再拉一页，最多到 100 集
+    LaunchedEffect(st.view, st.filter, shownInbox.size, inbox.loading, inbox.end) {
+        if (st.view == SubsView.Feed && st.filter == SubsFeedFilter.Todo && inbox.loadedOnce && shownInbox.size < 8 && !inbox.end && !inbox.loading && inbox.error == null && inbox.items.size < 100) {
+            inbox.loadMore()
+        }
+    }
+
+    val x = Xyz
+    Column(Modifier.fillMaxSize()) {
+        SubscriptionsTopBar(
+            view = st.view,
+            filter = st.filter,
+            filterSheetOpen = st.filterSheetOpen,
+            showsCountText = showsCountText,
+            refreshing = refreshing,
+            onSelectFilter = { f ->
+                st.view = SubsView.Feed
+                st.filter = f
+                st.filterSheetOpen = false
+            },
+            onToggleFilterSheet = { st.filterSheetOpen = !st.filterSheetOpen },
+            onSelectShows = {
+                st.view = SubsView.Shows
+                st.filterSheetOpen = false
+            },
+            onRefresh = {
+                if (st.view == SubsView.Shows) {
+                    st.forceShows = true
+                    shows.refresh()
+                } else {
+                    st.forceInbox = true
+                    inbox.refresh()
+                }
+            },
+        )
+
+        AnimatedContent(
+            targetState = st.view,
+            transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
+            label = "subsView",
+            modifier = Modifier.weight(1f),
+        ) { view ->
+            if (view == SubsView.Shows) {
+                Column(Modifier.fillMaxSize()) {
+                    AnimatedVisibility(st.offline) {
+                        Text(
+                            "当前离线，显示上次缓存",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Text(p.title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Fmt.date(p.latestEpisodePubDate).takeIf { it.isNotEmpty() }?.let {
-                        Text("$it 更新", style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1)
+                    Swap(
+                        loadPhase(!shows.loadedOnce && shows.loading, shows.error != null && shows.items.isEmpty(), shows.loadedOnce && shows.items.isEmpty()),
+                        Modifier.weight(1f),
+                    ) { phase ->
+                        when (phase) {
+                            0 -> SkeletonRows()
+                            1 -> ErrorBox(shows.error.orEmpty()) { st.forceShows = true; shows.refresh() }
+                            2 -> EmptyBox("还没有订阅节目")
+                            else -> AutoLoadGrid(shows, shows.gridState, 180.dp) {
+                                items(shows.items, key = { it.pid }) { p ->
+                                    Column(
+                                        Modifier
+                                            .animateItem()
+                                            .padding(bottom = 20.dp)
+                                            .clip(RoundedCornerShape(Dims.radius))
+                                            .pressable { vm.push(Route.PodcastDetail(p.pid)) }
+                                            .padding(4.dp),
+                                    ) {
+                                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                            Cover(p.coverUrl, maxWidth, title = p.title, color = p.color)
+                                            if (p.starred) {
+                                                Icon(
+                                                    Icons.Filled.Star,
+                                                    "星标",
+                                                    tint = x.accent,
+                                                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                        Text(p.title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Fmt.date(p.latestEpisodePubDate).takeIf { it.isNotEmpty() }?.let {
+                                            Text("$it 更新", style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Swap(loadPhase(!inbox.loadedOnce && inbox.loading, inbox.error != null && inbox.items.isEmpty(), inbox.loadedOnce && inbox.items.isEmpty())) { phase ->
+                    when (phase) {
+                        0 -> SkeletonRows()
+                        1 -> ErrorBox(inbox.error.orEmpty()) { st.forceInbox = true; inbox.refresh() }
+                        2 -> EmptyBox("暂无更新")
+                        else -> AutoLoadGrid(inbox, inbox.gridState, 560.dp) {
+                            if (shownInbox.isEmpty() && inbox.end) {
+                                item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂无未听单集") }
+                            }
+                            items(shownInbox, key = { it.eid }) { ep ->
+                                EpisodeRow(
+                                    ep,
+                                    onOpen = { actions.open(ep) },
+                                    onPlay = { actions.play(ep) },
+                                    onEnqueue = { actions.enqueue(ep) },
+                                    playing = playingEid == ep.eid,
+                                    modifier = Modifier.animateItem(),
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
-    } }
+    }
 }

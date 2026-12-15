@@ -155,7 +155,6 @@ fun SearchScreen(vm: AppViewModel) {
     val focus = LocalFocusManager.current
     fun go(k: String) { focus.clearFocus(); st.search(vm, scope, k) }
 
-    ScreenHeader("搜索", onBack = null)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         SearchField(st.query, { st.query = it }, { go(st.query) }, { st.clear() }, Modifier.weight(1f))
         Spacer(Modifier.width(Dims.gap))

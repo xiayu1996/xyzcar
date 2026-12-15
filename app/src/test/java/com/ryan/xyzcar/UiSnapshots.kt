@@ -79,14 +79,17 @@ import com.ryan.xyzcar.ui.components.PodcastRow
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SectionTitle
-import com.ryan.xyzcar.ui.screens.CategoryChip
+import com.ryan.xyzcar.ui.DiscoverMode
+import com.ryan.xyzcar.ui.SubsFeedFilter
+import com.ryan.xyzcar.ui.SubsView
+import com.ryan.xyzcar.ui.screens.DiscoverTopBar
 import com.ryan.xyzcar.ui.screens.EpisodePager
 import com.ryan.xyzcar.ui.screens.InfoRow
 import com.ryan.xyzcar.ui.screens.LoginContent
 import com.ryan.xyzcar.ui.screens.MenuRow
 import com.ryan.xyzcar.ui.screens.QueueRow
 import com.ryan.xyzcar.ui.screens.RecommendCard
-import com.ryan.xyzcar.ui.screens.SearchPill
+import com.ryan.xyzcar.ui.screens.SubscriptionsTopBar
 import com.ryan.xyzcar.ui.screens.ThemeCard
 import com.ryan.xyzcar.ui.screens.TickSlider
 import com.ryan.xyzcar.data.api.XyzApi
@@ -181,10 +184,12 @@ class UiSnapshots {
 
     @Composable
     private fun Discover() {
-        ScreenHeader("发现", null) {
-            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true) {}
-            SearchPill(Modifier.width(360.dp)) {}
-        }
+        DiscoverTopBar(
+            mode = DiscoverMode.Square,
+            refreshing = false,
+            onSelectMode = {},
+            onRefresh = {},
+        )
         androidx.compose.foundation.layout.Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) {
             val tops = com.ryan.xyzcar.data.TOP_LIST_TITLES.map { (cat, title) ->
                 com.ryan.xyzcar.data.DiscoverySection(title, episodes = DemoData.topLists[cat].orEmpty().ifEmpty { eps }.take(15), topCategory = cat)
@@ -223,23 +228,12 @@ class UiSnapshots {
 
     @Composable
     private fun Recommend() {
-        val x = Xyz
-        val cats = listOf(Category("__all", "为你推荐")) + DemoData.categories.map { it.copy(name = it.name.substringAfter(' ')) }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-            androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
-                items(cats.size) { i -> CategoryChip(cats[i], i == 0) {} }
-            }
-            Spacer(Modifier.width(12.dp))
-            RoundIconButton(Icons.Filled.Refresh, "换一批", plain = true) {}
-            Spacer(Modifier.width(4.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(18.dp)).background(x.fill).padding(horizontal = 20.dp),
-            ) {
-                Text("全部分类", style = MaterialTheme.typography.labelLarge, color = x.text)
-                Icon(Icons.Filled.KeyboardArrowDown, null, tint = x.text, modifier = Modifier.size(30.dp))
-            }
-        }
+        DiscoverTopBar(
+            mode = DiscoverMode.ForYou,
+            refreshing = false,
+            onSelectMode = {},
+            onRefresh = {},
+        )
         val list = eps.take(9)
         androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
             columns = androidx.compose.foundation.lazy.grid.GridCells.Adaptive(440.dp),
@@ -251,25 +245,27 @@ class UiSnapshots {
 
     @Test fun recommendLight() {
         paparazzi.unsafeUpdateConfig(config(night = false))
-        shot { XyzCarTheme(ThemeMode.Light) { Landscape(Tab.Recommend) { Recommend() } } }
+        shot { XyzCarTheme(ThemeMode.Light) { Landscape(Tab.Discover) { Recommend() } } }
     }
 
     @Test fun recommendDark() {
         paparazzi.unsafeUpdateConfig(config(night = true))
-        shot { XyzCarTheme(ThemeMode.Dark) { Landscape(Tab.Recommend) { Recommend() } } }
+        shot { XyzCarTheme(ThemeMode.Dark) { Landscape(Tab.Discover) { Recommend() } } }
     }
 
     @Composable
     private fun Updates() {
-        ScreenHeader("更新", null) {
-            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true) {}
-            BigButton("我的订阅", tinted = true, icon = Icons.Filled.Layers) {}
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-            Chip("未听 + 在听", selected = true) {}
-            Chip("正在听") {}
-            Chip("全部") {}
-        }
+        SubscriptionsTopBar(
+            view = SubsView.Feed,
+            filter = SubsFeedFilter.Todo,
+            filterSheetOpen = false,
+            showsCountText = "28",
+            refreshing = false,
+            onSelectFilter = {},
+            onToggleFilterSheet = {},
+            onSelectShows = {},
+            onRefresh = {},
+        )
         androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
             columns = androidx.compose.foundation.lazy.grid.GridCells.Adaptive(560.dp),
             horizontalArrangement = Arrangement.spacedBy(28.dp),
@@ -325,7 +321,6 @@ class UiSnapshots {
         paparazzi.unsafeUpdateConfig(config(night = false))
         val k = eps.first().title.take(2)
         shot { XyzCarTheme(ThemeMode.Light) { Landscape(Tab.Search) {
-            ScreenHeader("搜索", null)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
                 Chip("综合", selected = true) {}; Chip("节目") {}; Chip("单集") {}
             }
@@ -550,12 +545,21 @@ class UiSnapshots {
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg) {
             Column(Modifier.fillMaxSize()) {
                 Column(Modifier.weight(1f).padding(horizontal = 16.dp)) { ContentScale(SIZE_SCALES[SIZE_DEFAULT]) { Column {
-                    ScreenHeader("发现", null) { RoundIconButton(Icons.Filled.Search, "搜索") {} }
-                    SectionTitle("最热榜", "完整榜单") {}
+                    SubscriptionsTopBar(
+                        view = SubsView.Feed,
+                        filter = SubsFeedFilter.Todo,
+                        filterSheetOpen = false,
+                        showsCountText = "28",
+                        refreshing = false,
+                        onSelectFilter = {},
+                        onToggleFilterSheet = {},
+                        onSelectShows = {},
+                        onRefresh = {},
+                    )
                     eps.take(5).forEach { EpisodeRow(it, {}, {}) }
                 } } }
                 MiniPlayer(playing, 3, noop, Modifier.padding(horizontal = 12.dp))
-                BottomNav(Tab.Discover) {}
+                BottomNav(Tab.Subscriptions) {}
             }
         } } }
     }

@@ -1,21 +1,8 @@
 package com.ryan.xyzcar.ui.screens
 
-import com.ryan.xyzcar.ui.components.loadPhase
-import com.ryan.xyzcar.ui.components.Swap
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,20 +20,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -64,13 +44,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewModelScope
 import coil.compose.AsyncImage
 import com.ryan.xyzcar.data.Category
 import com.ryan.xyzcar.data.Episode
@@ -82,127 +59,28 @@ import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.RoundIconButton
+import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SkeletonRows
+import com.ryan.xyzcar.ui.components.Swap
 import com.ryan.xyzcar.ui.components.card
+import com.ryan.xyzcar.ui.components.loadPhase
 import com.ryan.xyzcar.ui.components.pressable
-import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.tintOf
-import kotlinx.coroutines.launch
 
-/** 个性化推荐首页；其余为官方 19 个兴趣分类 */
-private val FOR_YOU = Category("__all", "为你推荐")
+private val SUB_TABS = listOf("RECOMMEND" to "推荐", "HOT" to "热门", "ALL" to "全部")
+internal const val MAX_RECOMMEND = 36
 
-private val SUB_TABS = listOf("RECOMMEND" to "为你推荐", "HOT" to "近期热门", "ALL" to "全部")
-private const val MAX_RECOMMEND = 36
-
-private class RecommendState {
-    var selected by mutableStateOf(FOR_YOU)
-    var subTab by mutableStateOf("RECOMMEND")
+internal class RecommendState {
     var prepended by mutableStateOf<List<Episode>>(emptyList())
     var appended by mutableStateOf<List<Episode>>(emptyList())
     var refreshing by mutableStateOf(false)
     var loadingMore by mutableStateOf(false)
 }
 
-@Composable
-fun RecommendScreen(vm: AppViewModel) {
-    val cats = vm.loadHolder("tab:Recommend:cats") { _ -> vm.repo.categories() }
-    val st = vm.holder("tab:Recommend:state") { RecommendState() }
-    LaunchedEffect(Unit) { cats.ensureLoaded() }
-    val all = listOf(FOR_YOU) + cats.data.orEmpty()
-    val x = Xyz
-    fun fetchBatch(prepend: Boolean) {
-        if (st.refreshing || st.loadingMore) return
-        if (prepend) st.refreshing = true else st.loadingMore = true
-        vm.viewModelScope.launch {
-            runCatching { vm.repo.refreshRecommendBatch() }
-                .onSuccess { batch ->
-                    if (batch.isNotEmpty()) {
-                        if (prepend) st.prepended = (batch + st.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                        else st.appended = (st.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                    }
-                }
-                .onFailure { vm.player.messages.value = errorText(it) }
-            st.refreshing = false
-            st.loadingMore = false
-        }
-    }
-
-    Column(Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-            val chipState = rememberLazyListState()
-            LazyRow(state = chipState, horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
-                items(all, key = { it.id }) { c ->
-                    CategoryChip(c, c.id == st.selected.id) { st.selected = c; st.subTab = "RECOMMEND"; vm.categoriesOpen = false }
-                }
-            }
-            LaunchedEffect(st.selected.id, all.size) {
-                val i = all.indexOfFirst { it.id == st.selected.id }
-                if (i >= 0) chipState.animateScrollToItem(maxOf(0, i - 1))
-            }
-            Spacer(Modifier.width(12.dp))
-            AnimatedVisibility(visible = st.selected.id == FOR_YOU.id, enter = fadeIn(tween(200)), exit = fadeOut(tween(150))) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RoundIconButton(Icons.Filled.Refresh, "换一批", plain = true, enabled = !st.refreshing && !st.loadingMore) { fetchBatch(prepend = true) }
-                    Spacer(Modifier.width(4.dp))
-                }
-            }
-            val arrow by animateFloatAsState(if (vm.categoriesOpen) 180f else 0f, tween(300), label = "arrow")
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .heightIn(min = Dims.touch)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(x.fill)
-                    .pressable { vm.categoriesOpen = !vm.categoriesOpen }
-                    .padding(horizontal = 20.dp),
-            ) {
-                Text("全部分类", style = MaterialTheme.typography.labelLarge, color = x.text)
-                Icon(Icons.Filled.KeyboardArrowDown, null, tint = x.text, modifier = Modifier.size(30.dp).rotate(arrow))
-            }
-        }
-
-        AnimatedVisibility(
-            vm.categoriesOpen,
-            enter = expandVertically(tween(380, easing = FastOutSlowInEasing)) + fadeIn(tween(300)),
-            exit = shrinkVertically(tween(320, easing = FastOutSlowInEasing)) + fadeOut(tween(200)),
-        ) {
-            CategoryPanel(all, st.selected) { c -> st.selected = c; st.subTab = "RECOMMEND"; vm.categoriesOpen = false }
-        }
-
-        AnimatedContent(
-            st.selected.id to st.subTab,
-            transitionSpec = { (fadeIn(tween(320)) + slideInVertically(tween(320)) { it / 16 }) togetherWith fadeOut(tween(160)) },
-            label = "recommendBody",
-            modifier = Modifier.weight(1f),
-        ) { (id, sub) ->
-            if (id == FOR_YOU.id) ForYouBody(vm, st) { fetchBatch(prepend = false) } else CategoryBody(vm, st, id, sub)
-        }
-    }
-}
-
-@Composable
-internal fun CategoryChip(c: Category, selected: Boolean, onClick: () -> Unit) {
-    val x = Xyz
-    val border by animateColorAsState(if (selected) x.accent else x.border, tween(250), label = "catBorder")
-    val bg by animateColorAsState(if (selected) x.accentFill else x.card, tween(250), label = "catBg")
-    val w by animateDpAsState(if (selected) 3.dp else 1.dp, tween(250), label = "catW")
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(18.dp))
-            .background(bg)
-            .border(w, border, RoundedCornerShape(18.dp))
-            .pressable(pressedScale = 0.94f) { onClick() }
-            .padding(horizontal = 18.dp),
-    ) {
-        CategoryIcon(c, 30.dp)
-        Spacer(Modifier.width(8.dp))
-        Text(c.name, style = MaterialTheme.typography.labelLarge, color = if (selected) x.accentText else x.text, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
-    }
+private class CategoryDetailState {
+    var subTab by mutableStateOf("RECOMMEND")
 }
 
 @Composable
@@ -214,37 +92,112 @@ private fun CategoryIcon(c: Category, size: androidx.compose.ui.unit.Dp) {
     }
 }
 
+/** 发现页「分类」模式：直接满屏展示 19 个官方分类大触控卡片，点击进入对应分类单集页 */
 @Composable
-internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Category) -> Unit) {
+internal fun CategoryGrid(cats: List<Category>, onPick: (Category) -> Unit) {
     val x = Xyz
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        val cols = (maxWidth / 150.dp).toInt().coerceIn(2, 8)
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-        ) {
-            all.chunked(cols).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    row.forEach { c ->
-                        val sel = c.id == selected.id
-                        val rot by animateFloatAsState(if (sel) -3f else 0f, spring(Spring.DampingRatioMediumBouncy), label = "tilt")
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .weight(1f)
-                                .rotate(rot)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(if (sel) x.accentFill else x.fill)
-                                .border(if (sel) 3.dp else 0.dp, if (sel) x.accent else Color.Transparent, RoundedCornerShape(18.dp))
-                                .pressable(pressedScale = 0.94f) { onPick(c) }
-                                .padding(vertical = 14.dp),
-                        ) {
-                            Text(c.name, style = MaterialTheme.typography.labelLarge, color = if (sel) x.accentText else x.text, maxLines = 1)
-                            Spacer(Modifier.height(6.dp))
-                            CategoryIcon(c, 40.dp)
-                        }
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 196.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        items(cats, key = { it.id }) { c ->
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 128.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(x.card)
+                    .border(1.dp, x.border, RoundedCornerShape(20.dp))
+                    .pressable(pressedScale = 0.95f) { onPick(c) }
+                    .padding(horizontal = 14.dp, vertical = 18.dp),
+            ) {
+                CategoryIcon(c, 44.dp)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    c.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = x.text,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CategoryDetailHeader(
+    name: String,
+    subTab: String,
+    refreshing: Boolean,
+    onBack: (() -> Unit)?,
+    onSelectSubTab: (String) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val wide = maxWidth >= 720.dp
+        if (wide) {
+            ScreenHeader(name, onBack) {
+                SUB_TABS.forEach { (k, label) -> Chip(label, selected = subTab == k) { onSelectSubTab(k) } }
+                RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing, onClick = onRefresh)
+            }
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                ScreenHeader(name, onBack) {
+                    RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing, onClick = onRefresh)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                ) {
+                    SUB_TABS.forEach { (k, label) -> Chip(label, selected = subTab == k) { onSelectSubTab(k) } }
+                }
+            }
+        }
+    }
+}
+
+/** 二级分类单集页：点「←」返回 19 分类网格，宽屏单行整合标题、排序与刷新 */
+@Composable
+fun CategoryDetailScreen(vm: AppViewModel, id: String, name: String, onBack: (() -> Unit)?) {
+    val st = vm.holder("cat:$id:state") { CategoryDetailState() }
+    val sub = st.subTab
+    var forceFirst by remember(id, sub) { mutableStateOf(false) }
+    val h = vm.pagedHolder<Episode>("cat:$id:eps:$sub", { it.eid }) { key ->
+        vm.repo.categoryEpisodes(id, sub, key, forceFirst).also { forceFirst = false }
+    }
+    LaunchedEffect(id, sub) { h.ensureLoaded() }
+    val playingEid by vm.player.playingEid.collectAsState()
+    val actions = EpisodeActions(vm)
+
+    Column(Modifier.fillMaxSize()) {
+        CategoryDetailHeader(
+            name = name,
+            subTab = sub,
+            refreshing = h.loading,
+            onBack = onBack,
+            onSelectSubTab = { st.subTab = it },
+            onRefresh = { forceFirst = true; h.refresh() },
+        )
+        Swap(
+            loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty()),
+            Modifier.weight(1f),
+        ) { phase ->
+            when (phase) {
+                0 -> SkeletonRows()
+                1 -> ErrorBox(h.error.orEmpty()) { forceFirst = true; h.refresh() }
+                2 -> EmptyBox("这个分类下暂时没有内容")
+                else -> AutoLoadGrid(h, h.gridState, 440.dp, verticalGap = 20.dp, horizontalGap = 20.dp) {
+                    items(h.items, key = { it.eid }) { ep ->
+                        RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
                     }
-                    repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -252,8 +205,8 @@ internal fun CategoryPanel(all: List<Category>, selected: Category, onPick: (Cat
 }
 
 @Composable
-private fun ForYouBody(vm: AppViewModel, st: RecommendState, onLoadMore: () -> Unit) {
-    val h = vm.loadHolder("tab:Recommend:all") { force -> vm.repo.recommend(force) }
+internal fun ForYouBody(vm: AppViewModel, st: RecommendState, onLoadMore: () -> Unit) {
+    val h = vm.loadHolder("tab:Discover:forYou") { force -> vm.repo.recommend(force) }
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val list = (st.prepended + h.data.orEmpty() + st.appended).distinctBy { it.eid }.take(MAX_RECOMMEND)
     CardsBody(
@@ -270,43 +223,6 @@ private fun ForYouBody(vm: AppViewModel, st: RecommendState, onLoadMore: () -> U
 }
 
 @Composable
-private fun CategoryBody(vm: AppViewModel, st: RecommendState, id: String, sub: String) {
-    var forceFirst by remember(id, sub) { mutableStateOf(false) }
-    val h = vm.pagedHolder<Episode>("tab:Recommend:cat:$id:$sub", { it.eid }) { key ->
-        vm.repo.categoryEpisodes(id, sub, key, forceFirst).also { forceFirst = false }
-    }
-    LaunchedEffect(id, sub) { h.ensureLoaded() }
-    val playingEid by vm.player.playingEid.collectAsState()
-    val actions = EpisodeActions(vm)
-    val grid = remember(id, sub) { LazyGridState() }
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-        ) {
-            SUB_TABS.forEach { (k, label) -> Chip(label, selected = sub == k) { st.subTab = k } }
-            Spacer(Modifier.weight(1f))
-            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) {
-                forceFirst = true; h.refresh()
-            }
-        }
-        Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty()), Modifier.weight(1f)) { phase ->
-            when (phase) {
-                0 -> SkeletonRows()
-                1 -> ErrorBox(h.error.orEmpty()) { forceFirst = true; h.refresh() }
-                2 -> EmptyBox("这个分类下暂时没有内容")
-                else -> AutoLoadGrid(h, grid, 440.dp, verticalGap = 20.dp, horizontalGap = 20.dp) {
-                    items(h.items, key = { it.eid }) { ep ->
-                        RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun CardsBody(
     vm: AppViewModel,
     list: List<Episode>,
@@ -318,24 +234,26 @@ private fun CardsBody(
 ) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    Swap(loadPhase(loading, error != null, false)) { phase -> when (phase) {
-        0 -> SkeletonRows()
-        1 -> ErrorBox(error.orEmpty(), retry)
-        else -> LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 440.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
-            if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂时没有推荐内容") }
-            items(list, key = { it.eid }) { ep ->
-                RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
+    Swap(loadPhase(loading, error != null, false)) { phase ->
+        when (phase) {
+            0 -> SkeletonRows()
+            1 -> ErrorBox(error.orEmpty(), retry)
+            else -> LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 440.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
+                if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂时没有推荐内容") }
+                items(list, key = { it.eid }) { ep ->
+                    RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
+                }
+                if (footer != null) item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { footer() } }
             }
-            if (footer != null) item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { footer() } }
         }
-    } }
+    }
 }
 
 @Composable

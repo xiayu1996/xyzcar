@@ -2,6 +2,7 @@ package com.ryan.xyzcar.ui
 
 import android.app.Application
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,16 +26,16 @@ import com.ryan.xyzcar.data.DebugLog
 import kotlinx.serialization.json.JsonElement
 import java.io.IOException
 
-/** 收听历史、设置放在「我的」里，与官方一致 */
-enum class Tab(val label: String) { Discover("发现"), Recommend("推荐"), Subscriptions("订阅"), Search("搜索"), Me("我的") }
+/** 4 Tab 车机导航：更新与订阅一体置首，发现合并推荐，搜索唯一全局入口，我的放历史与设置 */
+enum class Tab(val label: String) { Subscriptions("订阅"), Discover("发现"), Search("搜索"), Me("我的") }
 
 sealed class Route(val key: String) {
     data class Home(val tab: Tab) : Route("tab:${tab.name}")
     data class PodcastDetail(val pid: String) : Route("pod:$pid")
     data class EpisodeDetail(val episode: Episode) : Route("ep:${episode.eid}")
     data class TopListRoute(val category: String, val title: String) : Route("top:$category")
+    data class CategoryDetail(val id: String, val name: String) : Route("cat:$id")
     data object EditorPicks : Route("picks")
-    data object SubsShows : Route("subs-shows")
     data object History : Route("history")
     data object Queue : Route("queue")
     data object Diagnostics : Route("diag")
@@ -102,6 +103,7 @@ class PagedHolder<T>(
     var end by mutableStateOf(false)
     var loadedOnce by mutableStateOf(false)
     val listState = LazyListState()
+    val gridState = LazyGridState()
     private var key: JsonElement? = null
 
     fun refresh() {
@@ -356,9 +358,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /** 「发现」页的「分类」入口也会打开它 */
-    var categoriesOpen by mutableStateOf(false)
-
     val stack = mutableStateListOf<Route>(Route.Home(Tab.Subscriptions))
     val current: Route get() = stack.last()
     val currentTab: Tab get() = (stack.first() as? Route.Home)?.tab ?: Tab.Subscriptions
@@ -386,7 +385,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: Tab) {
         if (stack.size == 1 && currentTab == tab) return
-        navDir = if (tab.ordinal >= currentTab.ordinal) NavDir.TabDown else NavDir.TabUp
+        navDir = tabTransitionDir(currentTab, tab)
         val leaving = stack.drop(1).map { it.key }
         stack.clear()
         stack.add(Route.Home(tab))

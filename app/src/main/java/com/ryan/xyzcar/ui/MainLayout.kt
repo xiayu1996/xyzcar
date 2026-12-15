@@ -30,12 +30,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Subscriptions
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Search
@@ -79,9 +77,8 @@ internal val MotionEase = CubicBezierEasing(0.35f, 0f, 0.35f, 1f)
 private val PlayerEase = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
 fun Tab.icon(selected: Boolean): ImageVector = when (this) {
-    Tab.Discover -> if (selected) Icons.Filled.Explore else Icons.Outlined.Explore
-    Tab.Recommend -> if (selected) Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome
     Tab.Subscriptions -> if (selected) Icons.Filled.Subscriptions else Icons.Outlined.Subscriptions
+    Tab.Discover -> if (selected) Icons.Filled.Explore else Icons.Outlined.Explore
     Tab.Search -> if (selected) Icons.Filled.Search else Icons.Outlined.Search
     Tab.Me -> if (selected) Icons.Filled.Person else Icons.Outlined.Person
 }

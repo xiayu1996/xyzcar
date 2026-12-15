@@ -35,7 +35,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -59,9 +58,10 @@ import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.ui.AppViewModel
+import com.ryan.xyzcar.ui.DiscoverMode
 import com.ryan.xyzcar.ui.Route
-import com.ryan.xyzcar.ui.Tab
 import com.ryan.xyzcar.ui.components.AutoLoadList
+import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
@@ -73,85 +73,176 @@ import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 
-private class DiscoverExtra {
+private class DiscoverState {
+    var mode by mutableStateOf(DiscoverMode.ForYou)
     var topTab by mutableStateOf(0)
 }
 
+/** 发现页单行工具栏：合并原发现与推荐为「为你推荐 | 热门榜单 | 分类」，移除重复搜索与多余下拉框 */
 @Composable
-fun SearchPill(modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val x = Xyz
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(18.dp))
-            .background(x.fill)
-            .pressable(pressedScale = 0.98f) { onClick() }
-            .padding(horizontal = 22.dp),
-    ) {
-        Icon(Icons.Filled.Search, null, tint = x.sub, modifier = Modifier.size(28.dp))
-        Spacer(Modifier.width(10.dp))
-        Text("搜索节目、单集", style = MaterialTheme.typography.bodyLarge, color = x.sub, maxLines = 1)
+internal fun DiscoverTopBar(
+    mode: DiscoverMode,
+    refreshing: Boolean,
+    onSelectMode: (DiscoverMode) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 560.dp
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+        ) {
+            DiscoverMode.entries.forEach { m ->
+                val label = if (compact) {
+                    when (m) {
+                        DiscoverMode.ForYou -> "推荐"
+                        DiscoverMode.Square -> "榜单"
+                        DiscoverMode.Categories -> "分类"
+                    }
+                } else m.label
+                Chip(label, selected = mode == m) { onSelectMode(m) }
+            }
+            Spacer(Modifier.weight(1f))
+            val refreshLabel = if (mode == DiscoverMode.ForYou) "换一批" else "刷新"
+            RoundIconButton(Icons.Filled.Refresh, refreshLabel, plain = true, enabled = !refreshing, onClick = onRefresh)
+        }
     }
 }
 
-/** 公共广场：榜单、编辑精选、发现专题与精选节目；个性化「为你推荐」与分类选听归属「推荐」页 */
+/** 合并后的发现页：默认「为你推荐」，页内单行切换「热门榜单（原公共广场）」与「分类（19 个官方分类网格）」 */
 @Composable
 fun DiscoverScreen(vm: AppViewModel) {
-    val h = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discoverSquare(force) }
-    val extra = vm.holder("tab:Discover:extra") { DiscoverExtra() }
-    LaunchedEffect(Unit) { h.ensureLoaded() }
+    val st = vm.holder("tab:Discover:state") { DiscoverState() }
+    val rec = vm.holder("tab:Discover:rec") { RecommendState() }
+    val square = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discoverSquare(force) }
+    val cats = vm.loadHolder("tab:Discover:cats") { _ -> vm.repo.categories() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val screenW = maxWidth
-        val narrow = screenW < Dims.narrow
-        Column(Modifier.fillMaxSize()) {
-            ScreenHeader("发现", onBack = null) {
-                RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
-                if (narrow) RoundIconButton(Icons.Filled.Search, "搜索") { vm.selectTab(Tab.Search) }
-                else SearchPill(Modifier.width((screenW * 0.34f).coerceIn(200.dp, 360.dp))) { vm.selectTab(Tab.Search) }
-            }
-            LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
-                val sections = h.data
-                val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
-                if (phase < 3) item("state") {
-                    Swap(phase, Modifier.animateItem()) { p ->
-                        when (p) {
+    LaunchedEffect(st.mode) {
+        when (st.mode) {
+            DiscoverMode.Square -> square.ensureLoaded()
+            DiscoverMode.Categories -> cats.ensureLoaded()
+            DiscoverMode.ForYou -> Unit
+        }
+    }
+
+    fun fetchRecommendBatch(prepend: Boolean) {
+        if (rec.refreshing || rec.loadingMore) return
+        if (prepend) rec.refreshing = true else rec.loadingMore = true
+        vm.viewModelScope.launch {
+            runCatching { vm.repo.refreshRecommendBatch() }
+                .onSuccess { batch ->
+                    if (batch.isNotEmpty()) {
+                        if (prepend) rec.prepended = (batch + rec.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                        else rec.appended = (rec.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
+                    }
+                }
+                .onFailure { vm.player.messages.value = com.ryan.xyzcar.ui.errorText(it) }
+            rec.refreshing = false
+            rec.loadingMore = false
+        }
+    }
+
+    val refreshing = when (st.mode) {
+        DiscoverMode.ForYou -> rec.refreshing || rec.loadingMore
+        DiscoverMode.Square -> square.loading
+        DiscoverMode.Categories -> cats.loading
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        DiscoverTopBar(
+            mode = st.mode,
+            refreshing = refreshing,
+            onSelectMode = { st.mode = it },
+            onRefresh = {
+                when (st.mode) {
+                    DiscoverMode.ForYou -> fetchRecommendBatch(prepend = true)
+                    DiscoverMode.Square -> square.load(true)
+                    DiscoverMode.Categories -> cats.load(true)
+                }
+            },
+        )
+
+        AnimatedContent(
+            targetState = st.mode,
+            transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(150)) },
+            label = "discoverMode",
+            modifier = Modifier.weight(1f),
+        ) { mode ->
+            when (mode) {
+                DiscoverMode.ForYou -> ForYouBody(vm, rec) { fetchRecommendBatch(prepend = false) }
+                DiscoverMode.Square -> DiscoverSquareBody(vm, square, st, playingEid, actions)
+                DiscoverMode.Categories -> {
+                    val list = cats.data.orEmpty()
+                    Swap(loadPhase(cats.data == null && cats.loading, cats.data == null && cats.error != null, cats.data != null && list.isEmpty())) { phase ->
+                        when (phase) {
                             0 -> SkeletonRows()
-                            1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
-                            else -> EmptyBox("暂时没有广场内容")
+                            1 -> ErrorBox(cats.error.orEmpty()) { cats.load(true) }
+                            2 -> EmptyBox("暂时没有分类内容")
+                            else -> CategoryGrid(list) { c -> vm.push(Route.CategoryDetail(c.id, c.name)) }
                         }
                     }
                 }
-                val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
-                var topsShown = false
-                sections?.forEachIndexed { i, sec ->
-                    if (sec.topCategory.isNotEmpty()) {
-                        if (!topsShown && tops.isNotEmpty()) {
-                            topsShown = true
-                            item("tops") {
-                                TopListsBlock(modifier = Modifier.animateItem(), tops = tops, selected = extra.topTab, onSelect = { extra.topTab = it }, playingEid = playingEid, onOpen = actions::open, onPlay = actions::play) { t ->
-                                    vm.push(Route.TopListRoute(t.topCategory, t.title))
-                                }
-                            }
-                        }
-                        return@forEachIndexed
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverSquareBody(
+    vm: AppViewModel,
+    h: com.ryan.xyzcar.ui.LoadHolder<List<DiscoverySection>>,
+    st: DiscoverState,
+    playingEid: String?,
+    actions: EpisodeActions,
+) {
+    LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
+        val sections = h.data
+        val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
+        if (phase < 3) item("state") {
+            Swap(phase, Modifier.animateItem()) { p ->
+                when (p) {
+                    0 -> SkeletonRows()
+                    1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
+                    else -> EmptyBox("暂时没有广场内容")
+                }
+            }
+        }
+        val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
+        var topsShown = false
+        sections?.forEachIndexed { i, sec ->
+            if (sec.topCategory.isNotEmpty()) {
+                if (!topsShown && tops.isNotEmpty()) {
+                    topsShown = true
+                    item("tops") {
+                        TopListsBlock(
+                            modifier = Modifier.animateItem(),
+                            tops = tops,
+                            selected = st.topTab,
+                            onSelect = { st.topTab = it },
+                            playingEid = playingEid,
+                            onOpen = actions::open,
+                            onPlay = actions::play,
+                        ) { t -> vm.push(Route.TopListRoute(t.topCategory, t.title)) }
                     }
-                    item("sec-$i-title") {
-                        Box(Modifier.animateItem()) {
-                            if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
-                            else SectionTitle(sec.title)
-                        }
-                    }
-                    if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
-                    if (sec.episodes.isNotEmpty()) {
-                        item("sec-$i-pager") {
-                            Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
-                        }
-                    }
+                }
+                return@forEachIndexed
+            }
+            item("sec-$i-title") {
+                Box(Modifier.animateItem()) {
+                    if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
+                    else SectionTitle(sec.title)
+                }
+            }
+            if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
+            if (sec.episodes.isNotEmpty()) {
+                item("sec-$i-pager") {
+                    Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
                 }
             }
         }
