@@ -1053,3 +1053,24 @@
 - [x] `app/build.gradle.kts` 递增 `versionCode` `12 → 13`、`versionName` `0.1.4 → 0.1.5`。
 - [x] 同步 `CHANGELOG.md`（新增 `## v0.1.5` 中文更新说明）、`docs/PRD.md` 及对应版本号的 Paparazzi 界面截图。
 - [x] 全套发版门禁 `./scripts/release-check.sh v0.1.5` 通过后合并至 `main` 并推送 `main` 与 `v0.1.5` 标签触发 CI 发布。
+
+
+## 2026-12-15 记录 068 · 车机 4 Tab 导航与界面精简（回应 GitHub Issue #5）
+
+起因：
+- 回应 GitHub Issue #5 屏效与导航精简建议（同时经用户确认关闭 Issue #4），经双模型（GPT-6.3 Astra & Claude Opus 5.5）前置评审与车机交互原型预览，按 `.claude/rules/feature-workflow.md` 分 Slice 实现（规格与原型位于 `docs/specs/nav-streamline/`）。
+
+本次改动：
+- [x] **4 Tab 一级导航（D1–D4）**：`AppViewModel.kt` / `MainLayout.kt` / `ContentArea.kt` 精简为 `订阅 · 发现 · 搜索 · 我的`（默认首页为「订阅」），移除 `Tab.Recommend` 与独立二级路由 `Route.SubsShows`；`car-kit.js` 向后兼容支持 `config.tabs`。
+- [x] **「订阅」更新流与节目墙一体 + 单行自适应顶栏（D5、D7）**：`SubscriptionsScreen.kt` 去掉 84dp `ScreenHeader("更新")` 与重叠的「正在听」（跨端在听继续保留在「我的 → 收听历史」），将「未听 + 在听 / 全部 | 节目 · N | 刷新」压平为单行工具栏；内容逻辑宽 `< 600dp`（如 1/3 窄分屏特大档）自动折叠为大触控单选浮层，零溢出零横滑；`PagedHolder` 持久化 `gridState`，进入节目详情再返回保留原滚动位。
+- [x] **「发现」合并原发现广场与推荐/分类 + 去重复搜索（D6）**：`DiscoverScreens.kt` & `RecommendScreen.kt` 合并为单行切换 `为你推荐（默认）| 榜单精选 | 分类`，删除重复 `SearchPill` 与旧 `RecommendScreen`；分类选择按钮改用描边 + 箭头样式区分于搜索框；`LibraryScreens.kt` 移除 `SearchScreen` 冗余大标题使输入框置顶直达。
+- [x] **验证结果**：新增纯单测 `NavStreamlineTest.kt`，同步更新 `UiSnapshots.kt` 与 `docs/screenshots/index.html`；`./gradlew recordPaparazziDebug` 截图逐张目视核对（标准/特大深色/1/3 分屏/发现推荐与榜单/搜索均清晰无裁切）；`./scripts/check-code.sh`（0 项警告）、`./gradlew testDebugUnitTest -PpureUnitTests`、`./gradlew lintDebug`、`./gradlew compileReleaseKotlin` 全部通过；尚未 commit / push 或回复 Issue #5，待用户确认。
+- [x] 云端 Test Lab 回归（`.testlab/20261215-154045`，`matrix-30ss4cgjqlgbx`）：`MediumTablet.arm` API 32 横屏（34 张截图）与竖屏（40 张截图）均 `Passed`，logcat 0 崩溃 0 ANR，4 Tab 导航、订阅单行顶栏、发现合并页、搜索页、节目/单集详情与全屏播放页均渲染正常无错位。
+- [x] 发现页二轮打磨：三项定名为「为你推荐 / 热门榜单 / 分类」；移除右上角多余分类下拉框，「分类」直接满屏展示 19 个官方分类大图标网格，点击进入二级 `Route.CategoryDetail`（宽屏顶部单行整合 `← 分类名` 与 `推荐 / 热门 / 全部` + 刷新），全量门禁与截图回归全部通过。
+
+
+## 2026-12-15 记录 069 · 发布 v0.1.6（versionCode 14）
+
+- [x] `app/build.gradle.kts` 递增 `versionCode` `13 → 14`、`versionName` `0.1.5 → 0.1.6`。
+- [x] 同步 `CHANGELOG.md`（新增 `## v0.1.6` 中文更新说明）、`README.md`、`docs/PRD.md`、`docs/cloud-test.md`、`docs/screenshots/index.html` 与带 `v0.1.6` 版本号的 Paparazzi 界面截图。
+- [x] 通过 `./scripts/release-check.sh v0.1.6` 全套发版门禁后提交推送 `main` 与 `v0.1.6` 标签触发 CI 发布，并回复关联 GitHub Issue #5。

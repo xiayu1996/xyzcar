@@ -21,8 +21,8 @@ android {
         applicationId = "com.ryan.xyzcar"
         minSdk = 24
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.1.5"
+        versionCode = 14
+        versionName = "0.1.6"
     }
 
     signingConfigs {
