@@ -13,7 +13,12 @@ import com.ryan.xyzcar.data.TopList
 import com.ryan.xyzcar.data.TranscriptLine
 import com.ryan.xyzcar.data.User
 import com.ryan.xyzcar.data.lite
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,6 +30,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,10 +41,27 @@ import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-class ApiException(val status: Int, message: String) : IOException(message)
+class ApiException(val status: Int, message: String, val retryable: Boolean = false) : IOException(message)
+
+class ResponseFormatException(message: String) : IOException(message)
 
 class AuthExpiredException : IOException("登录已过期，请重新登录")
+
+class AccountSwitchedException : IOException("账号已切换")
+
+/** 严格按异常类型判断是否允许同步重试：绝不重试取消、登录失效、账号切换、格式异常、4xx 与本地刷新冷却 429 */
+fun isRetryableSyncError(e: Throwable): Boolean = when (e) {
+    is CancellationException -> false
+    is AuthExpiredException -> false
+    is AccountSwitchedException -> false
+    is ResponseFormatException -> false
+    is ApiException -> e.retryable || e.status == 408 || e.status >= 500
+    is IOException -> true
+    else -> false
+}
 
 /** 接口参考 ultrazg/xyz。appVersion / appBuild 太旧会被服务端拒绝，登录验证工具可用环境变量临时覆盖 */
 class XyzApi(
@@ -57,6 +80,24 @@ class XyzApi(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    /** 高优先级进度同步短超时通道：共享连接池，避免车库弱网连接假死卡满 15 秒 */
+    private val syncHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    /** 刷新 token 专用有限超时通道：已发出的轮换事务在独立作用域安全完成，防起播取消丢新 refresh token */
+    private val refreshHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val mediaHttp: OkHttpClient = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
 
@@ -122,35 +163,69 @@ class XyzApi(
     /** 切换账号与刷新互斥，保证新 token 写回发起刷新的那个账号 */
     suspend fun <T> withAuthLock(block: () -> T): T = refreshLock.withLock { block() }
 
-    /** 中途切换了账号就放弃，不拿新账号去刷新或重试 */
-    private suspend fun exec(call: Call): JsonObject = withContext(Dispatchers.IO) {
+    private data class HttpResult(
+        val code: Int,
+        val successful: Boolean,
+        val body: String,
+        val headers: okhttp3.Headers,
+    )
+
+    /**
+     * 支持协程取消的异步执行与响应读取：
+     * - 在 OkHttp onResponse 回调内通过 use{} 完成读取并立即关闭连接，彻底消灭响应泄漏窗口
+     * - 协程超时或取消时调用 call.cancel()，同步中断慢响应体读取
+     */
+    private suspend fun OkHttpClient.awaitExecuteAndRead(req: Request): HttpResult = suspendCancellableCoroutine { cont ->
+        val call = newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: okhttp3.Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                try {
+                    val result = response.use { r ->
+                        HttpResult(r.code, r.isSuccessful, r.body?.string().orEmpty(), r.headers)
+                    }
+                    if (cont.isActive) cont.resume(result)
+                } catch (e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+            }
+        })
+    }
+
+    /** 中途切换了账号就放弃，不拿新账号去刷新或重试；fast = true 走短超时可取消通道，仍复用同一套 refreshLock */
+    private suspend fun exec(call: Call, fast: Boolean = false): JsonObject = withContext(Dispatchers.IO) {
         if (!tokens.isLoggedIn) throw AuthExpiredException()
+        val client = if (fast) syncHttp else http
         val account = tokens.accountId
         val sentToken = tokens.accessToken
-        val first = http.newCall(build(call)).execute()
+        val first = client.awaitExecuteAndRead(build(call))
         if (first.code == 401) {
-            first.close()
-            if (tokens.accountId != account) throw IOException("账号已切换")
-            refreshToken(sentToken)
-            if (tokens.accountId != account) throw IOException("账号已切换")
-            val second = http.newCall(build(call)).execute()
+            if (tokens.accountId != account) throw AccountSwitchedException()
+            refreshToken(sentToken, fast = fast)
+            if (tokens.accountId != account) throw AccountSwitchedException()
+            val second = client.awaitExecuteAndRead(build(call))
             if (second.code == 401) {
-                second.close()
                 // 刚刷新成功还被拒：登录态本身是好的（刷新接口认它），是这个接口不认，不能因此退出登录
                 throw ApiException(401, "这个功能暂时用不了（服务端拒绝，HTTP 401）")
             }
-            return@withContext parse(second).also { if (tokens.accountId != account) throw IOException("账号已切换") }
+            return@withContext parse(second).also { if (tokens.accountId != account) throw AccountSwitchedException() }
         }
         // 慢请求在切换账号之后才返回：丢掉，免得旧账号的数据进了新账号的缓存
-        parse(first).also { if (tokens.accountId != account) throw IOException("账号已切换") }
+        parse(first).also { if (tokens.accountId != account) throw AccountSwitchedException() }
     }
 
-    private fun parse(resp: Response): JsonObject = resp.use {
-        val text = it.body?.string().orEmpty()
-        if (!it.isSuccessful) throw ApiException(it.code, "请求失败（HTTP ${it.code}）")
+    private fun parse(resp: HttpResult): JsonObject {
+        val text = resp.body
+        if (!resp.successful) {
+            val retryable = resp.code == 408 || resp.code >= 500
+            throw ApiException(resp.code, "请求失败（HTTP ${resp.code}）", retryable = retryable)
+        }
         if (text.isBlank()) return JsonObject(emptyMap())
-        val el = runCatching { json.parseToJsonElement(text) }.getOrElse { throw ApiException(it.hashCode(), "返回内容无法解析") }
-        el as? JsonObject ?: JsonObject(mapOf("data" to el))
+        val el = runCatching { json.parseToJsonElement(text) }.getOrElse { throw ResponseFormatException("返回内容无法解析") }
+        return el as? JsonObject ?: JsonObject(mapOf("data" to el))
     }
 
     // 只做扫码登录：2026-11 实测短信验证码接口都要求阿里云人机验证 captchaVerifyParam，只能在官方页面由真人完成
@@ -226,45 +301,53 @@ class XyzApi(
         }
     }
 
-    private fun tokensFrom(resp: Response, o: JsonObject?): Pair<String, String> {
-        val cookies = resp.headers("Set-Cookie").associate { c ->
+    private fun tokensFrom(headers: okhttp3.Headers, o: JsonObject?): Pair<String, String> {
+        val cookies = headers.values("Set-Cookie").associate { c ->
             val kv = c.substringBefore(';'); kv.substringBefore('=').trim() to kv.substringAfter('=', "").trim()
         }
-        fun find(name: String) = resp.header(name).orEmpty()
+        fun find(name: String) = headers[name].orEmpty()
             .ifEmpty { o.str(name) }.ifEmpty { o.obj("data").str(name) }.ifEmpty { cookies[name].orEmpty() }
         return find("x-jike-access-token") to find("x-jike-refresh-token")
     }
 
+    private fun tokensFrom(resp: Response, o: JsonObject?): Pair<String, String> = tokensFrom(resp.headers, o)
+
     /**
      * 只在 401 时刷新，不定时、不提前。同一账号两次刷新至少隔 [MIN_REFRESH_INTERVAL_MS]，
-     * 免得接口本身不认 token 或 5xx / 断网时每个请求都去刷新；用单调时钟，不受车机改时间影响
+     * 免得接口本身不认 token 或 5xx / 断网时每个请求都去刷新；用单调时钟，不受车机改时间影响。
+     * M9: 刷新事务在独立 [refreshScope] 内完整落盘新轮换的 refresh token，起播方超时取消等待时绝不丢失凭证。
      */
-    suspend fun refreshToken(staleAccess: String?) = refreshLock.withLock {
-        if (tokens.accessToken != staleAccess && tokens.accessToken != null) return@withLock // 别人已经刷新过
-        val account = tokens.accountId
-        val last = lastRefreshAttempt[account] ?: 0L
-        if (last != 0L && clock() - last < MIN_REFRESH_INTERVAL_MS * 1_000_000) {
-            throw ApiException(429, "刚刷新过登录态，请稍后再试")
-        }
-        lastRefreshAttempt[account] = clock()
-        withContext(Dispatchers.IO) {
-            val refresh = tokens.refreshToken ?: throw AuthExpiredException()
-            // 2026-11 实测每次刷新都会换新 refresh token；只有 401 算登录过期，5xx 和网络错误保留登录态
-            val req = Request.Builder().url("$base/app_auth_tokens.refresh")
-                .iosHeaders(abtest = null, withTime = false)
-                .header("x-jike-refresh-token", refresh)
-                .post("null".toByteArray().toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (resp.code == 401) { tokens.expire(tokens.accountId); throw AuthExpiredException() }
-                if (!resp.isSuccessful) throw ApiException(resp.code, "刷新登录态失败（HTTP ${resp.code}），稍后会自动重试")
+    suspend fun refreshToken(staleAccess: String?, fast: Boolean = false) {
+        val tx = refreshScope.async {
+            refreshLock.withLock {
+                if (tokens.accessToken != staleAccess && tokens.accessToken != null) return@withLock // 别人已经刷新过
+                val account = tokens.accountId
+                val last = lastRefreshAttempt[account] ?: 0L
+                if (last != 0L && clock() - last < MIN_REFRESH_INTERVAL_MS * 1_000_000) {
+                    throw ApiException(429, "刚刷新过登录态，请稍后再试")
+                }
+                lastRefreshAttempt[account] = clock()
+                val refresh = tokens.refreshToken ?: throw AuthExpiredException()
+                // 2026-11 实测每次刷新都会换新 refresh token；只有 401 算登录过期，5xx 和网络错误保留登录态
+                val req = Request.Builder().url("$base/app_auth_tokens.refresh")
+                    .iosHeaders(abtest = null, withTime = false)
+                    .header("x-jike-refresh-token", refresh)
+                    .post("null".toByteArray().toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType()))
+                    .build()
+                // M5: 所有刷新事务统一走有限超时 refreshHttp（8s），避免挂死或状态长期不确定
+                val resp = refreshHttp.awaitExecuteAndRead(req)
+                val text = resp.body
+                if (resp.code == 401) { tokens.expire(account); throw AuthExpiredException() }
+                if (!resp.successful) throw ApiException(resp.code, "刷新登录态失败（HTTP ${resp.code}），稍后会自动重试", retryable = resp.code == 408 || resp.code >= 500)
                 val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-                val (access, newRefresh) = tokensFrom(resp, o)
-                if (access.isEmpty()) throw ApiException(resp.code, "刷新登录态失败：响应里没有新的 token，稍后会自动重试")
-                tokens.save(access, newRefresh.ifEmpty { refresh })
+                val (access, newRefresh) = tokensFrom(resp.headers, o)
+                if (access.isEmpty()) throw ResponseFormatException("刷新登录态失败：响应里没有新的 token")
+                if (tokens.accountId == account) {
+                    tokens.save(access, newRefresh.ifEmpty { refresh })
+                }
             }
         }
+        tx.await()
     }
 
     /** sortBy=latestEpisodePubDate 按最新单集倒序（2026-11 实测可用，与官方默认排序一致） */
@@ -308,8 +391,11 @@ class XyzApi(
         return Page(r.arr("data").mapObj { parseListEpisode(it) }, r["loadMoreKey"].nonNull())
     }
 
-    suspend fun episode(eid: String): Episode =
-        parseEpisode(exec(Call("GET", "/v1/episode/get?eid=$eid")).obj("data") ?: throw ApiException(0, "单集不存在"))
+    suspend fun episode(eid: String, fast: Boolean = false): Episode {
+        val ep = parseEpisode(exec(Call("GET", "/v1/episode/get?eid=$eid"), fast = fast).obj("data") ?: throw ApiException(0, "单集不存在"))
+        if (ep.eid != eid) throw ResponseFormatException("单集详情 eid 与请求不一致")
+        return ep
+    }
 
     /** eid → 已播放秒数 */
     suspend fun progress(eids: List<String>): Map<String, Int> {
@@ -319,12 +405,30 @@ class XyzApi(
         return r.arr("data").mapObj { it.str("eid") to it.int("progress") }.toMap()
     }
 
-    /** eid → (已播放秒数, playedAt ISO 时间) */
-    suspend fun progressWithTime(eids: List<String>): Map<String, Pair<Int, String>> {
+    /** eid → (已播放秒数, playedAt ISO 时间)；同步专用，严格校验响应结构、数值有限性与查询身份 */
+    suspend fun progressWithTime(eids: List<String>, fast: Boolean = false): Map<String, Pair<Int, String>> {
         if (eids.isEmpty()) return emptyMap()
+        val requested = eids.toSet()
         val body = buildJsonObject { put("eids", JsonArray(eids.map { JsonPrimitive(it) })) }
-        val r = exec(Call("POST", "/v1/playback-progress/list", body, abtest = null))
-        return r.arr("data").mapObj { it.str("eid") to (it.int("progress") to it.str("playedAt")) }.toMap()
+        val r = exec(Call("POST", "/v1/playback-progress/list", body, abtest = null), fast = fast)
+        val arr = r["data"] as? JsonArray ?: throw ResponseFormatException("进度响应缺少合法 data 数组")
+        val out = LinkedHashMap<String, Pair<Int, String>>(arr.size)
+        for (el in arr) {
+            val obj = el as? JsonObject ?: throw ResponseFormatException("进度条目格式异常")
+            val eid = obj.str("eid")
+            if (eid.isEmpty() || eid !in requested) throw ResponseFormatException("进度条目 eid 不在请求集合中")
+            val rawProg = (obj["progress"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content
+                ?: throw ResponseFormatException("进度条目缺少 progress")
+            val d = rawProg.toDoubleOrNull()
+            if (d == null || !d.isFinite() || d < 0.0 || d > MAX_PROGRESS_SEC) {
+                throw ResponseFormatException("进度条目 progress 数值非法")
+            }
+            val entry = d.toInt() to obj.str("playedAt")
+            val prev = out[eid]
+            if (prev != null && prev != entry) throw ResponseFormatException("进度条目存在冲突重复 eid")
+            out[eid] = entry
+        }
+        return out
     }
 
     suspend fun updateProgress(items: List<PendingProgress>) {
@@ -361,10 +465,19 @@ class XyzApi(
     /** 返回里还有手机号等字段，只取 uid、昵称和头像 */
     suspend fun profile(): User = XyzParser.parseUser(exec(Call("GET", "/v1/profile/get")).obj("data"))
 
-    suspend fun history(loadMoreKey: JsonElement? = null): Page<Episode> {
+    suspend fun history(loadMoreKey: JsonElement? = null, fast: Boolean = false): Page<Episode> {
         val body = buildJsonObject { if (loadMoreKey != null && loadMoreKey !is JsonNull) put("loadMoreKey", loadMoreKey) }
-        val r = exec(Call("POST", "/v1/episode-played/list-history", body, abtest = null))
-        return Page(r.arr("data").mapObj { it.obj("episode")?.let { e -> parseListEpisode(e) } }.filterNotNull(), r["loadMoreKey"].nonNull())
+        val r = exec(Call("POST", "/v1/episode-played/list-history", body, abtest = null), fast = fast)
+        val arr = r["data"] as? JsonArray ?: throw ResponseFormatException("历史响应缺少合法 data 数组")
+        val items = ArrayList<Episode>(arr.size)
+        for (el in arr) {
+            val obj = el as? JsonObject ?: throw ResponseFormatException("历史条目格式异常")
+            val epObj = obj.obj("episode") ?: throw ResponseFormatException("历史条目缺少 episode")
+            val ep = parseListEpisode(epObj)
+            if (ep.eid.isEmpty()) throw ResponseFormatException("历史条目缺少 eid")
+            items += ep
+        }
+        return Page(items, r["loadMoreKey"].nonNull())
     }
 
     suspend fun discovery(loadMoreKey: String? = null): Pair<List<DiscoverySection>, String?> {
@@ -505,6 +618,7 @@ class XyzApi(
         const val APP_BUILD = "2908"
         const val OS_VERSION = "26.2.1"
         const val MODEL = "iPhone18,1"
+        private const val MAX_PROGRESS_SEC = 86_400.0 * 30.0
         private val JSON_TYPE = "application/json".toMediaType()
     }
 }

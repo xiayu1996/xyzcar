@@ -82,6 +82,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawWithCache
@@ -315,6 +316,7 @@ private fun PlayFab(
     bg: Color,
     fg: Color,
     onClick: () -> Unit,
+    resolving: Boolean = false,
     progress: Float? = null,
     instantProgress: Boolean = false,
     minTouch: Dp = Dims.touch,
@@ -324,7 +326,7 @@ private fun PlayFab(
         animationSpec = tween(if (instantProgress) 0 else 450),
         label = "fabProgress",
     )
-    // 缓冲持续超过 600ms 才切转圈，避免拖动进度条或瞬时抖动时闪烁
+    // 缓冲持续超过 600ms 才切转圈，避免拖动进度条或瞬时抖动时闪烁；主动起播同步等待（resolving）则立即反馈
     var showBuffering by remember { mutableStateOf(false) }
     LaunchedEffect(buffering, enabled) {
         if (buffering && enabled) {
@@ -334,6 +336,7 @@ private fun PlayFab(
             showBuffering = false
         }
     }
+    val showSpinner = resolving || showBuffering
     val scope = rememberCoroutineScope()
     val pulse = remember { Animatable(0f) }
     val bounce = remember { Animatable(1f) }
@@ -442,7 +445,7 @@ private fun PlayFab(
                     else Modifier,
                 ),
         ) {
-            androidx.compose.animation.Crossfade(showBuffering, animationSpec = tween(220), label = "fabBuf") { buf ->
+            androidx.compose.animation.Crossfade(showSpinner, animationSpec = tween(220), label = "fabBuf") { buf ->
                 if (buf) CircularProgressIndicator(Modifier.size(innerSize * 0.42f), color = fg, strokeWidth = 3.dp)
                 else MorphPlayPauseIcon(playing = playing, tint = fg, modifier = Modifier.size(innerSize * 0.48f))
             }
@@ -456,6 +459,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
     val x = Xyz
     val ep = state.episode
     val accent = MaterialTheme.colorScheme.primary
+    val showSkeleton = state.syncingBar && !state.isPlaying && !state.buffering && !state.resolving
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = maxWidth >= 760.dp
         val tight = maxWidth < 400.dp
@@ -467,33 +471,56 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                 .fillMaxWidth()
                 .height(Dims.miniPlayer)
                 .card(RoundedCornerShape(24.dp), x.card, x.shadow, x.border, 18.dp)
-                .pressable(enabled = ep != null, pressedScale = 0.985f) { a.expand() },
+                .pressable(enabled = ep != null && !showSkeleton, pressedScale = 0.985f) { a.expand() },
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = if (tight) 6.dp else 10.dp)) {
-                if (wide) SkipButton(false, x.text, 44.dp, ep != null, a.back)
-                PlayFab(state.isPlaying, state.buffering, ep != null, fabSize, accent, MaterialTheme.colorScheme.onPrimary, a.toggle, minTouch = qTouch)
-                if (wide) SkipButton(true, x.text, 44.dp, ep != null, a.forward)
+                if (wide) SkipButton(false, x.text, 44.dp, ep != null && !showSkeleton, a.back)
+                PlayFab(
+                    playing = state.isPlaying,
+                    buffering = state.buffering,
+                    enabled = ep != null || showSkeleton || state.resolving,
+                    size = fabSize,
+                    bg = accent,
+                    fg = MaterialTheme.colorScheme.onPrimary,
+                    onClick = a.toggle,
+                    resolving = state.resolving,
+                    minTouch = qTouch,
+                )
+                if (wide) SkipButton(true, x.text, 44.dp, ep != null && !showSkeleton, a.forward)
                 Spacer(Modifier.width(if (wide) 14.dp else if (tight) 8.dp else 10.dp))
-                AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(300)) + scaleIn(initialScale = 0.9f)) togetherWith fadeOut(tween(200)) }, label = "miniCover") { e ->
-                    Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = 10.dp)
-                }
-                Spacer(Modifier.width(if (tight) 10.dp else 14.dp))
-                Column(Modifier.weight(1f)) {
-                    AnimatedContent(ep?.title, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) }, label = "miniTitle") { title ->
-                        Text(
-                            title ?: "暂无播放", style = MaterialTheme.typography.titleSmall, color = if (title != null) x.text else x.sub,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+                AnimatedContent(
+                    targetState = showSkeleton,
+                    transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
+                    modifier = Modifier.weight(1f),
+                    label = "miniSyncBody",
+                ) { skeleton ->
+                    if (skeleton) {
+                        MiniPlayerSkeletonBody(coverSize, tight)
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            AnimatedContent(ep, contentKey = { it?.eid }, transitionSpec = { (fadeIn(tween(300)) + scaleIn(initialScale = 0.9f)) togetherWith fadeOut(tween(200)) }, label = "miniCover") { e ->
+                                Cover(e?.coverUrl.orEmpty(), coverSize, title = e?.podcastTitle.orEmpty(), color = e?.color, radius = 10.dp)
+                            }
+                            Spacer(Modifier.width(if (tight) 10.dp else 14.dp))
+                            Column(Modifier.weight(1f)) {
+                                AnimatedContent(ep?.title, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) }, label = "miniTitle") { title ->
+                                    Text(
+                                        title ?: "暂无播放", style = MaterialTheme.typography.titleSmall, color = if (title != null) x.text else x.sub,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    when {
+                                        ep == null -> "选择单集开始收听"
+                                        state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
+                                        else -> ep.podcastTitle
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium), color = x.sub,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
-                    Text(
-                        when {
-                            ep == null -> "选择单集开始收听"
-                            state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
-                            else -> ep.podcastTitle
-                        },
-                        style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium), color = x.sub,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
                 }
                 Box {
                     RoundIconButton(Icons.AutoMirrored.Filled.QueueMusic, "播放列表", size = qTouch, minTouch = qTouch, plain = true, tint = x.text, onClick = a.openQueue)
@@ -505,7 +532,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                     }
                 }
             }
-            if (ep != null && state.durationMs > 0) {
+            if (!showSkeleton && ep != null && state.durationMs > 0) {
                 val p by animateFloatAsState((state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f), tween(450), label = "miniProgress")
                 val track = accent.copy(alpha = 0.28f)
                 Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 24.dp, vertical = 5.dp).height(3.dp)) {
@@ -514,6 +541,21 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                     drawRoundRect(accent, size = Size(size.width * p, size.height), cornerRadius = r)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MiniPlayerSkeletonBody(coverSize: Dp, tight: Boolean) {
+    val t = rememberInfiniteTransition(label = "miniSkeleton")
+    val a by t.animateFloat(0.42f, 0.95f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "miniSkeletonAlpha")
+    val fill = Xyz.fill
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().alpha(a)) {
+        Box(Modifier.size(coverSize).clip(RoundedCornerShape(10.dp)).background(fill))
+        Spacer(Modifier.width(if (tight) 10.dp else 14.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.fillMaxWidth(0.62f).height(20.dp).clip(RoundedCornerShape(6.dp)).background(fill))
+            Box(Modifier.fillMaxWidth(0.38f).height(16.dp).clip(RoundedCornerShape(6.dp)).background(fill))
         }
     }
 }
@@ -1078,11 +1120,12 @@ private fun PlayerControls(
                     PlayFab(
                         playing = state.isPlaying,
                         buffering = state.buffering,
-                        enabled = ep != null,
+                        enabled = ep != null || state.resolving,
                         size = fabBase * k,
                         bg = accent,
                         fg = Color(0xFF111217),
                         onClick = a.toggle,
+                        resolving = state.resolving,
                         progress = ringProgress,
                         instantProgress = draggingMs != null,
                     )

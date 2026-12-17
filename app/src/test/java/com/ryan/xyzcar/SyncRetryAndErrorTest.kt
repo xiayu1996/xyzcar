@@ -1,0 +1,417 @@
+package com.ryan.xyzcar
+
+import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.AuthTokens
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.KeyValue
+import com.ryan.xyzcar.data.PendingProgress
+import com.ryan.xyzcar.data.PlaybackSync
+import com.ryan.xyzcar.data.RepoLocalStore
+import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.ApiException
+import com.ryan.xyzcar.data.api.AuthExpiredException
+import com.ryan.xyzcar.data.api.ResponseFormatException
+import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.data.api.isRetryableSyncError
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class SyncRetryAndErrorTest {
+    private class StubTokens : AuthTokens {
+        override var accessToken: String? = "tok"
+        override var refreshToken: String? = "ref"
+        override var uid: String? = "u1"
+        override val deviceId: String = "DEV-SYNC-TEST"
+        override fun save(access: String, refresh: String) { accessToken = access; refreshToken = refresh }
+        override fun clear() { accessToken = null; refreshToken = null }
+    }
+
+    @Test
+    fun errorClassificationNeverRetriesAuthOrClientErrorsOrThrottle429() {
+        assertFalse(isRetryableSyncError(CancellationException("cancel")))
+        assertFalse(isRetryableSyncError(AuthExpiredException()))
+        assertFalse(isRetryableSyncError(AccountSwitchedException()))
+        assertFalse(isRetryableSyncError(ResponseFormatException("malformed")))
+        assertFalse(isRetryableSyncError(ApiException(401, "unauth")))
+        assertFalse(isRetryableSyncError(ApiException(403, "forbidden")))
+        assertFalse(isRetryableSyncError(ApiException(404, "not found")))
+        assertFalse(isRetryableSyncError(ApiException(429, "刚刷新过登录态，请稍后再试")))
+        assertTrue(isRetryableSyncError(ApiException(408, "timeout")))
+        assertTrue(isRetryableSyncError(ApiException(502, "bad gateway")))
+        assertTrue(isRetryableSyncError(SocketTimeoutException("weak signal")))
+        assertTrue(isRetryableSyncError(IOException("reset")))
+    }
+
+    @Test
+    fun syncRetryRecoversTransientIoAndStopsImmediatelyOnNonRetryable() = runBlocking {
+        var calls = 0
+        val ok = Repository.withSyncRetry(delaysMs = longArrayOf(1L, 1L)) {
+            if (++calls < 3) throw SocketTimeoutException("garage")
+            "synced"
+        }
+        assertEquals("synced", ok)
+        assertEquals(3, calls)
+
+        // 401 / AuthExpired / 账号切换 绝不重试
+        var authCalls = 0
+        val authErr = runCatching {
+            Repository.withSyncRetry(delaysMs = longArrayOf(1L, 1L)) {
+                authCalls++
+                throw AuthExpiredException()
+            }
+        }
+        assertTrue(authErr.isFailure)
+        assertEquals(1, authCalls)
+
+        // guard 失效时立即中止重试
+        var guardCalls = 0
+        var active = true
+        val guardErr = runCatching {
+            Repository.withSyncRetry(delaysMs = longArrayOf(1L, 1L), guard = { active }) {
+                guardCalls++
+                active = false
+                throw IOException("drop")
+            }
+        }
+        assertTrue(guardErr.isFailure)
+        assertEquals(1, guardCalls)
+    }
+
+    @Test(expected = CancellationException::class)
+    fun syncRetryPropagatesCancellationWithoutSwallowing() = runBlocking {
+        Repository.withSyncRetry(delaysMs = longArrayOf(1L, 1L)) {
+            throw CancellationException("aborted")
+        }
+        Unit
+    }
+
+    @Test
+    fun fastSyncRequestRespectsCoroutineTimeoutCancellationAndRetries5xx() = runBlocking {
+        val hits = AtomicInteger()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/playback-progress/list" -> {
+                        val n = hits.incrementAndGet()
+                        when (n) {
+                            1 -> MockResponse().setResponseCode(502).setBody("{}")
+                            2 -> MockResponse().setBody("""{"data":[{"eid":"e1","pid":"p1","progress":2400,"playedAt":"2026-12-17T08:00:00.000Z"}]}""")
+                            else -> MockResponse().setHeadersDelay(3, TimeUnit.SECONDS).setBody("""{"data":[]}""")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(StubTokens(), base = base, webBase = base)
+            // 1. 502 自动重试后拿到进度
+            val prog = Repository.withSyncRetry(delaysMs = longArrayOf(10L, 10L)) {
+                api.progressWithTime(listOf("e1"), fast = true)
+            }
+            assertEquals(2400, prog["e1"]?.first)
+            assertEquals(2, hits.get())
+
+            // 2. 慢响应时 withTimeoutOrNull 在 200ms 左右立刻取消，不卡满 3 秒
+            val t0 = System.nanoTime()
+            val timedOut = withTimeoutOrNull(200L) {
+                api.progressWithTime(listOf("e1"), fast = true)
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertNull(timedOut)
+            assertTrue("expected prompt cancellation, got ${elapsedMs}ms", elapsedMs < 1500L)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun malformedProgressResponseThrowsFormatExceptionAndSlowBodyCancelsPromptly() = runBlocking {
+        val server = MockWebServer()
+        val bodies = ArrayDeque(
+            listOf(
+                MockResponse().setBody("{}"),
+                MockResponse().setBody("""{"data":null}"""),
+                MockResponse().setBody("""{"data":[{"eid":"e1"}]}"""), // 缺 progress 字段，绝不能默认转 0
+                MockResponse()
+                    .setBody("""{"data":[]}""" + " ".repeat(8192))
+                    .throttleBody(16, 100, TimeUnit.MILLISECONDS),
+            ),
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                bodies.removeFirstOrNull() ?: MockResponse().setResponseCode(404)
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(StubTokens(), base = base, webBase = base)
+            repeat(3) { idx ->
+                val err = runCatching { api.progressWithTime(listOf("e1"), fast = true) }.exceptionOrNull()
+                assertTrue("case $idx expected ResponseFormatException, got $err", err is ResponseFormatException)
+                assertFalse(isRetryableSyncError(err!!))
+            }
+            // 慢响应体在 200ms 超时时能立即打断 socket 读取
+            val t0 = System.nanoTime()
+            val slowBody = withTimeoutOrNull(200L) {
+                api.progressWithTime(listOf("e1"), fast = true)
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertNull(slowBody)
+            assertTrue("slow body cancellation took ${elapsedMs}ms", elapsedMs < 1500L)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun rejectsMalformedValuesWrongEidDuplicateConflictAndBrokenHistory() = runBlocking {
+        val server = MockWebServer()
+        val progressBodies = ArrayDeque(
+            listOf(
+                MockResponse().setBody("""{"data":[{"eid":"e1","progress":-0.5,"playedAt":"2026-12-17T08:00:00.000Z"}]}"""),
+                MockResponse().setBody("""{"data":[{"eid":"e1","progress":"NaN","playedAt":"2026-12-17T08:00:00.000Z"}]}"""),
+                MockResponse().setBody("""{"data":[{"eid":"e1","progress":"Infinity","playedAt":"2026-12-17T08:00:00.000Z"}]}"""),
+                MockResponse().setBody("""{"data":[{"eid":"eOther","progress":100,"playedAt":"2026-12-17T08:00:00.000Z"}]}"""),
+                MockResponse().setBody("""{"data":[{"eid":"e1","progress":100,"playedAt":"2026-12-17T08:00:00.000Z"},{"eid":"e1","progress":200,"playedAt":"2026-12-17T08:00:00.000Z"}]}"""),
+            ),
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> progressBodies.removeFirstOrNull() ?: MockResponse().setResponseCode(404)
+                "/v1/episode-played/list-history" -> MockResponse().setBody("""{"data":[null,{}]}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(StubTokens(), base = base, webBase = base)
+            repeat(5) { idx ->
+                val err = runCatching { api.progressWithTime(listOf("e1"), fast = true) }.exceptionOrNull()
+                assertTrue("progress malformed #$idx expected ResponseFormatException, got $err", err is ResponseFormatException)
+                assertFalse(isRetryableSyncError(err!!))
+            }
+            val histErr = runCatching { api.history(null, fast = true) }.exceptionOrNull()
+            assertTrue("history malformed expected ResponseFormatException, got $histErr", histErr is ResponseFormatException)
+            assertFalse(isRetryableSyncError(histErr!!))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun episodeDetailRejectsMismatchedEid() = runBlocking {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setBody("""{"data":{"eid":"eOther","pid":"p1","title":"错集","duration":600,"enclosure":{"url":"https://a.example/x.m4a"}}}""")
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(StubTokens(), base = base, webBase = base)
+            val err = runCatching { api.episode("eTarget", fast = true) }.exceptionOrNull()
+            assertTrue("expected ResponseFormatException for mismatched eid, got $err", err is ResponseFormatException)
+            assertFalse(isRetryableSyncError(err!!))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun callerTimeoutDuring401RefreshPreservesRotatedTokens() = runBlocking {
+        val server = MockWebServer()
+        val refreshHits = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    if (request.getHeader("x-jike-access-token") == "rotated-access") {
+                        MockResponse().setBody("""{"data":[{"eid":"e1","pid":"p1","progress":1800,"playedAt":"2026-12-17T08:00:00.000Z"}]}""")
+                    } else {
+                        MockResponse().setResponseCode(401).setBody("{}")
+                    }
+                }
+                "/app_auth_tokens.refresh" -> {
+                    refreshHits.incrementAndGet()
+                    MockResponse()
+                        .setHeadersDelay(350, TimeUnit.MILLISECONDS)
+                        .setHeader("x-jike-access-token", "rotated-access")
+                        .setHeader("x-jike-refresh-token", "rotated-refresh")
+                        .setBody("{}")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val tokens = StubTokens()
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(tokens, base = base, webBase = base)
+            // 起播方在 150ms 时取消等待，但已发出的刷新事务必须在后台保存新轮换的 token
+            val timedOut = withTimeoutOrNull(150L) {
+                api.progressWithTime(listOf("e1"), fast = true)
+            }
+            assertNull(timedOut)
+            delay(500)
+            assertEquals(1, refreshHits.get())
+            assertEquals("rotated-access", tokens.accessToken)
+            assertEquals("rotated-refresh", tokens.refreshToken)
+            // 后续请求直接使用新 token 成功，不会重放旧 refresh token
+            val prog = api.progressWithTime(listOf("e1"), fast = true)
+            assertEquals(1800, prog["e1"]?.first)
+            assertEquals(1, refreshHits.get())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun realRepositoryPendingIdentityBlocksDroppedAndPreservesUpdatedBaselineP2() = runBlocking {
+        val memKv = object : KeyValue {
+            private val map = HashMap<String, String>()
+            override fun get(key: String): String? = map[key]
+            override fun put(vararg pairs: Pair<String, String?>) {
+                pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            }
+        }
+        val accounts = AccountStore(memKv).apply { save("tok", "ref") }
+        val local = object : RepoLocalStore {
+            private val queues = HashMap<String, List<PendingProgress>>()
+            override val pendingProgress: List<PendingProgress> get() = queues[accounts.activeId].orEmpty()
+            override var recentSearches: List<String> = emptyList()
+            override var autoRejected: List<String> = emptyList()
+            override var autoFresh: Boolean = false
+            override var queue: List<Episode> = emptyList()
+            @Synchronized
+            override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+                queues[id] = change(queues[id].orEmpty())
+            }
+            override fun dropAccount(id: String) { queues.remove(id) }
+            override fun putCache(key: String, value: String) = Unit
+            override fun getCache(key: String): Pair<String, Long>? = null
+        }
+
+        val uploadedPayloads = mutableListOf<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/update" -> {
+                    uploadedPayloads += request.body.readUtf8()
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val acc = accounts.activeId!!
+            val epA = Episode("eA", "pA", "单集A", durationSec = 3600)
+
+            // 1. P1 暂存后被 reconcileAndFlushPending 仲裁淘汰（手机已有更新的 2400s），随后旧上传任务拿锁 -> 零上传！
+            val p1 = repo.stagePendingProgress(epA, 30, acc, 0L, -1)!!
+            val outcome = repo.reconcileAndFlushPending(
+                account = acc,
+                knownRemoteMap = mapOf("eA" to (2400 to "2099-01-01T00:00:00.000Z")),
+                knownQueriedEids = setOf("eA"),
+            )
+            assertEquals(1, outcome.dropped.size)
+            assertTrue(outcome.uploaded.isEmpty())
+            assertFalse(repo.uploadVerifiedProgress(p1, acc))
+            assertTrue(uploadedPayloads.isEmpty())
+
+            // 1b. 首次播放确认空基线（baseConfirmedEmpty=true）：即便车机本地时钟明显快于手机（手机时间 2020 年），真实补发仲裁也必须丢弃，零上传！
+            val pZeroFastClock = repo.stagePendingProgress(epA, 55, acc, 0L, -1, baseConfirmedEmpty = true)!!
+            val zeroOutcome = repo.reconcileAndFlushPending(
+                account = acc,
+                knownRemoteMap = mapOf("eA" to (1800 to "2020-01-01T00:00:00.000Z")),
+                knownQueriedEids = setOf("eA"),
+            )
+            assertEquals(listOf(pZeroFastClock), zeroOutcome.dropped)
+            assertTrue(zeroOutcome.uploaded.isEmpty())
+            assertTrue(uploadedPayloads.isEmpty())
+
+            // 2. 同集连续产生 P2(100s) -> P3(200s)，P2 不得覆盖 P3；P3 上传成功后再来推 P2 必须返回 false
+            val p2 = repo.stagePendingProgress(epA, 100, acc, 1_000L, 50)!!
+            val p3 = repo.stagePendingProgress(epA, 200, acc, 1_000L, 50)!!
+            assertFalse(repo.uploadVerifiedProgress(p2, acc))
+            assertTrue(repo.uploadVerifiedProgress(p3, acc))
+            assertEquals(1, uploadedPayloads.size)
+            assertTrue(uploadedPayloads[0].contains("\"progress\":200"))
+
+            // 3. 真实并发：P1 HTTP 在途阻塞，期间暂存 P2 并启动 P2 等待 progressLock -> 放行 P1 后推进 P2 基线且 P2 随后以相同 id 成功上传！
+            val p1InFlight = CountDownLatch(1)
+            val releaseP1 = CountDownLatch(1)
+            val concurrentPayloads = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val server2 = MockWebServer()
+            server2.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.readUtf8()
+                    concurrentPayloads += body
+                    if (body.contains("\"progress\":300")) {
+                        p1InFlight.countDown()
+                        releaseP1.await(5, TimeUnit.SECONDS)
+                    }
+                    return MockResponse().setBody("{}")
+                }
+            }
+            server2.start()
+            try {
+                val repo2 = Repository(XyzApi(accounts, base = server2.url("").toString().trimEnd('/'), webBase = server2.url("").toString().trimEnd('/')), local, accounts)
+                val pFirst = repo2.stagePendingProgress(epA, 300, acc, 1_000L, 200)!!
+                val job1 = async(Dispatchers.IO) { repo2.uploadVerifiedProgress(pFirst, acc) }
+                assertTrue("P1 should reach MockWebServer", p1InFlight.await(3, TimeUnit.SECONDS))
+                // P1 在途期间产生新拖动 P2，并立刻启动 P2 上传协程等待 progressLock
+                val pSecond = repo2.stagePendingProgress(epA, 450, acc, 1_000L, 200)!!
+                var observedP2BeforeUpload: PendingProgress? = null
+                val job2 = async(Dispatchers.IO) {
+                    repo2.uploadVerifiedProgress(pSecond, acc) {
+                        // 在 progressLock 内、P2 发出前观测：P1 已把队列中 P2 的基线推进到 P1.playedAt 且保持 P2.id 不变
+                        observedP2BeforeUpload = local.pendingProgress.singleOrNull { it.eid == "eA" }
+                        true
+                    }
+                }
+                delay(50)
+                releaseP1.countDown()
+                assertTrue(job1.await())
+                assertTrue(job2.await())
+                val p1UploadedTs = PlaybackSync.parseIsoMs(pFirst.playedAt)!!
+                assertEquals(pSecond.id, observedP2BeforeUpload?.id)
+                assertEquals(p1UploadedTs, observedP2BeforeUpload?.baseRemotePlayedAtMs)
+                assertEquals(300, observedP2BeforeUpload?.baseRemoteProgressSec)
+                assertEquals(2, concurrentPayloads.size)
+                assertTrue(concurrentPayloads[0].contains("\"progress\":300"))
+                assertTrue(concurrentPayloads[1].contains("\"progress\":450"))
+                assertTrue(local.pendingProgress.isEmpty())
+            } finally {
+                server2.shutdown()
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+}

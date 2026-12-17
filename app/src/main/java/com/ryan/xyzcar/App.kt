@@ -21,6 +21,7 @@ import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.TokenStore
 import com.ryan.xyzcar.data.Updater
+import com.ryan.xyzcar.player.PlaybackCoordinator
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -32,6 +33,7 @@ class App : Application(), ImageLoaderFactory {
     lateinit var api: XyzApi
     lateinit var repo: Repository
     lateinit var updater: Updater
+    lateinit var coordinator: PlaybackCoordinator
     /** 存活于整个应用进程，用于服务销毁时完成最后一次进度上报 */
     val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     /** 车机冷启动断网→联网时递增，通知播放器及时补发并拉取其他端最新进度 */
@@ -45,6 +47,7 @@ class App : Application(), ImageLoaderFactory {
         local = LocalStore(this) { tokens.activeId }
         api = XyzApi(tokens)
         repo = Repository(api, local, tokens)
+        coordinator = PlaybackCoordinator(repo, local, tokens, ioScope)
         updater = Updater(
             OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build(),
             File(cacheDir, "updates"),
@@ -77,12 +80,12 @@ class App : Application(), ImageLoaderFactory {
 
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (local.pendingProgress.isNotEmpty()) scope.launch { runCatching { repo.flushPendingProgress() } }
+                    // 不在此处绕过仲裁盲目补发 pending；只发出网络就绪事件，由播放协调器统一先读后仲裁
                     _networkReady.value = _networkReady.value + 1
+                    coordinator.onNetworkAvailable()
                 }
             })
         }

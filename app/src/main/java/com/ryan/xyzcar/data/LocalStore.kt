@@ -7,10 +7,49 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 @Serializable
-data class LastPlayed(val episode: Episode, val positionMs: Long, val speed: Float = 1f, val savedAt: Long = System.currentTimeMillis())
+data class LastPlayed(
+    val episode: Episode,
+    val positionMs: Long,
+    val speed: Float = 1f,
+    val savedAt: Long = System.currentTimeMillis(),
+    /** 最近一次观察到的服务端该集 playedAt 毫秒时间戳（0 表示旧数据或未知） */
+    val remotePlayedAtMs: Long = 0L,
+    /** 与 [remotePlayedAtMs] 对应的服务端进度秒数（-1 表示未知） */
+    val remoteProgressSec: Int = -1,
+    /** false 表示尚未经云端验证的临时记录，重启后不能当作可信续播基线 */
+    val verified: Boolean = true,
+    /** true 表示首次播放已查证云端无记录，暂停态对账时不受车机快钟 savedAt 干扰 */
+    val remoteConfirmedEmpty: Boolean = false,
+)
 
 @Serializable
-data class PendingProgress(val eid: String, val pid: String, val progressSec: Int, val playedAt: String)
+data class PendingProgress(
+    val eid: String,
+    val pid: String,
+    val progressSec: Int,
+    val playedAt: String,
+    /** 产生离线进度时本地看到的远端基线时间（0 表示无基线/旧格式） */
+    val baseRemotePlayedAtMs: Long = 0L,
+    /** 产生离线进度时本地看到的远端基线秒数（-1 表示无基线/旧格式） */
+    val baseRemoteProgressSec: Int = -1,
+    /** 是否已明确查证起播时云端无记录（区分首次播放确认空基线与旧版本遗留无基线，防车机时钟偏快覆写手机） */
+    val baseConfirmedEmpty: Boolean = false,
+    /** 记录唯一身份：基线字段推进更新时不改变身份，防止在途 P2 被误判不相等 */
+    val id: String = "",
+)
+
+/** Repository 依赖的本地存储最小边界，便于 JVM 单元测试直接验证真实 Repository */
+interface RepoLocalStore {
+    val pendingProgress: List<PendingProgress>
+    var recentSearches: List<String>
+    var autoRejected: List<String>
+    var autoFresh: Boolean
+    var queue: List<Episode>
+    fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>)
+    fun dropAccount(id: String)
+    fun putCache(key: String, value: String)
+    fun getCache(key: String): Pair<String, Long>?
+}
 
 /**
  * 5 档显示大小：以海豹 08 当前默认观感为「标准」（索引 2），支持向下紧凑与向上放大。
@@ -26,7 +65,7 @@ const val SIZE_DEFAULT = 2
 private val OLD_SIZE_SCALES = listOf(0.8f, 0.9f, 1.0f, 1.15f, 1.3f)
 
 /** [SCOPED] 和列表缓存按账号存（键名加 @槽位，[AccountStore.MAIN] 沿用原键名），其余设置整台车机共用 */
-class LocalStore(context: Context, private val account: () -> String? = { AccountStore.MAIN }) {
+class LocalStore(context: Context, private val account: () -> String? = { AccountStore.MAIN }) : RepoLocalStore {
     private val prefs = context.getSharedPreferences("local_state", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -41,29 +80,29 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getString(scoped("last_played"), null)?.let { runCatching { json.decodeFromString(LastPlayed.serializer(), it) }.getOrNull() }
         set(v) = prefs.edit().putString(scoped("last_played"), v?.let { json.encodeToString(LastPlayed.serializer(), it) }).apply()
 
-    var queue: List<Episode>
+    override var queue: List<Episode>
         get() = prefs.getString(scoped("queue"), null)?.let { runCatching { json.decodeFromString(ListSerializer(Episode.serializer()), it) }.getOrNull() } ?: emptyList()
         set(v) = prefs.edit().putString(scoped("queue"), json.encodeToString(ListSerializer(Episode.serializer()), v)).apply()
 
-    val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
+    override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
 
     private fun pendingProgressOf(id: String?): List<PendingProgress> =
         prefs.getString(scoped("pending_progress", id), null)?.let { runCatching { json.decodeFromString(ListSerializer(PendingProgress.serializer()), it) }.getOrNull() } ?: emptyList()
 
     // 主线程暂存与 IO 线程确认都在同一把锁内读改写，不跨网络请求持锁。
     @Synchronized
-    fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+    override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
         val next = change(pendingProgressOf(id))
         val encoded = json.encodeToString(ListSerializer(PendingProgress.serializer()), next)
         prefs.edit().putString(scoped("pending_progress", id), encoded).apply()
     }
 
-    var recentSearches: List<String>
+    override var recentSearches: List<String>
         get() = prefs.getString(scoped("recent_searches"), null)?.let { runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() } ?: emptyList()
         set(v) = prefs.edit().putString(scoped("recent_searches"), json.encodeToString(ListSerializer(String.serializer()), v.take(10))).apply()
 
     /** 自动续播后被用户换掉的单集，之后不再自动选 */
-    var autoRejected: List<String>
+    override var autoRejected: List<String>
         get() = prefs.getString(scoped("auto_rejected"), null)?.let { runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() } ?: emptyList()
         set(v) = prefs.edit().putString(scoped("auto_rejected"), json.encodeToString(ListSerializer(String.serializer()), v.takeLast(100))).apply()
 
@@ -72,12 +111,12 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         set(v) = prefs.edit().putBoolean("auto_continue", v).apply()
 
     /** 自动续播可选订阅新更新；默认关，最容易播到不想听的 */
-    var autoFresh: Boolean
+    override var autoFresh: Boolean
         get() = prefs.getBoolean("auto_fresh", false)
         set(v) = prefs.edit().putBoolean("auto_fresh", v).apply()
 
     @Synchronized
-    fun dropAccount(id: String) {
+    override fun dropAccount(id: String) {
         val e = prefs.edit()
         prefs.all.keys.filter { k ->
             if (id == AccountStore.MAIN) k in SCOPED || (k.startsWith("cache_") && '@' !in k) else k.endsWith("@$id")
@@ -154,8 +193,8 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         get() = prefs.getFloat("speed", 1f)
         set(v) = prefs.edit().putFloat("speed", v).apply()
 
-    fun putCache(key: String, value: String) = prefs.edit().putString(scoped("cache_$key"), value).putLong(scoped("cache_ts_$key"), System.currentTimeMillis()).apply()
-    fun getCache(key: String): Pair<String, Long>? {
+    override fun putCache(key: String, value: String) = prefs.edit().putString(scoped("cache_$key"), value).putLong(scoped("cache_ts_$key"), System.currentTimeMillis()).apply()
+    override fun getCache(key: String): Pair<String, Long>? {
         val v = prefs.getString(scoped("cache_$key"), null) ?: return null
         return v to prefs.getLong(scoped("cache_ts_$key"), 0)
     }

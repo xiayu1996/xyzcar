@@ -126,7 +126,7 @@ class PlaybackSyncTest {
             latestRemote = PlaybackSync.RemotePlayed(eA, 900, newerTs),
             currentEpisodeRemote = 900 to newerTs,
         )
-        assertEquals(PlaybackSync.Decision.SeekCurrent(900_000L, newerTs), seek)
+        assertEquals(PlaybackSync.Decision.SeekCurrent("eA", 900_000L, newerTs), seek)
 
         // 远端更旧（如主从延迟）：不倒退本地进度
         val stale = PlaybackSync.decide(
@@ -167,5 +167,209 @@ class PlaybackSyncTest {
         val live = mapOf("e1" to Repository.EpisodeProgress(450, finished = false))
         assertEquals(450, e1.withLiveProgress(live).progressSec)
         assertEquals(0, e2.withLiveProgress(live).progressSec)
+    }
+
+    @Test
+    fun relisteningFinishedEpisodeDoesNotResetToZero() {
+        val finishedEp = ep("eFin", durationSec = 3600, finished = true)
+        assertEquals(2400_000L, PlaybackSync.resumeMs(finishedEp, 2400))
+        assertEquals(0L, PlaybackSync.resumeMs(finishedEp, 3595))
+        // 极短单集（≤ 10s）只有在真正播完时才归零
+        val tiny = ep("eTiny", durationSec = 8, finished = false)
+        assertEquals(5_000L, PlaybackSync.resumeMs(tiny, 5))
+        assertEquals(0L, PlaybackSync.resumeMs(tiny, 8))
+    }
+
+    @Test
+    fun resolvePendingDropsStaleAndProtectsPhoneWhenRemoteUpdated() {
+        val staleCar = PendingProgress("eA", "p-eA", 30, "2026-12-16T10:00:00.000Z")
+        val res = PlaybackSync.resolvePending(
+            pending = listOf(staleCar),
+            remoteMap = mapOf("eA" to (2400 to "2026-12-17T08:00:00.000Z")),
+        )
+        assertTrue(res.safeToUpload.isEmpty())
+        assertEquals(listOf(staleCar), res.dropAsStale)
+    }
+
+    @Test
+    fun resolvePendingUploadsWhenRemoteMatchesBaselineAndDropsOnConflictDespiteFastClock() {
+        val baseTs = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+        val tunnelItem = PendingProgress(
+            eid = "eA", pid = "p-eA", progressSec = 1500,
+            playedAt = "2026-12-17T10:00:00.000Z", // 假设车机时钟偏快 2 小时
+            baseRemotePlayedAtMs = baseTs, baseRemoteProgressSec = 1200,
+        )
+        // 云端仍在基线 → 安全补发
+        val ok = PlaybackSync.resolvePending(
+            pending = listOf(tunnelItem),
+            remoteMap = mapOf("eA" to (1200 to "2026-12-17T08:00:00.000Z")),
+        )
+        assertEquals(listOf(tunnelItem), ok.safeToUpload)
+        assertTrue(ok.dropAsStale.isEmpty())
+
+        // 手机在 T1+5min 更新了云端（即使车机本地时间快了 2 小时）→ 严格丢弃旧 pending
+        val conflict = PlaybackSync.resolvePending(
+            pending = listOf(tunnelItem),
+            remoteMap = mapOf("eA" to (2400 to "2026-12-17T08:05:00.000Z")),
+        )
+        assertTrue(conflict.safeToUpload.isEmpty())
+        assertEquals(listOf(tunnelItem), conflict.dropAsStale)
+
+        // 远端时间不可解析且进度不同 → hold 隔离，不盲写
+        val unknown = PlaybackSync.resolvePending(
+            pending = listOf(tunnelItem),
+            remoteMap = mapOf("eA" to (2000 to "")),
+        )
+        assertTrue(unknown.safeToUpload.isEmpty())
+        assertEquals(listOf(tunnelItem), unknown.hold)
+    }
+
+    @Test
+    fun resolvePendingDropsZeroBaselineConfirmedEmptyDespiteFastCarClock() {
+        // 首次播放确认云端无记录，车机时钟偏快 3 小时（12:00 vs 手机 09:00）
+        val confirmedEmpty = PendingProgress(
+            eid = "eA",
+            pid = "p-eA",
+            progressSec = 55,
+            playedAt = "2026-12-17T12:00:00.000Z",
+            baseRemotePlayedAtMs = 0L,
+            baseRemoteProgressSec = -1,
+            baseConfirmedEmpty = true,
+        )
+        // 云端仍无记录 → 安全补发
+        val stillEmpty = PlaybackSync.resolvePending(listOf(confirmedEmpty), emptyMap())
+        assertEquals(listOf(confirmedEmpty), stillEmpty.safeToUpload)
+        assertTrue(stillEmpty.dropAsStale.isEmpty())
+
+        // 手机新产生了有效进度（即使车机本地时间比手机晚 3 小时）→ 严格丢弃，绝不覆写手机
+        val phoneCreated = PlaybackSync.resolvePending(
+            pending = listOf(confirmedEmpty),
+            remoteMap = mapOf("eA" to (1800 to "2026-12-17T09:00:00.000Z")),
+        )
+        assertTrue(phoneCreated.safeToUpload.isEmpty())
+        assertEquals(listOf(confirmedEmpty), phoneCreated.dropAsStale)
+    }
+
+    @Test
+    fun decideSeeksAndSwitchesFromConfirmedEmptyDespiteFastCarClock() {
+        val eA = ep("eA", durationSec = 3600)
+        val eB = ep("eB", durationSec = 3600)
+        val phoneTs = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+        val fastCarClock = PlaybackSync.parseIsoMs("2026-12-17T12:00:00.000Z")!!
+        val localConfirmedEmpty = LastPlayed(
+            episode = eA,
+            positionMs = 55_000L,
+            savedAt = fastCarClock,
+            remotePlayedAtMs = 0L,
+            remoteProgressSec = -1,
+            verified = true,
+            remoteConfirmedEmpty = true,
+        )
+
+        // 同集：手机新产生了 1800s，无视车机快钟 3 小时的 savedAt，必须对齐到 1800s
+        val seek = PlaybackSync.decide(
+            local = localConfirmedEmpty,
+            localPending = emptyList(),
+            latestRemote = PlaybackSync.RemotePlayed(eA, 1800, phoneTs),
+            currentEpisodeRemote = 1800 to phoneTs,
+        )
+        assertEquals(PlaybackSync.Decision.SeekCurrent("eA", 1800_000L, phoneTs), seek)
+
+        // 跨集：手机播了另一集 B，无视车机快钟 savedAt，必须切到 B
+        val sw = PlaybackSync.decide(
+            local = localConfirmedEmpty,
+            localPending = emptyList(),
+            latestRemote = PlaybackSync.RemotePlayed(eB, 1200, phoneTs),
+            currentEpisodeRemote = null,
+        )
+        assertTrue(sw is PlaybackSync.Decision.SwitchEpisode)
+        assertEquals("eB", (sw as PlaybackSync.Decision.SwitchEpisode).episode.eid)
+        assertEquals(1200_000L, sw.positionMs)
+    }
+
+    @Test
+    fun decideUsesRemoteAnchorToBeatFastCarClockAndIgnoresUnverifiedLocal() {
+        val eA = ep("eA", durationSec = 3600)
+        val anchorTs = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+        val fastLocalClock = PlaybackSync.parseIsoMs("2026-12-17T10:00:00.000Z")!!
+        val phoneTs = PlaybackSync.parseIsoMs("2026-12-17T08:15:00.000Z")!!
+
+        val seek = PlaybackSync.decide(
+            local = LastPlayed(eA, 600_000L, savedAt = fastLocalClock, remotePlayedAtMs = anchorTs, remoteProgressSec = 600, verified = true),
+            localPending = emptyList(),
+            latestRemote = PlaybackSync.RemotePlayed(eA, 2400, phoneTs),
+            currentEpisodeRemote = 2400 to phoneTs,
+        )
+        assertEquals(PlaybackSync.Decision.SeekCurrent("eA", 2400_000L, phoneTs), seek)
+
+        // 未验证本地记录绝不阻挡云端对齐
+        val unverified = PlaybackSync.decide(
+            local = LastPlayed(eA, 30_000L, savedAt = fastLocalClock, verified = false),
+            localPending = emptyList(),
+            latestRemote = PlaybackSync.RemotePlayed(eA, 2400, phoneTs),
+            currentEpisodeRemote = 2400 to phoneTs,
+        )
+        assertEquals(PlaybackSync.Decision.SeekCurrent("eA", 2400_000L, phoneTs), unverified)
+    }
+
+    @Test
+    fun reconcilePlayingCoversAutoSeekEarlierSuggestAndOriginBoundary() {
+        val eA = ep("eA", durationSec = 3600)
+        val eB = ep("eB", durationSec = 3600)
+        val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+        val t2 = PlaybackSync.parseIsoMs("2026-12-17T08:30:00.000Z")!!
+        val baseA = LastPlayed(eA, 30_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 30)
+
+        // 1. 同集云端远超当前（2400s vs 15s）→ AutoSeek
+        val auto = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 15_000L,
+            origin = PlaybackSync.PlayOrigin.Resume, localBaseline = baseA,
+            latestRemote = PlaybackSync.RemotePlayed(eA, 2400, t2),
+            currentEpisodeRemote = 2400 to t2, remoteQueried = true,
+        )
+        assertEquals(PlaybackSync.ReconcileAction.AutoSeek(2400_000L, t2, 2400), auto)
+
+        // 2. 同集手机主动回拖（600s vs 车机 2400s）→ SuggestSeekEarlier，不覆写手机
+        val baseHigh = LastPlayed(eA, 2400_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 2400)
+        val earlier = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 2400_000L,
+            origin = PlaybackSync.PlayOrigin.Resume, localBaseline = baseHigh,
+            latestRemote = PlaybackSync.RemotePlayed(eA, 600, t2),
+            currentEpisodeRemote = 600 to t2, remoteQueried = true,
+        )
+        assertEquals(PlaybackSync.ReconcileAction.SuggestSeekEarlier(600_000L, t2, 600), earlier)
+
+        // 3. 手机听另一集 B：Resume 建议切换；ExplicitEpisode 绝不强切
+        val suggestSwitch = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 15_000L,
+            origin = PlaybackSync.PlayOrigin.Resume, localBaseline = baseA,
+            latestRemote = PlaybackSync.RemotePlayed(eB, 1800, t2),
+            currentEpisodeRemote = 30 to t1, remoteQueried = true,
+        )
+        assertTrue(suggestSwitch is PlaybackSync.ReconcileAction.SuggestSwitchEpisode)
+        assertEquals("eB", (suggestSwitch as PlaybackSync.ReconcileAction.SuggestSwitchEpisode).episode.eid)
+
+        val explicitStay = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 15_000L,
+            origin = PlaybackSync.PlayOrigin.ExplicitEpisode, localBaseline = baseA,
+            latestRemote = PlaybackSync.RemotePlayed(eB, 1800, t2),
+            currentEpisodeRemote = 30 to t1, remoteQueried = true,
+        )
+        assertEquals(PlaybackSync.ReconcileAction.UnlockVerified(t1, 30), explicitStay)
+
+        // 4. ExplicitPosition 直接解锁；未查询到保持 StayUnverified
+        val explicitPos = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 900_000L,
+            origin = PlaybackSync.PlayOrigin.ExplicitPosition, localBaseline = baseA,
+            latestRemote = null, currentEpisodeRemote = null, remoteQueried = false,
+        )
+        assertTrue(explicitPos is PlaybackSync.ReconcileAction.UnlockVerified)
+
+        val unqueried = PlaybackSync.reconcilePlaying(
+            currentEpisode = eA, currentPositionMs = 15_000L,
+            origin = PlaybackSync.PlayOrigin.Resume, localBaseline = baseA,
+            latestRemote = null, currentEpisodeRemote = null, remoteQueried = false,
+        )
+        assertEquals(PlaybackSync.ReconcileAction.StayUnverified, unqueried)
     }
 }

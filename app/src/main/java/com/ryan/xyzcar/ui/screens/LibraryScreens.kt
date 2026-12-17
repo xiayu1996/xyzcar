@@ -338,7 +338,7 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                 QueueRow(
                     ep, first = i == 0,
                     onOpen = { vm.push(Route.EpisodeDetail(ep)) },
-                    onPlay = { vm.repo.removeFromQueue(ep.eid); changed(); vm.player.play(ep) },
+                    onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); changed() } },
                     onTop = { vm.repo.moveInQueue(ep.eid, -i); changed() },
                     onRemove = { vm.repo.removeFromQueue(ep.eid); changed() },
                 )

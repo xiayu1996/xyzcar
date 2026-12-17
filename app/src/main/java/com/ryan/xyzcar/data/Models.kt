@@ -53,7 +53,17 @@ fun Episode.lite(): Episode = if (shownotes.isEmpty() && description.length <= L
 
 private const val LITE_DESC = 300
 
-fun Episode.isTodo(): Boolean = !finished && !(durationSec > 0 && progressSec >= durationSec - 30)
+/**
+ * 列表完成态判定（与播放器续播有意区分）：
+ * - 列表层面尊重服务端历史 finished 标记；播放器续播允许重听中途按实际 progressSec 恢复
+ * - 长单集距片尾 30 秒视作听完；≤30 秒的极短单集播满全长才视作听完
+ */
+fun Episode.isTodo(): Boolean {
+    if (finished) return false
+    if (durationSec <= 0) return true
+    val cutoff = if (durationSec > 30) durationSec - 30 else durationSec
+    return progressSec < cutoff
+}
 
 fun Episode.withLiveProgress(live: Map<String, Repository.EpisodeProgress>): Episode {
     val p = live[eid] ?: return this

@@ -31,7 +31,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (vm.loggedIn) com.ryan.xyzcar.player.PlaybackService.current?.flushIfDirty()
+        if (vm.loggedIn) {
+            vm.player.onBackground()
+            com.ryan.xyzcar.player.PlaybackService.current?.flushIfDirty()
+        }
     }
 
     /** Test Lab 设备上为 "true"：进演示模式，避免 Robo 往登录框乱填号码发短信 */

@@ -1,10 +1,13 @@
 package com.ryan.xyzcar.data
 
+import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,11 +19,12 @@ import kotlinx.serialization.json.JsonElement
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 class Repository(
     val api: XyzApi,
-    private val local: LocalStore,
-    private val tokens: TokenStore,
+    private val local: RepoLocalStore,
+    private val tokens: AccountStore,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     /** accessOrder = true：按访问顺序淘汰；过期项在写入时清掉 */
@@ -38,7 +42,8 @@ class Repository(
 
     fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
         if (eid.isEmpty() || progressSec < 0) return
-        val done = finished || (durationSec > 0 && progressSec >= durationSec - 30)
+        val cutoff = if (durationSec > 30) durationSec - 30 else durationSec
+        val done = finished || (durationSec > 0 && progressSec >= cutoff)
         val cur = _progressFlow.value
         val prev = cur[eid]
         if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
@@ -51,7 +56,8 @@ class Repository(
         val next = _progressFlow.value.toMutableMap()
         entries.forEach { (eid, sec) ->
             val ep = byEid[eid]
-            val done = ep != null && (ep.finished || (ep.durationSec > 0 && sec >= ep.durationSec - 30))
+            val cutoff = if (ep != null && ep.durationSec > 30) ep.durationSec - 30 else (ep?.durationSec ?: 0)
+            val done = ep != null && (ep.finished || (ep.durationSec > 0 && sec >= cutoff))
             next[eid] = EpisodeProgress(sec, done)
         }
         _progressFlow.value = next
@@ -177,32 +183,94 @@ class Repository(
         return eps.map { e -> map[e.eid]?.let { e.copy(progressSec = it) } ?: e }
     }
 
-    suspend fun episode(eid: String): Episode =
-        if (demo) (DemoData.allEpisodes().firstOrNull { it.eid == eid } ?: DemoData.episodes.first()) else cached("ep:$eid", false) { api.episode(eid) }
+    suspend fun episode(eid: String, fast: Boolean = false): Episode =
+        if (demo) (DemoData.allEpisodes().firstOrNull { it.eid == eid } ?: DemoData.episodes.first())
+        else cached("ep:$eid", false) { api.episode(eid, fast = fast) }
 
     suspend fun serverProgress(ep: Episode): Int? =
         api.progress(listOf(ep.eid))[ep.eid]?.also { publishProgress(mapOf(ep.eid to it), listOf(ep)) }
 
+    /** 130 B 单集进度极速通道（短超时 + 自动重试），用于点播单集快速对齐进度 */
+    suspend fun episodeRemoteProgressFast(
+        ep: Episode,
+        account: String? = tokens.activeId,
+    ): Pair<Int, Long>? {
+        if (demo || ep.eid.isEmpty()) return null
+        if (account == null || account != tokens.activeId) throw AccountSwitchedException()
+        val map = withSyncRetry(guard = { tokens.activeId == account }) {
+            api.progressWithTime(listOf(ep.eid), fast = true)
+        }
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        val entry = map[ep.eid] ?: return null
+        publishProgress(mapOf(ep.eid to entry.first), listOf(ep))
+        return entry.first to (PlaybackSync.parseIsoMs(entry.second) ?: 0L)
+    }
+
     data class RemoteSyncSnapshot(
         val latest: PlaybackSync.RemotePlayed?,
-        val currentRemote: Pair<Int, Long>?,
+        val queriedEids: Set<String> = emptySet(),
+        val rawProgressMap: Map<String, Pair<Int, String>> = emptyMap(),
+        val historyEpisodes: List<Episode> = emptyList(),
+    ) {
+        /** 仅当该 eid 在本次快照中被真实查询覆盖过且存在远端记录时返回 (progressSec, playedAtMs) */
+        fun remoteOf(eid: String): Pair<Int, Long>? =
+            if (eid !in queriedEids) null
+            else rawProgressMap[eid]?.let { (sec, at) -> sec to (PlaybackSync.parseIsoMs(at) ?: 0L) }
+    }
+
+    data class FlushOutcome(
+        val uploaded: List<PendingProgress> = emptyList(),
+        val dropped: List<PendingProgress> = emptyList(),
+        val held: List<PendingProgress> = emptyList(),
     )
 
     /**
-     * 一次只读同步快照：拉取历史第一页并连同当前单集 eid 一起批量查 progressWithTime。
-     * 既能找到跨端真正最近收听的单集，也能拿到当前单集的最新进度与时间戳。「正在听」页单独按需加载。
+     * 高优先级只读同步快照（短超时 + 自动重试）：
+     * - 并发拉取当前集 130 B 进度与历史首页，并补齐历史与本地 pending 的全部进度时间戳
+     * - 严格保留 queriedEids，禁止将 A 集的查询结果张冠李戴给 B 集
+     * - 发布到 progressFlow 前先校验账号未切换，防止旧账号数据串台污染
      */
-    suspend fun remoteSyncSnapshot(currentEid: String?): RemoteSyncSnapshot {
-        if (demo) return RemoteSyncSnapshot(null, null)
-        val history = api.history(null).items
-        val eids = (history.map { it.eid } + listOfNotNull(currentEid)).distinct()
-        val progMap = if (eids.isEmpty()) emptyMap() else api.progressWithTime(eids)
+    suspend fun remoteSyncSnapshot(
+        currentEid: String?,
+        account: String? = tokens.activeId,
+    ): RemoteSyncSnapshot {
+        if (demo) return RemoteSyncSnapshot(null, emptySet(), emptyMap())
+        if (account == null || account != tokens.activeId) throw AccountSwitchedException()
+        val pendingEids = local.pendingProgress.map { it.eid }
+        val (history, fastCurResult) = coroutineScope {
+            val histJob = async {
+                withSyncRetry(guard = { tokens.activeId == account }) { api.history(null, fast = true).items }
+            }
+            val curJob = async {
+                if (currentEid.isNullOrEmpty()) Pair(emptySet<String>(), emptyMap<String, Pair<Int, String>>())
+                else try {
+                    val m = withSyncRetry(guard = { tokens.activeId == account }) {
+                        api.progressWithTime(listOf(currentEid), fast = true)
+                    }
+                    setOf(currentEid) to m
+                } catch (e: Throwable) {
+                    if (e is CancellationException || !isRetryableSyncError(e)) throw e
+                    emptySet<String>() to emptyMap()
+                }
+            }
+            histJob.await() to curJob.await()
+        }
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        val (fastQueried, fastCurMap) = fastCurResult
+        val allEids = (history.map { it.eid } + pendingEids + listOfNotNull(currentEid)).distinct()
+        val missingEids = allEids.filter { it !in fastQueried }
+        val batchMap = if (missingEids.isEmpty()) emptyMap() else {
+            missingEids.chunked(50).flatMap { chunk ->
+                withSyncRetry(guard = { tokens.activeId == account }) {
+                    api.progressWithTime(chunk, fast = true)
+                }.entries
+            }.associate { it.key to it.value }
+        }
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        val progMap = fastCurMap + batchMap
         publishProgress(progMap.mapValues { it.value.first }, history)
         val latest = PlaybackSync.pickLatest(history, progMap)
-        val curRemote = currentEid?.let { eid ->
-            progMap[eid]?.let { (sec, at) -> sec to (PlaybackSync.parseIsoMs(at) ?: 0L) }
-        }
-        return RemoteSyncSnapshot(latest, curRemote)
+        return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
     }
 
     /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
@@ -228,11 +296,10 @@ class Repository(
         }
     }
 
-    /** 列表接口有时不带 enclosure 或 pid，播放前补齐（缺 pid 会导致进度无法上报） */
-    suspend fun ensurePlayable(ep: Episode): Episode {
-        // 列表单集不带 shownotes（见 lite()），但播放用不到，不多等一次请求
-        if (ep.audioUrl.isNotEmpty() && ep.podcastTitle.isNotEmpty() && ep.pid.isNotEmpty()) return ep
-        val full = runCatching { episode(ep.eid) }.getOrNull() ?: return ep
+    /** 列表接口有时不带 enclosure 或 pid，播放前补齐（M7: 已有 audioUrl 与 pid 时直接放行，不因缺标题卡 15 秒） */
+    suspend fun ensurePlayable(ep: Episode, fast: Boolean = false): Episode {
+        if (ep.audioUrl.isNotEmpty() && ep.pid.isNotEmpty()) return ep
+        val full = runCatching { episode(ep.eid, fast = fast) }.getOrNull() ?: return ep
         return full.copy(
             pid = full.pid.ifEmpty { ep.pid },
             podcastTitle = full.podcastTitle.ifEmpty { ep.podcastTitle },
@@ -258,45 +325,160 @@ class Repository(
 
     private val playedAtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
 
-    /** 同步暂存到本地待补发队列：保证服务销毁 / 进程被杀前也不会丢最后进度 */
-    fun stagePendingProgress(ep: Episode, progressSec: Int, account: String?): Boolean {
-        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null || account !in tokens.ids) return false
-        val item = PendingProgress(ep.eid, ep.pid, progressSec, playedAtFmt.format(Instant.now()))
+    /** 同步暂存到本地待补发队列（携带远端基线）：保证服务销毁 / 进程被杀前也不会丢已验证进度 */
+    fun stagePendingProgress(
+        ep: Episode,
+        progressSec: Int,
+        account: String?,
+        baseRemotePlayedAtMs: Long = 0L,
+        baseRemoteProgressSec: Int = -1,
+        baseConfirmedEmpty: Boolean = false,
+    ): PendingProgress? {
+        if (demo || ep.pid.isEmpty() || progressSec < 0 || account == null || account !in tokens.ids) return null
+        val item = PendingProgress(
+            eid = ep.eid,
+            pid = ep.pid,
+            progressSec = progressSec,
+            playedAt = playedAtFmt.format(Instant.now()),
+            baseRemotePlayedAtMs = baseRemotePlayedAtMs,
+            baseRemoteProgressSec = baseRemoteProgressSec,
+            baseConfirmedEmpty = baseConfirmedEmpty && baseRemotePlayedAtMs == 0L,
+            id = UUID.randomUUID().toString(),
+        )
         local.updatePending(account) { PlaybackSync.stage(it, item) }
-        return true
+        return item
     }
 
-    /** 通知服务端写入 / 顶置收听历史，让移动端能立即看到最新播放的单集 */
-    suspend fun markPlayed(ep: Episode, account: String? = tokens.activeId) {
-        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId) return
+    /** 通知服务端写入 / 顶置收听历史：纳入 progressLock 串行化，并在锁内复核当前活跃会话防乱序 */
+    suspend fun markPlayed(
+        ep: Episode,
+        account: String? = tokens.activeId,
+        guard: () -> Boolean = { true },
+    ) = progressLock.withLock {
+        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId || !guard()) return@withLock
         val same = synchronized(lastHistoryEid) { lastHistoryEid[account] == ep.eid }
-        if (same) return
+        if (same) return@withLock
         try {
             api.markEpisodePlayed(ep.eid)
-            synchronized(lastHistoryEid) { lastHistoryEid[account] = ep.eid }
-            DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+            if (tokens.activeId == account) {
+                synchronized(lastHistoryEid) { lastHistoryEid[account] = ep.eid }
+                DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+            }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DebugLog.kv("sync", "history_err", "eid" to ep.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
         }
     }
 
-    /** 如果已切走，保留原账号队列，等切回后再补发。 */
-    suspend fun flushPendingProgress(account: String? = tokens.activeId) = progressLock.withLock {
-        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn) return@withLock
-        val pending = local.pendingProgress
-        val last = pending.lastOrNull() ?: return@withLock
+    /**
+     * 已验证活跃会话的实时单条上报：
+     * - 进入 progressLock 后必须复核该条仍是队列里该集的最新有效记录，防止已被仲裁淘汰或已被新进度替换的旧记录乱序复活
+     * - 上传成功后精确 ACK，并同步推进同集在途新记录的远端基线
+     */
+    suspend fun uploadVerifiedProgress(
+        item: PendingProgress,
+        account: String? = tokens.activeId,
+        guard: () -> Boolean = { true },
+    ): Boolean = progressLock.withLock {
+        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn || !guard()) return@withLock false
+        val latestInQueue = local.pendingProgress.lastOrNull { it.eid == item.eid } ?: return@withLock false
+        // 按不可变记录身份匹配：基线推进复制新对象时 id 不变，绝不误杀有效 P2，也绝不复活被仲裁淘汰或被替换的 P1
+        if (!PlaybackSync.sameRecord(latestInQueue, item)) return@withLock false
         try {
-            api.updateProgress(pending)
-            local.updatePending(account) { PlaybackSync.acknowledge(it, pending) }
+            api.updateProgress(listOf(latestInQueue))
+            val uploadedTs = PlaybackSync.parseIsoMs(latestInQueue.playedAt) ?: 0L
+            local.updatePending(account) { q ->
+                PlaybackSync.acknowledge(q, listOf(latestInQueue)).map { cur ->
+                    if (cur.eid == latestInQueue.eid && uploadedTs > cur.baseRemotePlayedAtMs) {
+                        cur.copy(
+                            baseRemotePlayedAtMs = uploadedTs,
+                            baseRemoteProgressSec = latestInQueue.progressSec,
+                            baseConfirmedEmpty = false,
+                        )
+                    } else cur
+                }
+            }
             invalidate("listening")
             invalidate("history")
-            DebugLog.kv("sync", "flush_ok", "count" to pending.size)
-            markPlayed(Episode(last.eid, last.pid, ""), account)
+            DebugLog.kv("sync", "push_ok", "eid" to latestInQueue.eid.take(8), "sec" to latestInQueue.progressSec)
+            true
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DebugLog.kv("sync", "push_err", "eid" to latestInQueue.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+            false
+        }
+    }
+
+    /**
+     * 先读云端再仲裁补发历史离线 pending（绝不盲写覆写手机，也不自动重新顶置历史）。
+     * 返回实际上传/丢弃/保留清单，便于上层同步推进远端基线并保留冲突隔离。
+     */
+    suspend fun reconcileAndFlushPending(
+        account: String? = tokens.activeId,
+        knownRemoteMap: Map<String, Pair<Int, String>>? = null,
+        knownQueriedEids: Set<String>? = null,
+        onConflicts: (Set<String>) -> Unit = {},
+    ): FlushOutcome = progressLock.withLock {
+        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn) return@withLock FlushOutcome()
+        val pending = local.pendingProgress
+        if (pending.isEmpty()) return@withLock FlushOutcome()
+        try {
+            val missing = if (knownRemoteMap != null && knownQueriedEids != null) {
+                pending.map { it.eid }.distinct().filter { it !in knownQueriedEids }
+            } else {
+                pending.map { it.eid }.distinct()
+            }
+            val fetched = if (missing.isEmpty()) emptyMap() else {
+                missing.chunked(50).flatMap { chunk ->
+                    withSyncRetry(guard = { tokens.activeId == account }) {
+                        api.progressWithTime(chunk, fast = true)
+                    }.entries
+                }.associate { it.key to it.value }
+            }
+            if (tokens.activeId != account) return@withLock FlushOutcome()
+            val remoteMap = if (knownRemoteMap != null) knownRemoteMap + fetched else fetched
+            val res = PlaybackSync.resolvePending(pending, remoteMap)
+            val conflictEids = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
+            // B2: 发现冲突时在 progressLock 内、发出任何后续上传之前，立即同步通知协调器撤销活跃会话写权限
+            if (conflictEids.isNotEmpty()) {
+                onConflicts(conflictEids)
+            }
+            if (res.dropAsStale.isNotEmpty()) {
+                local.updatePending(account) { PlaybackSync.acknowledge(it, res.dropAsStale) }
+                DebugLog.kv("sync", "pending_drop_stale", "count" to res.dropAsStale.size)
+            }
+            var uploaded: List<PendingProgress> = emptyList()
+            if (res.safeToUpload.isNotEmpty()) {
+                api.updateProgress(res.safeToUpload)
+                uploaded = res.safeToUpload
+                val byEid = uploaded.associate { it.eid to ((PlaybackSync.parseIsoMs(it.playedAt) ?: 0L) to it.progressSec) }
+                local.updatePending(account) { q ->
+                    PlaybackSync.acknowledge(q, uploaded).map { cur ->
+                        val adv = byEid[cur.eid]
+                        if (adv != null && adv.first > cur.baseRemotePlayedAtMs) {
+                            cur.copy(
+                                baseRemotePlayedAtMs = adv.first,
+                                baseRemoteProgressSec = adv.second,
+                                baseConfirmedEmpty = false,
+                            )
+                        } else cur
+                    }
+                }
+                invalidate("listening")
+                invalidate("history")
+                DebugLog.kv("sync", "flush_ok", "count" to uploaded.size)
+            }
+            FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DebugLog.kv("sync", "flush_err", "count" to pending.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+            FlushOutcome(held = pending)
         }
+    }
+
+    /** 兼容入口：所有遗留补发统一强制先读云端再仲裁 */
+    suspend fun flushPendingProgress(account: String? = tokens.activeId) {
+        reconcileAndFlushPending(account, knownRemoteMap = null, knownQueriedEids = null)
     }
 
     /** 合并服务端进度，用来区分未听 / 在听 / 已听完 */
@@ -489,5 +671,25 @@ class Repository(
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
         private const val RECOMMEND_TARGET = 9
+        private val SYNC_RETRY_DELAYS_MS = longArrayOf(400L, 800L)
+
+        /** 同步高优先级重试器：仅对可恢复网络错误 / 408 / 5xx 重试，取消与账号切换立即中止 */
+        suspend fun <T> withSyncRetry(
+            delaysMs: LongArray = SYNC_RETRY_DELAYS_MS,
+            guard: () -> Boolean = { true },
+            block: suspend () -> T,
+        ): T {
+            var attempt = 0
+            while (true) {
+                if (!guard()) throw AccountSwitchedException()
+                try {
+                    return block()
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (attempt >= delaysMs.size || !isRetryableSyncError(e) || !guard()) throw e
+                    delay(delaysMs[attempt++])
+                }
+            }
+        }
     }
 }

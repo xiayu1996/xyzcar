@@ -123,7 +123,7 @@ class RegressionPropertiesTest {
             val local = LastPlayed(ep, 30_000L, savedAt = 10)
             val pos = if (sec >= 90) 0L else sec * 1000L
             val seek = ts > 10 && !pending && pos !in 25_000L..35_000L
-            assertEquals(if (seek) Decision.SeekCurrent(pos, ts) else Decision.KeepLocal, PlaybackSync.decide(local, items, remote, null))
+            assertEquals(if (seek) Decision.SeekCurrent(ep.eid, pos, ts) else Decision.KeepLocal, PlaybackSync.decide(local, items, remote, null))
             val other = ep.copy(eid = "b")
             assertEquals(if (ts > 10) Decision.SwitchEpisode(other, pos, ts) else Decision.KeepLocal,
                 PlaybackSync.decide(local, items, remote.copy(episode = other), null))

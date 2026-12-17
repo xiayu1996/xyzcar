@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,7 +51,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +66,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.ryan.xyzcar.player.SyncNotice
 import com.ryan.xyzcar.ui.components.FullPlayer
 import com.ryan.xyzcar.ui.components.MiniPlayer
 import com.ryan.xyzcar.ui.components.AutoNextBanner
@@ -92,8 +96,16 @@ fun MainLayout(vm: AppViewModel) {
     val queueSize = queue.size
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
+    val notice by vm.player.notice.collectAsState()
+    var shownNotice by remember { mutableStateOf<SyncNotice?>(null) }
+    if (notice != null) shownNotice = notice
     LaunchedEffect(msg) {
         msg?.let { snackbar.showSnackbar(it); vm.player.messages.value = null }
+    }
+    LaunchedEffect(notice?.id) {
+        val cur = notice ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(cur.durationMs)
+        vm.player.dismissNotice(cur.id)
     }
 
     BackHandler(enabled = vm.playerExpanded || vm.stack.size > 1) { vm.back() }
@@ -127,7 +139,7 @@ fun MainLayout(vm: AppViewModel) {
             selectPane = vm::selectPlayerPane,
             cycleTranscriptSize = vm::cycleTranscriptSize,
             retryTranscript = vm::retryTranscript,
-            playQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue(); vm.player.play(ep) },
+            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() } },
             moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx); vm.bumpQueue() },
             removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() },
             clearQueue = { vm.repo.clearQueue(); vm.bumpQueue() },
@@ -210,6 +222,60 @@ fun MainLayout(vm: AppViewModel) {
                     // 让开左上角的「收起」按钮
                     Modifier.align(Alignment.TopCenter).padding(start = if (narrow) 80.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp).widthIn(max = 720.dp),
                 )
+            }
+        }
+        // 顶层同步提示条：底栏与全屏播放页共用，不被遮挡；退场保留末帧确保退出动画完整
+        AnimatedVisibility(
+            visible = notice != null,
+            enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
+            exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 24.dp, end = 24.dp, bottom = if (vm.playerExpanded) 28.dp else if (narrow) 172.dp else 112.dp),
+        ) {
+            shownNotice?.let { cur ->
+                SyncNoticePill(
+                    notice = cur,
+                    onAction = { vm.player.applyNoticeAction(cur.id) },
+                    onDismiss = { vm.player.dismissNotice(cur.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
+    val x = Xyz
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .widthIn(max = 680.dp)
+            .clip(RoundedCornerShape(50))
+            .background(x.text.copy(alpha = 0.94f))
+            .pressable(pressedScale = 0.985f) { onDismiss() }
+            .padding(start = 24.dp, end = if (notice.actionLabel != null) 8.dp else 24.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Text(
+            notice.message,
+            style = MaterialTheme.typography.bodyLarge,
+            color = x.bg,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
+        )
+        notice.actionLabel?.let { label ->
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 84.dp, minHeight = 64.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(x.accent)
+                    .pressable(pressedScale = 0.94f) { onAction() }
+                    .padding(horizontal = 22.dp),
+            ) {
+                Text(label, style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.Bold)
             }
         }
     }

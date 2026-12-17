@@ -78,7 +78,8 @@ fun ContentArea(vm: AppViewModel) {
 class EpisodeActions(private val vm: AppViewModel) {
     fun open(ep: Episode) = vm.push(Route.EpisodeDetail(ep))
     fun play(ep: Episode) {
-        if (vm.player.state.value.episode?.eid == ep.eid) vm.player.togglePlay() else vm.player.play(ep)
+        // 列表点播始终保留 ExplicitEpisode 意图（哪怕与底栏同集），正在播则由协调器暂停，未播则查该集最新进度起播
+        vm.player.play(ep)
     }
     fun enqueue(ep: Episode) {
         vm.repo.enqueue(ep)

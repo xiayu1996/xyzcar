@@ -1,0 +1,1452 @@
+package com.ryan.xyzcar
+
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.LastPlayed
+import com.ryan.xyzcar.data.PendingProgress
+import com.ryan.xyzcar.data.PlaybackSync
+import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.player.PlaybackCoordinator
+import com.ryan.xyzcar.player.WriteAuthority
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+class PlaybackCoordinatorTest {
+
+    private fun ep(id: String, audio: String = "https://cdn.example/$id.m4a", durationSec: Int = 3600) =
+        Episode(eid = id, pid = "p-$id", title = "单集-$id", podcastTitle = "节目-$id", durationSec = durationSec, audioUrl = audio)
+
+    private class FakeEngine : PlaybackCoordinator.Engine {
+        override var isPlaying: Boolean = false
+        override var playWhenReady: Boolean = false
+        override var isIdle: Boolean = true
+        override var isEnded: Boolean = false
+        override var hasError: Boolean = false
+        override var mediaItemCount: Int = 0
+        override var currentEid: String? = null
+        override var currentPositionMs: Long = 0L
+        override var currentSpeed: Float = 1f
+
+        val playedLog = mutableListOf<Pair<String, Long>>()
+        val seekLog = mutableListOf<Long>()
+        val flushedBeforeSwitch = mutableListOf<Pair<String?, String>>()
+        var playCurrentCalls = 0
+        var pauseCalls = 0
+        var autoStartAudio = true
+
+        override fun flushBeforeSwitch(nextEid: String) {
+            flushedBeforeSwitch += currentEid to nextEid
+        }
+
+        override fun loadSilent(ep: Episode, positionMs: Long) {
+            currentEid = ep.eid
+            currentPositionMs = positionMs
+            mediaItemCount = 1
+            isIdle = true
+            isPlaying = false
+            playWhenReady = false
+            hasError = false
+        }
+
+        override fun seekSilent(positionMs: Long) {
+            currentPositionMs = positionMs
+            seekLog += positionMs
+        }
+
+        override fun playEpisode(ep: Episode, positionMs: Long) {
+            currentEid = ep.eid
+            currentPositionMs = positionMs
+            mediaItemCount = 1
+            isIdle = false
+            isEnded = false
+            hasError = false
+            playWhenReady = true
+            isPlaying = autoStartAudio
+            playedLog += ep.eid to positionMs
+        }
+
+        override fun playCurrent(resetToZero: Boolean) {
+            playCurrentCalls++
+            if (resetToZero) currentPositionMs = 0L
+            isIdle = false
+            isEnded = false
+            playWhenReady = true
+            isPlaying = autoStartAudio
+        }
+
+        override fun pauseInternal() {
+            pauseCalls++
+            isPlaying = false
+            playWhenReady = false
+        }
+
+        override fun clearInternal() {
+            currentEid = null
+            currentPositionMs = 0L
+            mediaItemCount = 0
+            isPlaying = false
+            playWhenReady = false
+            isIdle = true
+        }
+    }
+
+    private class FakeStore : PlaybackCoordinator.Store {
+        override var isLoggedIn: Boolean = true
+        override var isDemo: Boolean = false
+        override var activeAccountId: String? = "accA"
+        override var lastPlayed: LastPlayed? = null
+        val pending = mutableListOf<PendingProgress>()
+        override val pendingProgress: List<PendingProgress> get() = pending.toList()
+        override var speed: Float = 1f
+
+        var ensurePlayableImpl: suspend (Episode) -> Episode = { it }
+        var ensurePlayableWithFastImpl: (suspend (Episode, Boolean) -> Episode)? = null
+        var episodeProgImpl: suspend (Episode, String?) -> Pair<Int, Long>? = { _, _ -> null }
+        var snapshotImpl: suspend (String?, String?) -> Repository.RemoteSyncSnapshot = { eid, _ ->
+            Repository.RemoteSyncSnapshot(null, setOfNotNull(eid), emptyMap())
+        }
+        var flushImpl: suspend (String?, Map<String, Pair<Int, String>>?, Set<String>?, (Set<String>) -> Unit) -> Repository.FlushOutcome = { _, _, _, _ ->
+            Repository.FlushOutcome()
+        }
+        var beforeUploadGuard: (suspend (PendingProgress) -> Unit)? = null
+
+        val uploadedItems = mutableListOf<PendingProgress>()
+        val markedPlayedEids = mutableListOf<Pair<String, String?>>()
+        var snapshotCalls = 0
+
+        override suspend fun ensurePlayable(ep: Episode, fast: Boolean): Episode =
+            ensurePlayableWithFastImpl?.invoke(ep, fast) ?: ensurePlayableImpl(ep)
+        override suspend fun episodeRemoteProgressFast(ep: Episode, account: String?): Pair<Int, Long>? = episodeProgImpl(ep, account)
+        override suspend fun remoteSyncSnapshot(currentEid: String?, account: String?): Repository.RemoteSyncSnapshot {
+            snapshotCalls++
+            return snapshotImpl(currentEid, account)
+        }
+        override suspend fun reconcileAndFlushPending(
+            account: String?,
+            knownRemoteMap: Map<String, Pair<Int, String>>?,
+            knownQueriedEids: Set<String>?,
+            onConflicts: (Set<String>) -> Unit,
+        ): Repository.FlushOutcome = flushImpl(account, knownRemoteMap, knownQueriedEids, onConflicts)
+
+        var stagedPlayedAtIso: String = "2026-12-17T08:00:00.000Z"
+
+        override fun stagePendingProgress(
+            ep: Episode,
+            progressSec: Int,
+            account: String?,
+            baseRemotePlayedAtMs: Long,
+            baseRemoteProgressSec: Int,
+            baseConfirmedEmpty: Boolean,
+        ): PendingProgress? {
+            val item = PendingProgress(
+                eid = ep.eid,
+                pid = ep.pid,
+                progressSec = progressSec,
+                playedAt = stagedPlayedAtIso,
+                baseRemotePlayedAtMs = baseRemotePlayedAtMs,
+                baseRemoteProgressSec = baseRemoteProgressSec,
+                baseConfirmedEmpty = baseConfirmedEmpty && baseRemotePlayedAtMs == 0L,
+                id = "id-${pending.size}-${progressSec}",
+            )
+            pending.removeAll { it.eid == ep.eid }
+            pending.add(item)
+            return item
+        }
+
+        override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean {
+            beforeUploadGuard?.invoke(item)
+            if (!guard() || account != activeAccountId) return false
+            val cur = pending.lastOrNull { it.eid == item.eid } ?: return false
+            if (!PlaybackSync.sameRecord(cur, item)) return false
+            uploadedItems += cur
+            pending.remove(cur)
+            return true
+        }
+
+        override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) {
+            if (!guard() || account != activeAccountId) return
+            markedPlayedEids += ep.eid to account
+        }
+
+        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) = Unit
+        override fun resetHistoryMark(account: String?) = Unit
+        override fun invalidateProgressCaches() = Unit
+    }
+
+    private fun newCoord(
+        store: FakeStore,
+        scope: CoroutineScope,
+        clock: () -> Long = { 1_000L },
+    ) = PlaybackCoordinator(
+        store = store,
+        ioScope = scope,
+        mainScope = scope,
+        clockElapsedMs = clock,
+        retryDelaysMs = longArrayOf(5_000L),
+    )
+
+    @Test
+    fun fullSyncForEpisodeANeverAuthorizesOrSeeksEpisodeB() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T08:30:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 10_000L, savedAt = 1000L, remotePlayedAtMs = 1000L, remoteProgressSec = 10)
+
+            val snapA = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> snapA.await() }
+            // B 单集查进度失败，以 Unverified 从 0s 起播
+            store.episodeProgImpl = { _, _ -> throw IOException("weak") }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            coord.requestPlayEpisode(epB)
+            assertEquals("eB", engine.currentEid)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // A 的全量同步返回（仅覆盖 eA，不含 eB），且 A 有 2400s 进度
+            snapA.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T08:30:00.000Z")),
+                ),
+            )
+
+            // B 绝不能被 A 的 2400s 定位，也不能被 A 的结果解锁或上报！
+            assertEquals("eB", engine.currentEid)
+            assertEquals(0L, engine.currentPositionMs)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun accountSwitchWindowBlocksPlayAndPreventsABAWrite() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            store.lastPlayed = LastPlayed(epA, 60_000L)
+
+            val slowEnsure = CompletableDeferred<Episode>()
+            store.ensurePlayableImpl = { if (it.eid == "eA") slowEnsure.await() else it }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 账号 A 发起点播 eA（挂起中）
+            coord.requestPlayEpisode(epA)
+            val oldSession = coord.activeSession
+
+            // 开始切账号 A -> B：切换窗口内拒绝一切点播
+            coord.onAccountChanging()
+            coord.requestPlayEpisode(epB)
+            assertNull(engine.currentEid.takeIf { it == "eB" })
+
+            // 切到 B 再切回 A（ABA 场景）
+            store.activeAccountId = "accB"
+            store.lastPlayed = null
+            coord.onAccountAttached()
+
+            coord.onAccountChanging()
+            store.activeAccountId = "accA"
+            store.lastPlayed = LastPlayed(epA, 60_000L)
+            coord.onAccountAttached()
+
+            // 旧代次的 slowEnsure 终于返回：不得抢播，旧 session 不得写入
+            slowEnsure.complete(epA)
+            assertTrue(engine.playedLog.isEmpty())
+            assertFalse(coord.canWrite(oldSession, "accA"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun heldPendingOrUnplayableRemoteSwitchNeverUpgradesToVerified() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epPaidB = ep("eB", audio = "") // 远端新集拿不到音频地址
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 30_000L, savedAt = 1000L, remotePlayedAtMs = 1000L, remoteProgressSec = 30)
+
+            // 情况 1：远端最新是付费/无音频的 B，SwitchEpisode 无法播放 B -> 绝不能反向授权旧集 A
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epPaidB, 1200, t2),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf("eB" to (1200 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestResume()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 情况 2：同集存在被 hold 的冲突 pending -> KeepLocal 绝不能授予 Verified
+            val heldItem = PendingProgress("eA", "p-eA", 30, "2026-12-17T08:00:00.000Z")
+            store.pending.add(heldItem)
+            store.flushImpl = { _, _, _, onConflicts ->
+                onConflicts(setOf("eA"))
+                Repository.FlushOutcome(held = listOf(heldItem))
+            }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2000, 0L),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2000 to "")),
+                )
+            }
+            engine.pauseInternal()
+            coord.onForeground()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun slowPlayADoesNotOverrideFastPlayBAndResolvingClearsOnSeek() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val gateA = CompletableDeferred<Episode>()
+            store.ensurePlayableImpl = { if (it.eid == "eA") gateA.await() else it }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            coord.requestPlayEpisode(epA)
+            assertTrue(coord.resolving.value)
+
+            // 在 A 挂起时用户快速点 B
+            coord.requestPlayEpisode(epB)
+            assertEquals("eB", engine.currentEid)
+            assertFalse(coord.resolving.value)
+
+            // A 姗姗来迟：绝不能覆盖正在播的 B
+            gateA.complete(epA)
+            assertEquals("eB", engine.currentEid)
+            assertEquals(listOf("eB"), engine.playedLog.map { it.first })
+
+            // 再测试等待同步期间用户拖动当前集：resolving 必须归 false
+            val gateResume = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> gateResume.await() }
+            engine.pauseInternal()
+            coord.onBackground()
+            coord.requestResume()
+            assertTrue(coord.resolving.value)
+            coord.onUserSeek("eB", 500_000L)
+            assertFalse(coord.resolving.value)
+            assertEquals(WriteAuthority.UserOverride, coord.activeSession?.authority)
+            gateResume.complete(Repository.RemoteSyncSnapshot(null, setOf("eB"), emptyMap()))
+            assertFalse(coord.resolving.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun backgroundPauseInvalidatesVerifiedAndInFlightSyncDoesNotOverrideUserSeek() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100)
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 100, t1),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (100 to "2026-12-17T08:00:00.000Z")),
+                )
+            }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.onForeground()
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+
+            // 退后台暂停：立刻失效 Verified，之后收到方向盘 PLAY 必须重新查云端
+            val callsBeforeBg = store.snapshotCalls
+            coord.onBackground()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            val bgSnap = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> bgSnap.await() }
+            coord.requestResume()
+            assertTrue(store.snapshotCalls > callsBeforeBg)
+
+            // 暂停态用户在途拖动：旧同步回来不得覆盖用户拖动位置
+            coord.requestPause()
+            coord.onUserSeek("eA", 900_000L)
+            engine.currentPositionMs = 900_000L
+            bgSnap.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T09:00:00.000Z")),
+                ),
+            )
+            assertEquals(900_000L, engine.currentPositionMs)
+            assertTrue(engine.seekLog.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun bufferingBeforeAudioStartedNeverMarksPlayedOrUploadsOnUnlock() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine().apply { autoStartAudio = false } // playWhenReady=true 但 isPlaying=false（缓冲中）
+            val epA = ep("eA")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 300_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 300)
+
+            val snapGate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> snapGate.await() }
+            store.episodeProgImpl = { _, _ -> throw IOException("timeout") }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            assertTrue(engine.playWhenReady)
+            assertFalse(engine.isPlaying)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 缓冲期间同步返回无冲突：解锁权限，但因为尚未真正出声，绝不顶置历史也不提前上传
+            snapGate.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 300, t1),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (300 to "2026-12-17T08:00:00.000Z")),
+                ),
+            )
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+            assertTrue(store.markedPlayedEids.isEmpty())
+            assertTrue(store.uploadedItems.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun resolveResumptionCancelsOnPauseAndAvoidsDoubleGate() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 500_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 500)
+
+            val gate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> gate.await() }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 1. 等待期间暂停 -> resolveResumption 必须返回 null，不得重新出声
+            var pausedResult: Pair<Episode, Long>? = epA to 0L
+            val job = scope.launch { pausedResult = coord.resolveResumption() }
+            coord.requestPause()
+            gate.complete(Repository.RemoteSyncSnapshot(PlaybackSync.RemotePlayed(epA, 500, t1), setOf("eA"), mapOf("eA" to (500 to "2026-12-17T08:00:00.000Z"))))
+            job.join()
+            assertNull(pausedResult)
+
+            // 2. 正常解析后发放一次性放行令牌 -> 紧接着 Media3 下发 requestResume() 0ms 直通不再发新同步
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(PlaybackSync.RemotePlayed(epA, 500, t1), setOf("eA"), mapOf("eA" to (500 to "2026-12-17T08:00:00.000Z")))
+            }
+            val ok = coord.resolveResumption()
+            assertNotNull(ok)
+            val callsAfterResolve = store.snapshotCalls
+            coord.requestResume()
+            assertEquals(callsAfterResolve, store.snapshotCalls)
+            assertEquals(1, engine.playCurrentCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun skeletonDelays180msAndClearsOnSyncComplete() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            store.lastPlayed = LastPlayed(epA, 100_000L)
+            val gate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> gate.await() }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 刚启动 < 180ms 不闪骨架屏
+            assertFalse(coord.syncingBar.value)
+            delay(260)
+            // 超过 180ms 仍未返回 -> 显示骨架屏
+            assertTrue(coord.syncingBar.value)
+
+            // 同步返回 -> 立刻关闭骨架屏
+            gate.complete(Repository.RemoteSyncSnapshot(null, setOf("eA"), emptyMap()))
+            delay(80)
+            assertFalse(coord.syncingBar.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleOrSupersededPendingNeverUploadsOutOfOrder() = runBlocking {
+        val store = FakeStore()
+        val epA = ep("eA")
+        // 1. P1 暂存后被仲裁淘汰，随后旧上传任务拿锁 -> 0 上传
+        val p1 = store.stagePendingProgress(epA, 30, "accA", 0L, -1)!!
+        store.pending.remove(p1) // 模拟 reconcileAndFlushPending 淘汰了旧 pending
+        assertFalse(store.uploadVerifiedProgress(p1, "accA") { true })
+        assertTrue(store.uploadedItems.isEmpty())
+
+        // 2. 同集连续产生 P2(100s) -> P3(200s)，队列仅保留 P3；乱序先推 P3 再推 P2 -> P2 不得覆盖 P3
+        val p2 = store.stagePendingProgress(epA, 100, "accA", 0L, -1)!!
+        val p3 = store.stagePendingProgress(epA, 200, "accA", 0L, -1)!!
+        assertTrue(store.uploadVerifiedProgress(p3, "accA") { true })
+        assertFalse(store.uploadVerifiedProgress(p2, "accA") { true })
+        assertEquals(listOf(p3), store.uploadedItems)
+    }
+
+    @Test
+    fun pausedUnverifiedEpisodeBNeverReceivesEpisodeAProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100, verified = true)
+
+            // 1. 明确点播 B，查进度失败 -> B 以 Unverified 起播后用户暂停 B（可信 lastPlayed 仍是 A）
+            store.episodeProgImpl = { _, _ -> throw IOException("offline") }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epB)
+            assertEquals("eB", engine.currentEid)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            coord.requestPause()
+
+            // 2. 联网触发新同步：服务端 A 在 2400s，B 尚无服务端进度（0s）
+            store.episodeProgImpl = { _, _ -> null }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+            coord.onNetworkAvailable()
+
+            // B 绝不能被套上 A 的 2400s 进度！
+            assertEquals("eB", engine.currentEid)
+            assertEquals(0L, engine.currentPositionMs)
+            assertEquals("eB", coord.activeSession?.eid)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun activeVerifiedSessionDemotesAndReconcilesWhenPendingDroppedByPhone() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            val t3 = PlaybackSync.parseIsoMs("2026-12-17T10:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100, verified = true)
+            store.episodeProgImpl = { _, _ -> 100 to t1 }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+
+            // 1. B2 真实生产路径并发回归：P2 经 coord.submitVerifiedProgress() 入队并阻塞等锁 ->
+            //    冲突撤权 -> AutoSeek 以相同 sessionId 重新授权（新 writeEpoch） -> 旧 P2 拿到锁仍必须被生产 guard 拦截！
+            engine.currentPositionMs = 300_000L
+            val sessionA1 = coord.activeSession!!
+            val staleP1 = store.stagePendingProgress(epA, 300, "accA", t1, 100)!!
+            val p2Entered = CompletableDeferred<Unit>()
+            val releaseP2 = CompletableDeferred<Unit>()
+            store.beforeUploadGuard = { item ->
+                if (item.progressSec == 330) {
+                    p2Entered.complete(Unit)
+                    releaseP2.await()
+                }
+            }
+            // 真正调用生产 submitVerifiedProgress（内部把生产 guard 传给 uploadVerifiedProgress）
+            coord.submitVerifiedProgress(sessionA1, 330, "accA")
+            p2Entered.await()
+
+            store.flushImpl = { _, _, _, onConflicts ->
+                onConflicts(setOf("eA"))
+                store.pending.remove(staleP1)
+                Repository.FlushOutcome(dropped = listOf(staleP1))
+            }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+
+            coord.onNetworkAvailable()
+            // AutoSeek 已以相同 sessionId 重新授权为 Verified，且分配了新 writeEpoch
+            val reauthorized = coord.activeSession!!
+            assertEquals(sessionA1.sessionId, reauthorized.sessionId)
+            assertEquals(WriteAuthority.Verified, reauthorized.authority)
+            assertTrue(reauthorized.writeEpoch != sessionA1.writeEpoch)
+            assertEquals(2400_000L, engine.currentPositionMs)
+            assertEquals(t2, reauthorized.remotePlayedAtMs)
+            assertEquals(2400, reauthorized.remoteProgressSec)
+
+            // 放行迟到拿锁的旧 P2：即使同 sessionId 已被 AutoSeek 重新授权，旧 writeEpoch 永久作废，零上传！
+            releaseP2.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+
+            // 2. B2 切集回归：撤权后切到新集 eB，迟到拿锁的旧 P2 也绝不能绕过生产 guard 上传！
+            val p2SwitchEntered = CompletableDeferred<Unit>()
+            val releaseP2Switch = CompletableDeferred<Unit>()
+            store.beforeUploadGuard = { item ->
+                if (item.progressSec == 2500) {
+                    p2SwitchEntered.complete(Unit)
+                    releaseP2Switch.await()
+                }
+            }
+            coord.submitVerifiedProgress(reauthorized, 2500, "accA")
+            p2SwitchEntered.await()
+
+            // 手机回拖到 1200s 触发冲突撤权（SuggestSeekEarlier 保持 Unverified），随后用户点播新集 eB
+            store.flushImpl = { _, _, _, onConflicts ->
+                onConflicts(setOf("eA"))
+                Repository.FlushOutcome()
+            }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 1200, t3),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (1200 to "2026-12-17T10:00:00.000Z")),
+                )
+            }
+            coord.onNetworkAvailable()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            store.episodeProgImpl = { _, _ -> 0 to t3 }
+            coord.requestPlayEpisode(ep("eB"))
+            assertEquals("eB", coord.activeSession?.eid)
+
+            releaseP2Switch.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleForegroundAuthRevokesBeforeSyncAndMedia3FailureCallbackDoesNotRestartAfterPause() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            var nowMs = 1_000L
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epPaidB = ep("eB", audio = "")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100, verified = true)
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(PlaybackSync.RemotePlayed(epA, 100, t1), setOf("eA"), mapOf("eA" to (100 to "2026-12-17T08:00:00.000Z")))
+            }
+
+            val coord = newCoord(store, scope, clock = { nowMs })
+            coord.attachEngine(engine)
+            coord.onForeground()
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+
+            // 1. 超过 5 分钟新鲜期后，远端新集 B 拿不到音频 -> 旧集 A 的 Verified 必须先被撤销，绝不沿用
+            nowMs += PlaybackCoordinator.SYNC_FRESH_MS + 10_000L
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(PlaybackSync.RemotePlayed(epPaidB, 1200, t2), setOf("eA", "eB"), mapOf("eB" to (1200 to "2026-12-17T09:00:00.000Z")))
+            }
+            coord.requestResume()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 2. B5: 模拟 onPlaybackResumption 暂停中止后 Media3 onFailure() 紧接着调 CarPlayer.play()
+            engine.pauseInternal()
+            val playCallsBefore = engine.playCurrentCalls
+            coord.armSuppressResumptionFallbackPlay()
+            coord.onExternalPlayCommand() // 框架 onFailure() 回调 -> 被一次性精准拦截
+            assertEquals(playCallsBefore, engine.playCurrentCalls)
+            assertFalse(engine.isPlaying)
+
+            // 3. 随后用户下一次真正点击播放不受误伤
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(PlaybackSync.RemotePlayed(epA, 100, t1), setOf("eA"), mapOf("eA" to (100 to "2026-12-17T08:00:00.000Z")))
+            }
+            coord.onExternalPlayCommand()
+            assertTrue(engine.isPlaying)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun flushUploadedBaselineNotOverwrittenByStaleSnapshotAndNonRetryableStopsRetryLoop() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val t0 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t1Iso = "2026-12-17T08:10:00.000Z"
+            val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+            store.lastPlayed = LastPlayed(epA, 200_000L, savedAt = t1, remotePlayedAtMs = t0, remoteProgressSec = 100, verified = true)
+            val p1 = PendingProgress("eA", "p-eA", 200, t1Iso, baseRemotePlayedAtMs = t0, baseRemoteProgressSec = 100, id = "p1")
+            store.pending.add(p1)
+
+            // 1. 快照返回 T0，但仲裁把 P1(T1) 成功补发 -> 最终会话与本地基线必须保留 T1，不被 T0 覆盖！
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 100, t0),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (100 to "2026-12-17T08:00:00.000Z")),
+                )
+            }
+            store.flushImpl = { _, _, _, _ ->
+                store.pending.clear()
+                Repository.FlushOutcome(uploaded = listOf(p1))
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            assertEquals(t1, coord.activeSession?.remotePlayedAtMs)
+            assertEquals(200, coord.activeSession?.remoteProgressSec)
+            assertEquals(t1, store.lastPlayed?.remotePlayedAtMs)
+
+            // 2. M6 + M3: 前台环境下首次同步遇不可重试 403 -> 外层重试循环与出声回调均不得再发请求（总计严格 +1 次）
+            val callsBefore = store.snapshotCalls
+            store.snapshotImpl = { _, _ -> throw com.ryan.xyzcar.data.api.ApiException(403, "forbidden") }
+            val fastRetryCoord = PlaybackCoordinator(
+                store = store,
+                ioScope = scope,
+                mainScope = scope,
+                retryDelaysMs = longArrayOf(10L, 10L),
+            )
+            fastRetryCoord.onForeground() // 明确处于前台，排除后台空闲早退干扰（触发第 1 次 403）
+            fastRetryCoord.attachEngine(engine) // 同代次已遇不可重试错误，不得重复发请求
+            fastRetryCoord.onAudioStartedPlaying() // 出声回调亦不得再发请求
+            delay(60)
+            assertEquals(callsBefore + 1, store.snapshotCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun crossEpisodeFlushRecomputesLatestAndSwitchUsesUploadedProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t0 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t1Iso = "2026-12-17T08:10:00.000Z"
+            val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+            val t2Iso = "2026-12-17T08:20:00.000Z"
+            val t2 = PlaybackSync.parseIsoMs(t2Iso)!!
+
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t0, remotePlayedAtMs = t0, remoteProgressSec = 100, verified = true)
+            val pendingB = PendingProgress("eB", "p-eB", 1200, t2Iso, baseRemotePlayedAtMs = t1, baseRemoteProgressSec = 200, id = "pb")
+            store.pending.add(pendingB)
+
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epB, 200, t1),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf(
+                        "eA" to (100 to "2026-12-17T08:00:00.000Z"),
+                        "eB" to (200 to t1Iso),
+                    ),
+                    historyEpisodes = listOf(epB, epA),
+                )
+            }
+            store.flushImpl = { _, _, _, _ ->
+                store.pending.clear()
+                Repository.FlushOutcome(uploaded = listOf(pendingB))
+            }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // B3: 跨集补发 B 成功后，effectiveSnap.latest 必须更新为 1200s @ T2，绝不回退 200s @ T1！
+            assertEquals("eB", engine.currentEid)
+            assertEquals(1200_000L, engine.currentPositionMs)
+            assertEquals(t2, coord.activeSession?.remotePlayedAtMs)
+            assertEquals(1200, coord.activeSession?.remoteProgressSec)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fullSyncSwitchSuspendedEnsurePlayableDoesNotTouchDetachedEngineAndSwitchFlushesOnce() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val oldEngine = FakeEngine()
+            val newEngine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB", audio = "") // 需挂起 ensurePlayable 补齐音频
+            val t0 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t0, remotePlayedAtMs = t0, remoteProgressSec = 100, verified = true)
+
+            val ensureB = CompletableDeferred<Episode>()
+            store.ensurePlayableImpl = { if (it.eid == "eB") ensureB.await() else it }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epB, 1800, t1),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf("eB" to (1800 to "2026-12-17T09:00:00.000Z")),
+                    historyEpisodes = listOf(epB, epA),
+                )
+            }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(oldEngine)
+            // M1: 全量同步 SwitchEpisode 挂起在 ensurePlayable 时销毁旧引擎并挂载新引擎
+            coord.detachEngine(oldEngine)
+            store.snapshotImpl = { _, _ -> Repository.RemoteSyncSnapshot(null, setOf("eA"), emptyMap()) }
+            coord.attachEngine(newEngine)
+            ensureB.complete(epB.copy(audioUrl = "https://cdn.example/eB.m4a"))
+
+            // 旧同步恢复后绝不能操作旧引擎或把新引擎切去 eB！
+            assertEquals("eA", oldEngine.currentEid)
+            assertEquals("eA", newEngine.currentEid)
+
+            // B1: 处于 Unverified 态的 A 切集到 C 时，flushBeforeSwitch 只被调用 1 次，且调用瞬间 activeSession 仍是 Unverified(A)
+            var authorityAtFlush: WriteAuthority? = null
+            val spyEngine = object : PlaybackCoordinator.Engine by newEngine {
+                var flushCount = 0
+                override fun flushBeforeSwitch(nextEid: String) {
+                    flushCount++
+                    authorityAtFlush = coord.activeSession?.authority
+                }
+            }
+            coord.detachEngine(newEngine)
+            store.snapshotImpl = { _, _ -> throw IOException("offline") }
+            coord.attachEngine(spyEngine)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            store.ensurePlayableImpl = { it }
+            store.episodeProgImpl = { _, _ -> 100 to t0 }
+            coord.requestPlayEpisode(ep("eC"))
+            assertEquals(1, spyEngine.flushCount)
+            assertEquals(WriteAuthority.Unverified, authorityAtFlush)
+            assertEquals("eC", coord.activeSession?.eid)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun detachEngineInvalidatesInFlightPlayAndSeekProtectGuardsDebounceWindow() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            var nowMs = 10_000L
+            val store = FakeStore()
+            val oldEngine = FakeEngine()
+            val newEngine = FakeEngine()
+            val epA = ep("eA")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100, verified = true)
+
+            // 1. M8: 引擎销毁后旧挂起请求返回绝不操作旧引擎
+            val ensureGate = CompletableDeferred<Episode>()
+            store.ensurePlayableImpl = { ensureGate.await() }
+            val coord = newCoord(store, scope, clock = { nowMs })
+            coord.attachEngine(oldEngine)
+            coord.requestPlayEpisode(epA)
+            coord.detachEngine(oldEngine)
+            coord.attachEngine(newEngine)
+            ensureGate.complete(epA)
+            assertTrue(oldEngine.playedLog.isEmpty())
+
+            // 2. M5: 暂停拖动后 1.5s 防抖保护期内联网触发新同步 -> 绝不覆盖用户刚拖动的位置
+            store.ensurePlayableImpl = { it }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+            newEngine.currentPositionMs = 600_000L
+            coord.onUserSeek("eA", 600_000L)
+            nowMs += 500L // 仍在 2.5s 防抖保护期内
+            coord.onNetworkAvailable()
+            assertEquals(600_000L, newEngine.currentPositionMs)
+            assertTrue(newEngine.seekLog.isEmpty())
+            assertEquals(600_000L, store.lastPlayed?.positionMs)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nonRetryableAfterResumptionTimeoutAndSingleQueryStopsRetryLoop() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            store.lastPlayed = LastPlayed(epA, 120_000L, verified = true)
+
+            // 1. M3: resolveResumption 先 900ms 超时并启动重试循环，随后原后台请求才返回 403 -> 重试循环必须检查 nonRetryableErrorEpoch 立即停止
+            val slow403Gate = CompletableDeferred<Unit>()
+            store.snapshotImpl = { _, _ ->
+                slow403Gate.await()
+                throw com.ryan.xyzcar.data.api.ApiException(403, "forbidden")
+            }
+            val coord = PlaybackCoordinator(
+                store = store,
+                ioScope = scope,
+                mainScope = scope,
+                retryDelaysMs = longArrayOf(60L, 60L),
+            )
+            coord.onForeground()
+            coord.attachEngine(engine)
+            val resumed = coord.resolveResumption()
+            assertNotNull(resumed)
+            assertEquals(1, store.snapshotCalls)
+            // 后台原请求现在返回 403，此时重试循环已在 60ms 退避等待中
+            slow403Gate.complete(Unit)
+            delay(180)
+            // 绝不能再发第 2 次请求
+            assertEquals(1, store.snapshotCalls)
+
+            // 2. M3: 单集快查遇 403 也必须标记 nonRetryableErrorEpoch，阻止出声回调与重试循环重复请求
+            val store2 = FakeStore()
+            val engine2 = FakeEngine()
+            store2.episodeProgImpl = { _, _ -> throw com.ryan.xyzcar.data.api.ApiException(403, "forbidden") }
+            store2.snapshotImpl = { _, _ -> Repository.RemoteSyncSnapshot(null, emptySet(), emptyMap()) }
+            val coord2 = PlaybackCoordinator(
+                store = store2,
+                ioScope = scope,
+                mainScope = scope,
+                retryDelaysMs = longArrayOf(30L, 30L),
+            )
+            coord2.attachEngine(engine2)
+            val callsAfterAttach = store2.snapshotCalls
+            coord2.requestPlayEpisode(ep("eB"))
+            coord2.onAudioStartedPlaying()
+            delay(100)
+            assertEquals(callsAfterAttach, store2.snapshotCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun missingPidWithinPlayGateBudgetStartsAudioAndBackfillsPidInBackground() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epNoPid = Episode(
+                eid = "eNoPid",
+                pid = "",
+                title = "缺pid单集",
+                durationSec = 1800,
+                audioUrl = "https://cdn.example/nopid.m4a",
+            )
+            val fastGate = CompletableDeferred<Episode>()
+            store.episodeProgImpl = { _, _ -> 120 to PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!! }
+            store.ensurePlayableWithFastImpl = { ep, fast ->
+                if (fast) {
+                    fastGate.await() // 模拟 1.5s 起播预算超时
+                } else {
+                    ep.copy(pid = "p-backfilled", podcastTitle = "后台补齐节目")
+                }
+            }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epNoPid)
+
+            // 1.5s 预算到期后立即出声，随后后台静默补齐 pid 到 activeSession
+            kotlinx.coroutines.withTimeout(3_000L) {
+                while (coord.activeSession?.episode?.pid != "p-backfilled") delay(20)
+            }
+            assertEquals("eNoPid", engine.currentEid)
+            assertEquals(120_000L, engine.currentPositionMs)
+            assertEquals("p-backfilled", coord.activeSession?.episode?.pid)
+            assertEquals("后台补齐节目", coord.activeSession?.episode?.podcastTitle)
+            fastGate.cancel()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun switchBeforeFlushAndInFlightUploadRevokedWhenRemoteAhead() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            val t3 = PlaybackSync.parseIsoMs("2026-12-17T10:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 100_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 100, verified = true)
+            store.episodeProgImpl = { _, _ -> 100 to t1 }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+
+            // 1. B2 场景一：全量同步拿到 A 远端更新后挂起补发其他集 C，期间用户切去 B -> A 在进入补发前已被提前撤权，切集不得上传旧 P2
+            store.stagePendingProgress(ep("eC"), 30, "accA", 0L, -1)
+            val flushEntered = CompletableDeferred<Unit>()
+            val releaseFlush = CompletableDeferred<Unit>()
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 2400, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (2400 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+            store.flushImpl = { _, _, _, _ ->
+                flushEntered.complete(Unit)
+                releaseFlush.await()
+                Repository.FlushOutcome()
+            }
+            coord.onNetworkAvailable()
+            kotlinx.coroutines.withTimeout(5_000L) { flushEntered.await() }
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            coord.submitVerifiedProgress(coord.activeSession, 300, "accA")
+            store.episodeProgImpl = { _, _ -> 0 to t2 }
+            coord.requestPlayEpisode(epB)
+            releaseFlush.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+
+            // 2. B2 场景二：remoteSyncSnapshot 尚未返回时就已切去 B，且 A 的旧 P2 已入队挂起等锁 -> 快照返回发现 A 远端更新，必须撤销已离开 activeSession 的旧 writeEpoch
+            store.episodeProgImpl = { _, _ -> 2400 to t2 }
+            coord.requestPlayEpisode(epA)
+            val sessionA = coord.activeSession!!
+            assertEquals(WriteAuthority.Verified, sessionA.authority)
+            // 放一条其他集 C 的待补发记录，使联网必然触发全量同步（即使当前 A 在播且此前同步过）
+            store.stagePendingProgress(ep("eC"), 60, "accA", 0L, -1)
+            val snapEntered = CompletableDeferred<Unit>()
+            val releaseSnap = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ ->
+                snapEntered.complete(Unit)
+                releaseSnap.await()
+            }
+            store.flushImpl = { _, _, _, _ -> Repository.FlushOutcome() }
+            coord.onNetworkAvailable()
+            kotlinx.coroutines.withTimeout(5_000L) { snapEntered.await() }
+
+            val p2Entered = CompletableDeferred<Unit>()
+            val releaseP2 = CompletableDeferred<Unit>()
+            store.beforeUploadGuard = { item ->
+                if (item.eid == "eA" && item.progressSec == 2450) {
+                    p2Entered.complete(Unit)
+                    releaseP2.await()
+                }
+            }
+            coord.submitVerifiedProgress(sessionA, 2450, "accA")
+            kotlinx.coroutines.withTimeout(5_000L) { p2Entered.await() }
+            // 用户在快照返回前切去 B，activeSession 变为 B
+            store.episodeProgImpl = { _, _ -> 0 to t2 }
+            coord.requestPlayEpisode(epB)
+            assertEquals("eB", coord.activeSession?.eid)
+
+            // 快照返回：手机端已把 A 听到 3000s @ T3 > T2
+            releaseSnap.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 3000, t3),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf("eA" to (3000 to "2026-12-17T10:00:00.000Z")),
+                ),
+            )
+            // 放行迟到拿锁的旧 A/P2：必须被撤销的 writeEpoch 拦截，零上传！
+            releaseP2.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun lateCrossAccountErrorDoesNotOverwriteNewAccountNonRetryableEpoch() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val oldProgGate = CompletableDeferred<Pair<Int, Long>?>()
+            store.episodeProgImpl = { _, account ->
+                if (account == "accA") oldProgGate.await() else null
+            }
+            val coord = PlaybackCoordinator(
+                store = store,
+                ioScope = scope,
+                mainScope = scope,
+                retryDelaysMs = longArrayOf(30L, 30L),
+            )
+            coord.onForeground()
+            coord.attachEngine(engine)
+
+            // 账号 A 发起单集快查并挂起
+            coord.requestPlayEpisode(ep("eA"))
+
+            // 切换到账号 B，预先为 B 构造本地续播点使其挂载后进入真实 Unverified 会话，排除 activeSession == null 假通过盲区
+            coord.onAccountChanging()
+            store.activeAccountId = "accB"
+            store.lastPlayed = LastPlayed(ep("eB"), 60_000L, verified = false)
+            store.snapshotImpl = { _, _ -> throw com.ryan.xyzcar.data.api.ApiException(403, "forbidden-B") }
+            val callsBeforeB = store.snapshotCalls
+            coord.onAccountAttached()
+            assertEquals("eB", coord.activeSession?.eid)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            assertEquals(callsBeforeB + 1, store.snapshotCalls)
+
+            // 模拟 B 已在播放中且处于 Unverified：若 nonRetryableErrorEpoch 被旧账号 A 覆盖，onAudioStartedPlaying() 必然再次发起同步！
+            engine.isPlaying = true
+            engine.playWhenReady = true
+            oldProgGate.completeExceptionally(com.ryan.xyzcar.data.api.ApiException(403, "late-A"))
+            coord.onAudioStartedPlaying()
+            delay(100)
+            assertEquals(callsBeforeB + 1, store.snapshotCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sameEpisodeChapterSeekPreservesBackgroundPidBackfill() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epNoPid = Episode(
+                eid = "eNoPid2",
+                pid = "",
+                title = "缺pid章节单集",
+                durationSec = 1800,
+                audioUrl = "https://cdn.example/nopid2.m4a",
+            )
+            val fastGate = CompletableDeferred<Episode>()
+            val backfillStarted = CompletableDeferred<Unit>()
+            val backfillGate = CompletableDeferred<Episode>()
+            store.episodeProgImpl = { _, _ -> 120 to PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!! }
+            store.ensurePlayableWithFastImpl = { _, fast ->
+                if (fast) {
+                    fastGate.await()
+                } else {
+                    backfillStarted.complete(Unit)
+                    backfillGate.await()
+                }
+            }
+
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epNoPid)
+            backfillStarted.await()
+            val originalSessionId = coord.activeSession!!.sessionId
+
+            // 后台 pid 补齐完成前点击同集章节，重建了新 sessionId 且继承空 pid
+            coord.requestPlayAt(epNoPid, 600_000L)
+            val chapterSession = coord.activeSession!!
+            assertTrue(chapterSession.sessionId != originalSessionId)
+            assertEquals("", chapterSession.episode.pid)
+
+            // 后台补齐完成后按 (accountEpoch, eid) 合并，绝不因 sessionId 变化丢失 pid！
+            backfillGate.complete(epNoPid.copy(pid = "p-chapter-filled", podcastTitle = "章节补齐节目"))
+            assertEquals("p-chapter-filled", coord.activeSession?.episode?.pid)
+            assertEquals("章节补齐节目", coord.activeSession?.episode?.podcastTitle)
+            assertEquals("p-chapter-filled", store.lastPlayed?.episode?.pid)
+            fastGate.cancel()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun zeroBaselineSwitchRevokesOldWriteAndSelfFlushDoesNotRevokeSharedWriteEpoch() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t0Iso = "2026-12-17T08:00:00.000Z"
+            val t1Iso = "2026-12-17T08:10:00.000Z"
+            val t2Iso = "2026-12-17T09:00:00.000Z"
+            val t0 = PlaybackSync.parseIsoMs(t0Iso)!!
+            val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+            val t2 = PlaybackSync.parseIsoMs(t2Iso)!!
+
+            // 1. B2 零基线回归：首次播放 A 时服务端无记录 -> 建立 remotePlayedAtMs == 0L 的 Verified 会话
+            store.episodeProgImpl = { _, _ -> null }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            val zeroSession = coord.activeSession!!
+            assertEquals(WriteAuthority.Verified, zeroSession.authority)
+            assertEquals(0L, zeroSession.remotePlayedAtMs)
+
+            // 1a. 手机新产生 A 进度 T2；全量快照返回并挂起补发 C 期间切去 B -> 零基线活跃会话在进入补发前即被撤权
+            store.stagePendingProgress(ep("eC"), 20, "accA", 0L, -1)
+            val flushEntered = CompletableDeferred<Unit>()
+            val releaseFlush = CompletableDeferred<Unit>()
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 1800, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (1800 to t2Iso)),
+                )
+            }
+            store.flushImpl = { _, _, _, _ ->
+                flushEntered.complete(Unit)
+                releaseFlush.await()
+                Repository.FlushOutcome()
+            }
+            coord.onNetworkAvailable()
+            kotlinx.coroutines.withTimeout(5_000L) { flushEntered.await() }
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            coord.submitVerifiedProgress(coord.activeSession, 40, "accA")
+            store.episodeProgImpl = { _, _ -> 0 to t2 }
+            coord.requestPlayEpisode(epB)
+            releaseFlush.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+
+            // 1b. 零基线会话（确认空基线）在车机时钟偏快 3 小时下产生在途 P2 并切去 B，随后快照返回手机新进度 T2 ->
+            //     无论是在途上传 guard 还是真实 PlaybackSync.resolvePending 补发路径，均严格拦截丢弃，零上传！
+            store.episodeProgImpl = { _, _ -> null }
+            coord.requestPlayEpisode(epA)
+            val zeroSession2 = coord.activeSession!!
+            assertEquals(0L, zeroSession2.remotePlayedAtMs)
+            assertTrue(zeroSession2.remoteConfirmedEmpty)
+            store.stagedPlayedAtIso = "2026-12-17T12:00:00.000Z" // 模拟车机时钟比手机 09:00 快 3 小时
+            store.stagePendingProgress(ep("eC"), 25, "accA", 0L, -1)
+            val snapEntered = CompletableDeferred<Unit>()
+            val releaseSnap = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ ->
+                snapEntered.complete(Unit)
+                releaseSnap.await()
+            }
+            // 使用真实 PlaybackSync.resolvePending 仲裁（不绕过补发逻辑），仅把 A 纳入检查
+            store.flushImpl = { _, remoteMap, _, onConflicts ->
+                val aPending = store.pending.filter { it.eid == "eA" }
+                val res = PlaybackSync.resolvePending(aPending, remoteMap.orEmpty())
+                val conflicts = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
+                if (conflicts.isNotEmpty()) onConflicts(conflicts)
+                store.pending.removeAll(res.dropAsStale.toSet())
+                store.uploadedItems.addAll(res.safeToUpload)
+                store.pending.removeAll(res.safeToUpload.toSet())
+                Repository.FlushOutcome(uploaded = res.safeToUpload, dropped = res.dropAsStale, held = res.hold)
+            }
+            coord.onNetworkAvailable()
+            kotlinx.coroutines.withTimeout(5_000L) { snapEntered.await() }
+
+            val zeroP2Entered = CompletableDeferred<Unit>()
+            val releaseZeroP2 = CompletableDeferred<Unit>()
+            store.beforeUploadGuard = { item ->
+                if (item.eid == "eA" && item.progressSec == 55) {
+                    zeroP2Entered.complete(Unit)
+                    releaseZeroP2.await()
+                }
+            }
+            coord.submitVerifiedProgress(zeroSession2, 55, "accA")
+            kotlinx.coroutines.withTimeout(5_000L) { zeroP2Entered.await() }
+            store.episodeProgImpl = { _, _ -> 0 to t2 }
+            coord.requestPlayEpisode(epB)
+            releaseSnap.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 1800, t2),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf("eA" to (1800 to t2Iso)),
+                ),
+            )
+            releaseZeroP2.complete(Unit)
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.pending.none { it.eid == "eA" })
+            store.stagedPlayedAtIso = "2026-12-17T08:00:00.000Z"
+
+            // 2. 自身补发安全回归：P1(T0->T1) 补发期间同一 writeEpoch 产生 P2(260s) 等锁 ->
+            //    P1 补发成功后绝不误撤自身共享 writeEpoch，canWrite 持续为 true，P2 与后续进度均正常上传！
+            store.beforeUploadGuard = null
+            store.pending.clear()
+            store.episodeProgImpl = { _, _ -> 100 to t0 }
+            coord.requestPlayEpisode(epA)
+            val selfSession = coord.activeSession!!
+            assertEquals(WriteAuthority.Verified, selfSession.authority)
+            assertEquals(t0, selfSession.remotePlayedAtMs)
+
+            val p1 = PendingProgress("eA", "p-eA", 200, t1Iso, baseRemotePlayedAtMs = t0, baseRemoteProgressSec = 100, id = "p1-self")
+            store.pending.add(p1)
+            val selfFlushEntered = CompletableDeferred<Unit>()
+            val releaseSelfFlush = CompletableDeferred<Unit>()
+            val selfP2Entered = CompletableDeferred<Unit>()
+            val releaseSelfP2 = CompletableDeferred<Unit>()
+            store.beforeUploadGuard = { item ->
+                if (item.eid == "eA" && item.progressSec == 260) {
+                    selfP2Entered.complete(Unit)
+                    releaseSelfP2.await()
+                }
+            }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 100, t0),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (100 to t0Iso)),
+                )
+            }
+            store.flushImpl = { _, _, _, _ ->
+                selfFlushEntered.complete(Unit)
+                releaseSelfFlush.await()
+                store.pending.remove(p1)
+                Repository.FlushOutcome(uploaded = listOf(p1))
+            }
+
+            coord.onNetworkAvailable()
+            kotlinx.coroutines.withTimeout(5_000L) { selfFlushEntered.await() }
+            // 补发 P1 期间同一 writeEpoch 产生 P2 等锁
+            coord.submitVerifiedProgress(selfSession, 260, "accA")
+            kotlinx.coroutines.withTimeout(5_000L) { selfP2Entered.await() }
+
+            // P1 补发完成：共享 writeEpoch 绝不能被自身补发误撤销！
+            releaseSelfFlush.complete(Unit)
+            assertTrue(coord.canWrite(coord.activeSession, "accA"))
+            assertEquals(t1, coord.activeSession?.remotePlayedAtMs)
+
+            // 放行 P2 并继续提交后续进度 300s，均应畅通上传
+            releaseSelfP2.complete(Unit)
+            store.beforeUploadGuard = null
+            coord.submitVerifiedProgress(coord.activeSession, 300, "accA")
+            assertEquals(listOf(260, 300), store.uploadedItems.map { it.progressSec })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pausedFastClockConfirmedEmptyDropsPendingAlignsToPhoneAndResumesAtPhoneProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val phoneIso = "2026-12-17T09:00:00.000Z"
+            val fastCarIso = "2026-12-17T12:00:00.000Z"
+            val phoneTs = PlaybackSync.parseIsoMs(phoneIso)!!
+            val fastCarTs = PlaybackSync.parseIsoMs(fastCarIso)!!
+
+            // 1. 首次播放 A（云端无记录），在车机快钟 3 小时下播到 55s、落盘并产生待补发 pending，随后暂停
+            store.episodeProgImpl = { _, _ -> null }
+            val coord = newCoord(store, scope)
+            coord.onForeground()
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            val s = coord.activeSession!!
+            assertTrue(s.remoteConfirmedEmpty)
+            engine.currentPositionMs = 55_000L
+            coord.saveVerifiedLocal(s, 55_000L, 1f)
+            assertTrue(store.lastPlayed!!.remoteConfirmedEmpty)
+            // 模拟车机时钟偏快 3 小时
+            store.lastPlayed = store.lastPlayed!!.copy(savedAt = fastCarTs)
+            store.stagedPlayedAtIso = fastCarIso
+            store.stagePendingProgress(epA, 55, "accA", 0L, -1, baseConfirmedEmpty = true)
+            coord.requestPause()
+            assertFalse(engine.isPlaying)
+
+            // 2. 联网同步：手机已在 09:00 把 A 听到 1800s；使用真实 PlaybackSync.resolvePending 仲裁
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 1800, phoneTs),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (1800 to phoneIso)),
+                    historyEpisodes = listOf(epA),
+                )
+            }
+            store.flushImpl = { _, remoteMap, _, onConflicts ->
+                val res = PlaybackSync.resolvePending(store.pendingProgress, remoteMap.orEmpty())
+                val conflicts = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
+                if (conflicts.isNotEmpty()) onConflicts(conflicts)
+                store.pending.removeAll(res.dropAsStale.toSet())
+                store.uploadedItems.addAll(res.safeToUpload)
+                store.pending.removeAll(res.safeToUpload.toSet())
+                Repository.FlushOutcome(uploaded = res.safeToUpload, dropped = res.dropAsStale, held = res.hold)
+            }
+            coord.onNetworkAvailable()
+
+            // 旧 55s pending 被丢弃且 0 上传；暂停态对账必须把播放器对齐到手机的 1800s，绝不保留 55s！
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.pending.isEmpty())
+            assertEquals(1800_000L, engine.currentPositionMs)
+            assertEquals(1800_000L, store.lastPlayed?.positionMs)
+            assertEquals(phoneTs, store.lastPlayed?.remotePlayedAtMs)
+            assertFalse(store.lastPlayed!!.remoteConfirmedEmpty)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+
+            // 3. 用户点击恢复播放：从手机的 1800s 续播，继续听到 1830s 上报 1830s，绝不会把 55s 覆盖到手机！
+            coord.requestResume()
+            assertTrue(engine.isPlaying)
+            assertEquals(1800_000L, engine.currentPositionMs)
+            coord.submitVerifiedProgress(coord.activeSession, 1830, "accA")
+            assertEquals(listOf(1830), store.uploadedItems.map { it.progressSec })
+        } finally {
+            scope.cancel()
+        }
+    }
+}

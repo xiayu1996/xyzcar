@@ -437,7 +437,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun changeAccount(id: String?, after: () -> Unit = {}) {
         if (switching?.isActive == true) return
         switching = viewModelScope.launch {
-            com.ryan.xyzcar.player.PlaybackService.current?.detachAccount()
+            val svc = com.ryan.xyzcar.player.PlaybackService.current
+            if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()
             repo.switchAccount(id)
             enterAccount()
             after()
@@ -451,7 +452,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         accounts = repo.accounts()
         loggedIn = repo.isLoggedIn
         if (loggedIn) {
-            com.ryan.xyzcar.player.PlaybackService.current?.attachAccount()
+            val svc = com.ryan.xyzcar.player.PlaybackService.current
+            if (svc != null) svc.attachAccount() else app.coordinator.onAccountAttached()
             player.reloadAccount()
         }
         bumpQueue()
@@ -527,7 +529,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val id = repo.accountId ?: return
         if (switching?.isActive == true) return
         switching = viewModelScope.launch {
-            com.ryan.xyzcar.player.PlaybackService.current?.detachAccount()
+            val svc = com.ryan.xyzcar.player.PlaybackService.current
+            if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()
             runCatching { repo.flushPendingProgress() }
             repo.removeAccount(id)
             val next = repo.accounts().firstOrNull { it.loggedIn }
