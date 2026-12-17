@@ -1074,3 +1074,23 @@
 - [x] `app/build.gradle.kts` 递增 `versionCode` `13 → 14`、`versionName` `0.1.5 → 0.1.6`。
 - [x] 同步 `CHANGELOG.md`（新增 `## v0.1.6` 中文更新说明）、`README.md`、`docs/PRD.md`、`docs/cloud-test.md`、`docs/screenshots/index.html` 与带 `v0.1.6` 版本号的 Paparazzi 界面截图。
 - [x] 通过 `./scripts/release-check.sh v0.1.6` 全套发版门禁后提交推送 `main` 与 `v0.1.6` 标签触发 CI 发布，并回复关联 GitHub Issue #5。
+
+
+## 2026-12-17 记录 070 · 多端播放进度同步与快速起播重构（进程级协调器 + 未对账只读保护）
+
+起因：
+- 实车反馈：手机端单集停在 2/3 后上车打开车机版，播放从头开始且随即把手机端进度也覆写回 0:00。
+- 根因定位：冷启动立即恢复旧 `LastPlayed` 并在未完成云端对账前即允许上报、历史已播完单集重听被 `isNearEnd` 归零、离线 `pendingProgress` 联网盲写覆盖手机、以及外部媒体键/系统媒体卡片绕过同步门控。
+
+本次改动：
+- [x] **进程级统一协调器**：新增 `PlaybackCoordinator.kt`，收口 UI 点播/续播、队列、AutoNext、方向盘按键与系统媒体卡片（`CarPlayer` + `SessionCallback`），统一 `accountSwitching` / `accountEpoch` / `engineEpoch` / `intentId` / 不可复活 `writeEpoch` 守卫。
+- [x] **快启门控与弱网只读保护**：冷启动/切账号底栏 180ms 延迟骨架屏（1.5s 超时回退）；点播与续播 1.5s 同步门控（`PlayFab` 即时 `resolving` 转圈反馈），弱网超时先本地出声并挂 `WriteAuthority.Unverified` 只读保护（零上报、零写 `pending`、零覆写可信 `LastPlayed`），联网或音频出声后自动追齐或由顶层 `SyncNoticePill` 提示「跳转 / 切换」。
+- [x] **先读后仲裁补发与网络健壮性**：`Repository.reconcileAndFlushPending()` 强制先读云端再按远端基线与确认空基线（`baseConfirmedEmpty` / `remoteConfirmedEmpty`）仲裁，彻底免疫车机时钟偏快反杀手机；`XyzApi.kt` 拆分短超时 `syncHttp`（6s）与独立 `refreshScope`/`refreshHttp`（8s），防调用方超时取消打断 401 token 轮换，并严格校验进度/历史/详情响应体身份与数值范围；保留 `DefaultLoadControl` 60s–180s 内存预缓冲不变。
+- [x] **多轮严谨审查与全量验证**：经 Codex（GPT-6.3 Astra High）设计审计 + 9 轮只读代码复审最终零问题签收（0 Blocking / 0 Major）；新增 `PlaybackCoordinatorTest.kt`、`SyncRetryAndErrorTest.kt` 与快钟/并发回归测试，135 项纯单测、`./scripts/check-code.sh`（0 警告）、`lintDebug`、`compileReleaseKotlin`、`verifyPaparazziDebug` 全部通过；云端 Test Lab（`.testlab/20261217-161948`，`matrix-3k5m84d1oy5so`）横屏（37 张截图）与竖屏（39 张截图）均 `Passed`，logcat 0 崩溃 0 ANR。
+
+
+## 2026-12-17 记录 071 · 发布 v0.1.7（versionCode 15）
+
+- [x] `app/build.gradle.kts` 递增 `versionCode` `14 → 15`、`versionName` `0.1.6 → 0.1.7`。
+- [x] 同步 `CHANGELOG.md`（新增 `## v0.1.7` 中文更新说明）、`README.md`、`docs/PRD.md` 与带 `v0.1.7` 版本号的 Paparazzi 界面截图。
+- [x] 通过 `./scripts/release-check.sh v0.1.7` 全套发版门禁后提交推送 `main` 与 `v0.1.7` 标签触发 CI 发布。
