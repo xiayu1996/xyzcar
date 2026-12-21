@@ -237,6 +237,7 @@ class PlaybackCoordinator(
 
     private var accountEpoch = 1L
     private var accountSwitching = false
+    val isAccountSwitching: Boolean get() = accountSwitching
     private var intentId = 0L
     private var resolvingIntentId: Long? = null
     private var userMutationSeq = 0L

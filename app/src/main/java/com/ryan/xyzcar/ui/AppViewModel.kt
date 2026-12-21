@@ -660,10 +660,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
         accounts = repo.accounts()
         loggedIn = repo.isLoggedIn
+        val svc = com.ryan.xyzcar.player.PlaybackService.current
         if (loggedIn) {
-            val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.attachAccount() else app.coordinator.onAccountAttached()
             player.reloadAccount()
+        } else {
+            svc?.notifyAccountLoggedOut()
         }
         bumpQueue()
     }
@@ -743,6 +745,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         repo.demo = true
         if (app.local.lastPlayed == null) app.local.lastPlayed = com.ryan.xyzcar.data.LastPlayed(com.ryan.xyzcar.data.DemoData.episodes.first(), 754_000)
         loggedIn = true
+        com.ryan.xyzcar.player.PlaybackService.current?.notifyAccountChanged()
     }
 
     /** 只处理当前账号的 refresh 401；过期账号留在列表里，重新扫码后并回 */
