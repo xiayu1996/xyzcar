@@ -245,7 +245,7 @@ fun MainLayout(vm: AppViewModel) {
 }
 
 @Composable
-private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
+internal fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,

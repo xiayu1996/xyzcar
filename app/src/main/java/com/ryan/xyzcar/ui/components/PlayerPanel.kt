@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.rounded.Speed
@@ -484,7 +485,7 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                     fg = MaterialTheme.colorScheme.onPrimary,
                     onClick = a.toggle,
                     resolving = state.resolving,
-                    minTouch = qTouch,
+                    minTouch = if (state.errorMessage != null) 64.dp else qTouch,
                 )
                 if (wide) SkipButton(true, x.text, 44.dp, ep != null && !showSkeleton, a.forward)
                 Spacer(Modifier.width(if (wide) 14.dp else if (tight) 8.dp else 10.dp))
@@ -509,15 +510,42 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                Text(
-                                    when {
-                                        ep == null -> "选择单集开始收听"
-                                        state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
-                                        else -> ep.podcastTitle
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium), color = x.sub,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                )
+                                AnimatedContent(
+                                    targetState = state.errorMessage,
+                                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
+                                    label = "miniSub",
+                                ) { err ->
+                                    if (err != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.ErrorOutline,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                err,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            when {
+                                                ep == null -> "选择单集开始收听"
+                                                state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
+                                                else -> ep.podcastTitle
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium), color = x.sub,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1052,8 +1080,39 @@ private fun PlayerControls(
             }
         }
 
+        var shownError by remember { mutableStateOf<String?>(null) }
+        if (state.errorMessage != null) shownError = state.errorMessage
+        AnimatedVisibility(
+            visible = state.errorMessage != null,
+            enter = fadeIn(tween(240)),
+            exit = fadeOut(tween(180)),
+        ) {
+            shownError?.let { err ->
+                val errorTint = Color(0xFFFF8A80)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(errorTint.copy(alpha = 0.16f))
+                        .border(1.dp, errorTint.copy(alpha = 0.40f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = errorTint, modifier = Modifier.size(20.dp))
+                    Text(
+                        err,
+                        color = errorTint,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
         // 有章节时间戳时展示当前所在章节（窄/矮分屏省出高度给播放控制），点击可切到右侧简介目录
-        if (!tight && !compactHeight && chapters.isNotEmpty() && activeChapterIdx >= 0) {
+        if (state.errorMessage == null && !tight && !compactHeight && chapters.isNotEmpty() && activeChapterIdx >= 0) {
             val ch = chapters[activeChapterIdx]
             Row(
                 verticalAlignment = Alignment.CenterVertically,

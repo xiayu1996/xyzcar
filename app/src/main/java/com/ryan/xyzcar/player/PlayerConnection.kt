@@ -34,6 +34,7 @@ data class PlayerUi(
     val durationMs: Long = 0,
     val speed: Float = 1f,
     val connected: Boolean = false,
+    val errorMessage: String? = null,
 )
 
 /**
@@ -115,6 +116,11 @@ class PlayerConnection(private val context: Context) {
             ep != null && app.local.lastPlayed?.episode?.eid == ep.eid -> app.local.lastPlayed?.positionMs ?: 0L
             else -> 0L
         }
+        val errorMsg = if (c.isPlaying || c.playbackState == Player.STATE_BUFFERING || c.playbackState == Player.STATE_READY) {
+            null
+        } else {
+            formatPlaybackError(c.playerError)
+        }
         _state.value = PlayerUi(
             episode = ep,
             isPlaying = c.isPlaying,
@@ -125,6 +131,7 @@ class PlayerConnection(private val context: Context) {
             durationMs = dur,
             speed = c.playbackParameters.speed,
             connected = true,
+            errorMessage = errorMsg,
         )
     }
 
@@ -178,7 +185,7 @@ class PlayerConnection(private val context: Context) {
 
     fun togglePlay() {
         val c = controller
-        val activePlayback = (c != null && (c.isPlaying || (c.playWhenReady && c.playbackState != Player.STATE_ENDED))) || coordinator.resolving.value
+        val activePlayback = (c != null && c.playerError == null && (c.isPlaying || (c.playWhenReady && c.playbackState != Player.STATE_ENDED))) || coordinator.resolving.value
         if (activePlayback) {
             coordinator.requestPause()
         } else {

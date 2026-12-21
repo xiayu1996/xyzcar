@@ -10,6 +10,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -110,6 +111,7 @@ class PlaybackService : MediaSessionService() {
             seekReportJob?.cancel()
             runSuppressed {
                 // 只设媒体项与位置，不提前 prepare() 抢占刚上车弱网下的同步带宽
+                if (exo.playerError != null) exo.stop()
                 exo.setMediaItem(buildMediaItem(ep), pos)
                 trackedSession = coordinator.activeSession
                 trackedEpisode = ep
@@ -196,6 +198,7 @@ class PlaybackService : MediaSessionService() {
                 sessionDirty = false
                 reportedCurrentOnce = false
                 exo.pause()
+                exo.stop()
                 exo.clearMediaItems()
             }
         }
@@ -360,6 +363,7 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             if (isPlaying) {
+                coordinator.clearPlaybackErrorNotice()
                 playingSinceElapsedMs = SystemClock.elapsedRealtime()
                 val ep = currentEpisode()
                 val s = currentSession()
@@ -389,6 +393,9 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_BUFFERING || state == Player.STATE_READY) {
+                coordinator.clearPlaybackErrorNotice()
+            }
             if (state == Player.STATE_ENDED) {
                 val ep = currentEpisode() ?: return
                 val s = currentSession()
@@ -465,6 +472,17 @@ class PlaybackService : MediaSessionService() {
             lastSaveElapsedMs = 0L
             lastReportElapsedMs = 0L
             sessionDirty = next != null && exo.playWhenReady && coordinator.canWrite(trackedSession, account)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            DebugLog.kv(
+                "player",
+                "player_error",
+                "code" to error.errorCodeName,
+                "codeInt" to error.errorCode,
+                "eid" to currentEpisode()?.eid?.take(8),
+            )
+            coordinator.postPlaybackError(formatPlaybackError(error) ?: "播放出错，请重试")
         }
     }
 
@@ -549,11 +567,20 @@ class PlaybackService : MediaSessionService() {
         val account = app.tokens.activeId
         val epoch = coordinator.currentEpoch()
         val intent = coordinator.nextIntent()
+        coordinator.beginResolving(intent)
         scope.launch {
-            val pick = kotlinx.coroutines.withTimeoutOrNull(10_000) { runCatching { app.repo.pickNext(s.after, s.tried) }.getOrNull() }
-            if (pick == null) { DebugLog.kv("player", "auto_swap_none"); return@launch }
-            if (!coordinator.isIntentValid(epoch, intent) || app.tokens.activeId != account || currentEpisode()?.eid != cur.eid) return@launch
-            playAuto(pick, s.tried, s.after)
+            try {
+                val pick = kotlinx.coroutines.withTimeoutOrNull(10_000) { runCatching { app.repo.pickNext(s.after, s.tried) }.getOrNull() }
+                if (!coordinator.isIntentValid(epoch, intent) || app.tokens.activeId != account || currentEpisode()?.eid != cur.eid) return@launch
+                if (pick == null) {
+                    DebugLog.kv("player", "auto_swap_none")
+                    coordinator.postMessage("暂无可换的下一集")
+                    return@launch
+                }
+                playAuto(pick, s.tried, s.after)
+            } finally {
+                coordinator.endResolving(intent)
+            }
         }
         return true
     }

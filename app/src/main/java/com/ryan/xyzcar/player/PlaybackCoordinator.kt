@@ -67,6 +67,7 @@ data class SyncNotice(
     sealed interface Action {
         data class SwitchEpisode(val episode: Episode, val positionMs: Long, val playedAtMs: Long) : Action
         data class SeekEarlier(val eid: String, val positionMs: Long, val playedAtMs: Long, val serverSec: Int) : Action
+        data object RetryPlayback : Action
     }
 }
 
@@ -383,12 +384,13 @@ class PlaybackCoordinator(
         return next
     }
 
-    private fun beginResolving(intent: Long) {
+    internal fun beginResolving(intent: Long) {
+        if (accountSwitching || intent != intentId) return
         resolvingIntentId = intent
         _resolving.value = true
     }
 
-    private fun endResolving(intent: Long) {
+    internal fun endResolving(intent: Long) {
         if (resolvingIntentId == intent) {
             resolvingIntentId = null
             _resolving.value = false
@@ -593,6 +595,27 @@ class PlaybackCoordinator(
         )
     }
 
+    /** 播放出错提示：带一键重试按钮，绑定当前账号代次与会话防跨账号错触 */
+    fun postPlaybackError(message: String) {
+        if (accountSwitching) return
+        _notice.value = SyncNotice(
+            id = ++nextNoticeId,
+            accountEpoch = accountEpoch,
+            sessionId = activeSession?.sessionId ?: 0L,
+            message = message,
+            actionLabel = "重试",
+            action = SyncNotice.Action.RetryPlayback,
+            durationMs = 6_000L,
+        )
+    }
+
+    /** 仅清除播放错误类提示，不影响跨端同步纠偏提示 */
+    fun clearPlaybackErrorNotice() {
+        if (_notice.value?.action is SyncNotice.Action.RetryPlayback) {
+            _notice.value = null
+        }
+    }
+
     /** 用户点击顶层轻提示条里的「切换 / 跳转」按钮：严格校验 accountEpoch 与 sessionId */
     fun applyNoticeAction(noticeId: Long) {
         if (accountSwitching) return
@@ -647,6 +670,9 @@ class PlaybackCoordinator(
                 if (e.isPlaying) {
                     markVerifiedPlayed(updated, store.activeAccountId)
                 }
+            }
+            SyncNotice.Action.RetryPlayback -> {
+                requestResume()
             }
         }
     }
@@ -704,8 +730,7 @@ class PlaybackCoordinator(
                 curSession != null &&
                 curSession.accountEpoch == epoch &&
                 curSession.authority != WriteAuthority.Unverified &&
-                e.mediaItemCount > 0 &&
-                !e.hasError
+                e.mediaItemCount > 0
             )
         if (alreadyTrusted) {
             bumpIntent(clearResolving = true)
@@ -745,7 +770,7 @@ class PlaybackCoordinator(
                 if (res != null && res.ok) {
                     val s = activeSession
                     val last = store.lastPlayed
-                    if (s != null && s.accountEpoch == epoch && e.mediaItemCount > 0 && !e.hasError) {
+                    if (s != null && s.accountEpoch == epoch && e.mediaItemCount > 0 && (!e.hasError || e.currentEid == s.eid)) {
                         e.playCurrent(resetToZero = e.isEnded)
                         return@launch
                     }
@@ -794,7 +819,7 @@ class PlaybackCoordinator(
                     remotePlayedAtMs = lastLocal?.remotePlayedAtMs ?: 0L,
                     remoteProgressSec = lastLocal?.remoteProgressSec ?: -1,
                 )
-                if (e.mediaItemCount > 0 && e.currentEid == full.eid && !e.hasError && !e.isIdle) {
+                if (e.mediaItemCount > 0 && e.currentEid == full.eid && (!e.isIdle || e.hasError)) {
                     e.playCurrent(resetToZero = e.isEnded)
                 } else {
                     e.playEpisode(full, fallbackPosMs)
