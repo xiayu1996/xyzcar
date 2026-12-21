@@ -228,7 +228,7 @@ class LoginCheck {
             val picks = api.editorPicks(null).items
             val pids = (picks + tops.values.flatten()).map { it.pid }.distinct().take(8)
             val pods = pids.mapIndexed { i, pid ->
-                api.podcast(pid).copy(subscribed = i < 6, starred = i < 2, hasUpdate = i in 1..3)
+                api.podcast(pid).copy(subscribed = i < 6, starred = i < 2)
             }
             val podEps = pods.associate { p -> p.pid to api.episodes(p.pid, null).items.take(12).map { it.copy(progressSec = 0) } }
             // 列表接口不带 shownotes，历史和单集详情要补全

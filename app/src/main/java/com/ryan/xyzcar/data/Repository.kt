@@ -187,9 +187,6 @@ class Repository(
         if (demo) (DemoData.allEpisodes().firstOrNull { it.eid == eid } ?: DemoData.episodes.first())
         else cached("ep:$eid", false) { api.episode(eid, fast = fast) }
 
-    suspend fun serverProgress(ep: Episode): Int? =
-        api.progress(listOf(ep.eid))[ep.eid]?.also { publishProgress(mapOf(ep.eid to it), listOf(ep)) }
-
     /** 130 B 单集进度极速通道（短超时 + 自动重试），用于点播单集快速对齐进度 */
     suspend fun episodeRemoteProgressFast(
         ep: Episode,
@@ -547,7 +544,7 @@ class Repository(
     private suspend fun editorPicksFirst(force: Boolean): List<Episode> = cached("picks:first", force) { api.editorPicks(null).items }
 
     suspend fun topList(category: String, force: Boolean = false): TopList =
-        if (demo) TopList("榜单", category, DemoData.topLists[category] ?: DemoData.episodes, emptyList()) else cached("top:$category", force) { api.topList(category) }
+        if (demo) TopList("榜单", category, DemoData.topLists[category] ?: DemoData.episodes) else cached("top:$category", force) { api.topList(category) }
     suspend fun editorPicks(key: JsonElement?): Page<Episode> = if (demo) Page(DemoData.editorPicks, null) else api.editorPicks(key)
     suspend fun categories(): List<Category> = if (demo) DemoData.categories else cached("cats", false) { api.categories() }
     /** 发现页（公共广场）：去掉个性化「为你推荐」，按 榜单 → 编辑精选 → 专题/精选节目 排布，与推荐页零重叠 */

@@ -18,7 +18,6 @@ data class Podcast(
     val latestEpisodePubDate: String = "",
     val subscribed: Boolean = false,
     val starred: Boolean = false,
-    val hasUpdate: Boolean = false,
     val color: ThemeColor? = null,
 )
 
@@ -100,6 +99,6 @@ val TOP_LIST_TITLES = linkedMapOf(
 @Serializable
 data class Category(val id: String, val name: String, val iconUrl: String = "")
 
-data class TopList(val title: String, val category: String, val episodes: List<Episode>, val podcasts: List<Podcast>)
+data class TopList(val title: String, val category: String, val episodes: List<Episode>)
 
 data class SearchResult(val podcasts: List<Podcast>, val episodes: List<Episode>, val highlight: List<String> = emptyList())
