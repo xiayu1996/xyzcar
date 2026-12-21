@@ -6,6 +6,10 @@ import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -15,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -35,14 +40,33 @@ class Repository(
     private val tokens: AccountStore,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private data class CacheKey(
+        val accountId: String?,
+        val accountEpoch: Long,
+        val key: String,
+    )
+
+    private data class InFlightKey(
+        val accountId: String?,
+        val accountEpoch: Long,
+        val cacheKey: String,
+        val channel: String = "",
+    )
+
     /** accessOrder = true：按访问顺序淘汰；过期项在写入时清掉 */
-    private val memCache = object : LinkedHashMap<String, Pair<Long, Any>>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Any>>?) = size > MAX_CACHED
+    private val memCache = object : LinkedHashMap<CacheKey, Pair<Long, Any>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, Pair<Long, Any>>?) = size > MAX_CACHED
     }
+    /** 账号切换代次（由 memCache 锁保护）：与 activeId 一起绑定缓存与在途请求，杜绝切号窗口跨账号命中或回写 */
+    private var cacheAccountEpoch = 0L
     /** 缓存失效代际：在途请求返回时若所属键在请求期间被失效过，则跳过回写内存与磁盘缓存，防旧响应回灌 */
     private var cacheGen = 0L
     private var clearGen = 0L
     private val invalidatedPrefixGen = HashMap<String, Long>()
+    private val invalidatedKeyGen = HashMap<String, Long>()
+    /** 非强制读缓存的按 (account, epoch, key, channel) 单飞合并表（由 memCache 锁统一保护），单调用方取消不影响其他等待者 */
+    private val inFlight: MutableMap<InFlightKey, Deferred<Any>> = HashMap()
+    private val cacheFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class AccountSyncSlot(
         val uploadLock: Mutex = Mutex(),
         val historyLock: Mutex = Mutex(),
@@ -193,28 +217,45 @@ class Repository(
         }
     }
 
-    /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
-    data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
+    /** 全应用实时进度表（eid → 秒数 / 是否听完 / 远端权威重置）：本端播放或远端同步后即时反映到所有列表页 */
+    data class EpisodeProgress(
+        val progressSec: Int,
+        val finished: Boolean = false,
+        val reset: Boolean = false,
+    )
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
     fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
-        val cur = _progressFlow.value
-        val prev = cur[eid]
-        if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
-        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done))
+        _progressFlow.update { cur ->
+            val prev = cur[eid]
+            if (prev != null && !prev.reset && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) {
+                cur
+            } else {
+                cur + (eid to EpisodeProgress(progressSec, done))
+            }
+        }
     }
 
-    private fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
-        if (entries.isEmpty()) return
+    private fun publishProgress(
+        entries: Map<String, Int>,
+        eps: List<Episode> = emptyList(),
+        clearedEids: Set<String> = emptySet(),
+    ) {
+        if (entries.isEmpty() && clearedEids.isEmpty()) return
         val byEid = eps.associateBy { it.eid }
-        val next = _progressFlow.value.toMutableMap()
-        entries.forEach { (eid, sec) ->
-            next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+        _progressFlow.update { cur ->
+            val next = cur.toMutableMap()
+            clearedEids.forEach { eid ->
+                next[eid] = EpisodeProgress(0, finished = false, reset = true)
+            }
+            entries.forEach { (eid, sec) ->
+                next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+            }
+            next
         }
-        _progressFlow.value = next
     }
 
     /** 远端发现其他端有更新记录时重置顶置去重标记，保证本端下次继续播旧集也能重新顶置到历史首位 */
@@ -223,56 +264,130 @@ class Repository(
         lastHistoryEid.remove(account)
     }
 
+    private fun trimInvalidatedMapLocked(map: HashMap<String, Long>) {
+        if (map.size > MAX_INVALIDATED_PREFIXES) {
+            val cutoff = map.values.sorted()[map.size - MAX_CACHED]
+            clearGen = maxOf(clearGen, cutoff)
+            map.entries.removeAll { it.value <= cutoff }
+        }
+    }
+
     private fun markInvalidatedLocked(vararg prefixes: String) {
         val gen = ++cacheGen
         prefixes.forEach { invalidatedPrefixGen[it] = gen }
-        if (invalidatedPrefixGen.size > MAX_INVALIDATED_PREFIXES) {
-            val cutoff = invalidatedPrefixGen.values.sorted()[invalidatedPrefixGen.size - MAX_CACHED]
-            clearGen = maxOf(clearGen, cutoff)
-            invalidatedPrefixGen.entries.removeAll { it.value <= cutoff }
-        }
+        trimInvalidatedMapLocked(invalidatedPrefixGen)
+    }
+
+    private fun markInvalidatedKeyLocked(key: String) {
+        val gen = ++cacheGen
+        invalidatedKeyGen[key] = gen
+        trimInvalidatedMapLocked(invalidatedKeyGen)
     }
 
     private fun clearMemCacheLocked() {
         clearGen = ++cacheGen
         invalidatedPrefixGen.clear()
+        invalidatedKeyGen.clear()
         memCache.clear()
+        inFlight.clear()
     }
 
     private fun isInvalidatedSinceLocked(key: String, sinceGen: Long): Boolean =
-        clearGen > sinceGen || invalidatedPrefixGen.any { (prefix, gen) -> gen > sinceGen && key.startsWith(prefix) }
+        clearGen > sinceGen ||
+            (invalidatedKeyGen[key] ?: 0L) > sinceGen ||
+            invalidatedPrefixGen.any { (prefix, gen) -> gen > sinceGen && key.startsWith(prefix) }
 
     fun invalidateProgressCaches() = synchronized(memCache) {
         markInvalidatedLocked("inbox", "history", "listening", "eps:")
-        memCache.keys.removeAll { it == "inbox" || it == "history" || it == "listening" || it.startsWith("eps:") }
+        memCache.keys.removeAll { it.key == "inbox" || it.key == "history" || it.key == "listening" || it.key.startsWith("eps:") }
+        inFlight.keys.removeAll { it.cacheKey == "inbox" || it.cacheKey == "history" || it.cacheKey == "listening" || it.cacheKey.startsWith("eps:") }
     }
 
     @Suppress("UNCHECKED_CAST")
     private suspend fun <T : Any> cached(
         key: String,
         force: Boolean,
-        onCacheWrite: ((T) -> Unit)? = null,
+        inFlightChannel: String = "",
+        onCommit: ((T) -> Unit)? = null,
         load: suspend () -> T,
     ): T {
-        val account = tokens.activeId
-        val (hit, startGen) = synchronized(memCache) { memCache[key] to cacheGen }
-        if (!force && hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) return hit.second as T
-        val v = load()
-        val now = System.currentTimeMillis()
+        if (force) {
+            val (account, epoch, startGen) = synchronized(memCache) {
+                val acc = tokens.activeId
+                val ep = cacheAccountEpoch
+                markInvalidatedKeyLocked(key)
+                inFlight.keys.removeAll { it.accountId == acc && it.accountEpoch == ep && it.cacheKey == key }
+                Triple(acc, ep, cacheGen)
+            }
+            val v = load()
+            val now = System.currentTimeMillis()
+            synchronized(memCache) {
+                if (tokens.activeId != account || cacheAccountEpoch != epoch) throw AccountSwitchedException()
+                if (!isInvalidatedSinceLocked(key, startGen)) {
+                    memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
+                    memCache[CacheKey(account, epoch, key)] = now to v
+                    onCommit?.invoke(v)
+                }
+            }
+            return v
+        }
+        var created: Deferred<Any>? = null
+        var capturedAccount: String? = null
+        var capturedEpoch = 0L
+        val deferred: Deferred<Any> = synchronized(memCache) {
+            val account = tokens.activeId
+            val epoch = cacheAccountEpoch
+            capturedAccount = account
+            capturedEpoch = epoch
+            val cacheKey = CacheKey(account, epoch, key)
+            val hit = memCache[cacheKey]
+            if (hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) {
+                return hit.second as T
+            }
+            val flightKey = InFlightKey(account, epoch, key, inFlightChannel)
+            inFlight[flightKey]?.takeIf { !it.isCompleted && !it.isCancelled }?.let { return@synchronized it }
+            val startGen = cacheGen
+            val d = cacheFetchScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val v = load()
+                    val now = System.currentTimeMillis()
+                    synchronized(memCache) {
+                        if (tokens.activeId != account || cacheAccountEpoch != epoch) throw AccountSwitchedException()
+                        if (!isInvalidatedSinceLocked(key, startGen)) {
+                            memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
+                            memCache[cacheKey] = now to v
+                            onCommit?.invoke(v)
+                        }
+                    }
+                    v
+                } finally {
+                    synchronized(memCache) {
+                        if (inFlight[flightKey] === created) {
+                            inFlight.remove(flightKey)
+                        }
+                    }
+                }
+            }
+            created = d
+            inFlight[flightKey] = d
+            d
+        }
+        if (created != null) {
+            deferred.start()
+        }
+        val result = deferred.await() as T
         synchronized(memCache) {
-            if (tokens.activeId != account) throw AccountSwitchedException()
-            if (!isInvalidatedSinceLocked(key, startGen)) {
-                memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
-                memCache[key] = now to v
-                onCacheWrite?.invoke(v)
+            if (tokens.activeId != capturedAccount || cacheAccountEpoch != capturedEpoch) {
+                throw AccountSwitchedException()
             }
         }
-        return v
+        return result
     }
 
     fun invalidate(prefix: String) = synchronized(memCache) {
         markInvalidatedLocked(prefix)
-        memCache.keys.removeAll { it.startsWith(prefix) }
+        memCache.keys.removeAll { it.key.startsWith(prefix) }
+        inFlight.keys.removeAll { it.cacheKey.startsWith(prefix) }
     }
 
     /** 页面自己的状态还在，放掉列表缓存回来也不会白屏 */
@@ -288,17 +403,15 @@ class Repository(
     val accountId: String? get() = tokens.activeId
     fun accounts(): List<Account> = tokens.accounts()
 
-    private fun resetAccountCaches(profile: User? = null) {
-        synchronized(memCache) { clearMemCacheLocked() }
-        synchronized(recentHistoryLock) {
-            recentHistoryAccount = null
-            recentHistoryItems = null
-        }
+    private fun transitionAccountCacheLocked(profile: User? = null) {
+        cacheAccountEpoch++
+        clearMemCacheLocked()
+        bumpRecentHistoryEpochLocked()
         _progressFlow.value = emptyMap()
         profileCache = profile
     }
 
-    /** null 用于添加账号的登录页；在 authLock 内先取消旧账号任务再切换活跃 token，杜绝旧账号请求带上新账号凭证 */
+    /** null 用于添加账号的登录页；在 authLock 内先取消旧账号任务再切换活跃 token 并原子推进缓存代次，杜绝切号窗口跨账号命中或回写 */
     suspend fun switchAccount(id: String?) {
         var prev: String? = null
         api.withAuthLock {
@@ -306,22 +419,25 @@ class Repository(
             if (prev != null && prev != id) {
                 accountSlots.remove(prev)?.job?.cancel()
             }
-            tokens.activate(id)
-            bumpRecentHistoryEpochLocked()
+            synchronized(memCache) {
+                tokens.activate(id)
+                transitionAccountCacheLocked()
+            }
         }
         val outgoing2 = stateLock.withLock {
             val p = prev
             if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
         }
         outgoing2?.job?.cancel()
-        resetAccountCaches()
     }
 
     suspend fun removeAccount(id: String) {
         api.withAuthLock {
             accountSlots.remove(id)?.job?.cancel()
-            tokens.remove(id)
-            bumpRecentHistoryEpochLocked()
+            synchronized(memCache) {
+                tokens.remove(id)
+                transitionAccountCacheLocked()
+            }
         }
         val removed2 = stateLock.withLock {
             lastHistoryEid.remove(id)
@@ -329,7 +445,6 @@ class Repository(
         }
         removed2?.job?.cancel()
         local.dropAccount(id)
-        resetAccountCaches()
     }
 
     /** 成功返回 null，失败返回原因 */
@@ -346,10 +461,12 @@ class Repository(
         api.withAuthLock {
             prev = tokens.activeId
             tokens.setProfile(id, user)
-            val merged = tokens.mergeDuplicate(id)
-            if (prev != null && prev != merged) accountSlots.remove(prev)?.job?.cancel()
-            if (id != merged) accountSlots.remove(id)?.job?.cancel()
-            bumpRecentHistoryEpochLocked()
+            synchronized(memCache) {
+                val merged = tokens.mergeDuplicate(id)
+                if (prev != null && prev != merged) accountSlots.remove(prev)?.job?.cancel()
+                if (id != merged) accountSlots.remove(id)?.job?.cancel()
+                transitionAccountCacheLocked(user)
+            }
         }
         val outgoing2 = stateLock.withLock {
             buildList {
@@ -359,7 +476,6 @@ class Repository(
             }
         }
         outgoing2.forEach { it.job.cancel() }
-        resetAccountCaches(user)
         return null
     }
 
@@ -370,8 +486,10 @@ class Repository(
             if (prev != null) {
                 accountSlots.remove(prev)?.job?.cancel()
             }
-            tokens.clear()
-            bumpRecentHistoryEpochLocked()
+            synchronized(memCache) {
+                tokens.clear()
+                transitionAccountCacheLocked()
+            }
         }
         val removed2 = stateLock.withLock {
             lastHistoryEid.clear()
@@ -379,7 +497,6 @@ class Repository(
             if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
         }
         removed2?.job?.cancel()
-        resetAccountCaches()
     }
 
     data class SubscriptionPage(val items: List<Podcast>, val loadMoreKey: JsonElement?, val fromDisk: Boolean = false)
@@ -388,7 +505,7 @@ class Repository(
         cached(
             key = "subs",
             force = force,
-            onCacheWrite = { page ->
+            onCommit = { page ->
                 local.putCache("subs", json.encodeToString(ListSerializer(Podcast.serializer()), page.items))
             },
         ) {
@@ -467,7 +584,7 @@ class Repository(
 
     suspend fun episode(eid: String, fast: Boolean = false): Episode =
         if (demo) (DemoData.allEpisodes().firstOrNull { it.eid == eid } ?: DemoData.episodes.first())
-        else cached("ep:$eid", false) { api.episode(eid, fast = fast) }
+        else cached("ep:$eid", false, inFlightChannel = if (fast) "fast" else "") { api.episode(eid, fast = fast) }
 
     /** 130 B 单集进度极速通道（短超时 + 自动重试），用于点播单集快速对齐进度 */
     suspend fun episodeRemoteProgressFast(
@@ -573,19 +690,40 @@ class Repository(
         val batchMap = fetchRemoteProgressChunked(missingEids, account)
         if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
         val progMap = fastCurMap + batchMap
-        publishProgress(progMap.mapValues { it.value.first }, history)
+        val pendingSet = pendingEids.toSet()
+        val clearedEids = history.mapNotNull { ep ->
+            val remoteSec = progMap[ep.eid]?.first
+            if ((remoteSec == null || remoteSec == 0) && ep.eid !in pendingSet && ep.progressSec == 0 && !ep.finished) {
+                ep.eid
+            } else null
+        }.toSet()
+        val activeEntries = progMap.filterKeys { it !in clearedEids }.mapValues { it.value.first }
+        publishProgress(activeEntries, history, clearedEids)
         updateRecentHistorySnapshot(account, accountEpoch, history)
         val latest = PlaybackSync.pickLatest(history, progMap)
         return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
     }
 
+    private data class ListeningNowPayload(
+        val items: List<Episode>,
+        val progressSecByEid: Map<String, Int>,
+        val collected: List<Episode>,
+    )
+
     /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
     suspend fun listeningNow(force: Boolean = false): List<Episode> {
         if (demo) return DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
         val (account, accountEpoch) = currentAccountSnapshot()
-        return cached("listening", force) {
+        return cached(
+            key = "listening",
+            force = force,
+            onCommit = { payload ->
+                publishProgress(payload.progressSecByEid, payload.collected)
+            },
+        ) {
             val collected = mutableListOf<Episode>()
             var key: JsonElement? = null
+            var latestProg: Map<String, Pair<Int, String>> = emptyMap()
             var result: List<Episode> = emptyList()
             // 最多拉 2 页历史，尽量凑够未听完的「正在听」列表，同时控制请求数
             for (pageIdx in 0 until 2) {
@@ -598,13 +736,17 @@ class Repository(
                     api.progressWithTime(chunk, expectedAccount = account)
                 }
                 if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
-                publishProgress(prog.mapValues { it.value.first }, collected)
+                latestProg = prog
                 result = PlaybackSync.filterListening(collected, prog)
                 key = page.loadMoreKey
                 if (result.size >= 8 || key == null || page.items.isEmpty()) break
             }
-            result
-        }
+            ListeningNowPayload(
+                items = result,
+                progressSecByEid = latestProg.mapValues { it.value.first },
+                collected = collected,
+            )
+        }.items
     }
 
     /** 列表接口有时不带 enclosure 或 pid，播放前补齐（M7: 已有 audioUrl 与 pid 时直接放行，不因缺标题卡 15 秒） */
@@ -872,7 +1014,7 @@ class Repository(
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
         val (account, accountEpoch) = currentAccountSnapshot()
         val page = if (key == null) {
-            cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
+            cached("history", force, onCommit = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
                 api.history(null, expectedAccount = account)
             }
         } else {
@@ -894,7 +1036,7 @@ class Repository(
         val (account, accountEpoch) = currentAccountSnapshot()
         return fetchPagesAndHydrateProgress(key, maxPages, maxItems) { pageKey ->
             if (pageKey == null) {
-                cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
+                cached("history", force, onCommit = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
                     api.history(null, expectedAccount = account)
                 }.also {
                     if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
@@ -950,7 +1092,7 @@ class Repository(
     suspend fun topList(category: String, force: Boolean = false): TopList =
         if (demo) TopList("榜单", category, DemoData.topLists[category] ?: DemoData.episodes) else cached("top:$category", force) { api.topList(category) }
     suspend fun editorPicks(key: JsonElement?): Page<Episode> = if (demo) Page(DemoData.editorPicks, null) else api.editorPicks(key)
-    suspend fun categories(): List<Category> = if (demo) DemoData.categories else cached("cats", false) { api.categories() }
+    suspend fun categories(force: Boolean = false): List<Category> = if (demo) DemoData.categories else cached("cats", force) { api.categories() }
     /** 发现页（公共广场）：去掉个性化「为你推荐」，按 榜单 → 编辑精选 → 专题/精选节目 排布，与推荐页零重叠 */
     suspend fun discoverSquare(force: Boolean): List<DiscoverySection> {
         val all = discovery(force)

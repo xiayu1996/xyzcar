@@ -182,6 +182,8 @@ class PagedHolder<T>(
     val items = mutableStateListOf<T>()
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    var lastErrorWasRefresh by mutableStateOf(false)
+        private set
     var end by mutableStateOf(false)
     var loadedOnce by mutableStateOf(false)
     val listState = LazyListState()
@@ -222,8 +224,10 @@ class PagedHolder<T>(
     }
 
     fun retry() {
+        val wasRefresh = lastErrorWasRefresh
         error = null
-        loadMore()
+        lastErrorWasRefresh = false
+        if (wasRefresh) refresh() else loadMore()
     }
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
@@ -254,6 +258,7 @@ class PagedHolder<T>(
                     end = page.loadMoreKey == null
                 }
                 error = null
+                lastErrorWasRefresh = false
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
@@ -265,7 +270,7 @@ class PagedHolder<T>(
     private fun fetch(reset: Boolean, pageLoader: suspend (key: JsonElement?) -> Page<T> = loader) {
         val seq = ++loadSeq
         job?.cancel()
-        loading = true; error = null
+        loading = true; error = null; lastErrorWasRefresh = false
         job = scope.launch {
             try {
                 val page = pageLoader(if (reset) null else key)
@@ -281,6 +286,7 @@ class PagedHolder<T>(
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 error = errorText(e)
+                lastErrorWasRefresh = reset
             } finally {
                 if (seq == loadSeq) loading = false
             }

@@ -11,6 +11,7 @@ import com.ryan.xyzcar.data.PlaybackSync.PlayOrigin
 import com.ryan.xyzcar.data.PlaybackSync.ReconcileAction
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.TokenStore
+import com.ryan.xyzcar.data.isCompletedAt
 import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import com.ryan.xyzcar.ui.Fmt
@@ -300,9 +301,29 @@ class PlaybackCoordinator(
     private val _playbackError = MutableStateFlow<PlaybackErrorState?>(null)
     val playbackError: StateFlow<PlaybackErrorState?> = _playbackError.asStateFlow()
 
-    /** 每次与服务端完成同步后递增，驱动列表静默刷新 */
+    /** 每次与服务端完成同步后递增，驱动播放器状态刷新 */
     private val _syncVersion = MutableStateFlow(0)
     val syncVersion: StateFlow<Int> = _syncVersion.asStateFlow()
+
+    /** 远端收听历史成员或顺序变化（或跨端切集）时递增，驱动收听历史页静默刷新 */
+    private val _historyRevision = MutableStateFlow(0)
+    val historyRevision: StateFlow<Int> = _historyRevision.asStateFlow()
+
+    private data class RemoteEpisodeState(
+        val eid: String,
+        val hasProgressEntry: Boolean,
+        val hasProgress: Boolean,
+        val finished: Boolean,
+        val completed: Boolean,
+    )
+
+    private data class RemoteHistoryFingerprint(
+        val accountEpoch: Long,
+        val episodes: List<RemoteEpisodeState>,
+        val listeningEids: List<String>,
+    )
+
+    private var lastRemoteHistoryFingerprint: RemoteHistoryFingerprint? = null
 
     /** 当服务尚未挂载时暂存最后一次挂起的用户起播意图（绑定 epoch） */
     private var deferredPlayAction: Pair<Long, () -> Unit>? = null
@@ -460,6 +481,7 @@ class PlaybackCoordinator(
         fullSyncedEpoch = 0L
         lastFullSyncElapsedMs = 0L
         nonRetryableErrorEpoch = 0L
+        lastRemoteHistoryFingerprint = null
         notifiedConflictKey = null
         resumptionPassToken = null
         suppressExternalPlayUntilMs = 0L
@@ -488,6 +510,7 @@ class PlaybackCoordinator(
         resumptionPassToken = null
         suppressExternalPlayUntilMs = 0L
         userSeekProtectUntilMs = 0L
+        lastRemoteHistoryFingerprint = null
         deferredPlayAction = null
         _playbackError.value = null
         val e = engine
@@ -1534,13 +1557,13 @@ class PlaybackCoordinator(
         val capturedEngineEpoch = engineEpoch
         val playing = e != null && (e.isPlaying || e.playWhenReady)
         val curSession = activeSession
+        var resolvedCrossDeviceSwitch = false
 
         if (!playing) {
             // M5 + M8: 同步在途发生用户操作，或处于暂停拖动 1.5s 防抖保护期内，禁止旧/新同步覆盖用户刚拖动的位置
             val inSeekProtect = curSession?.authority == WriteAuthority.UserOverride && clockElapsedMs() <= userSeekProtectUntilMs
             if (userMutationSeq != startedUserSeq || inSeekProtect) {
-                store.invalidateProgressCaches()
-                _syncVersion.value = _syncVersion.value + 1
+                finishFullSync(epoch, snap)
                 return FullSyncResult(ok = true, retryable = false)
             }
 
@@ -1548,8 +1571,9 @@ class PlaybackCoordinator(
             // B1 核心：暂停态若当前加载的是未验证新集 B（与可信 lastPlayed A 不同），绝不拿 A 的决策套在 B 头上！
             if (curSession != null && curSession.accountEpoch == epoch && curSession.authority == WriteAuthority.Unverified && curSession.eid != localNow?.episode?.eid) {
                 val subRes = reconcilePausedUnverifiedSession(epoch, account, curSession, snap, flushOutcome, e, capturedEngineEpoch)
-                store.invalidateProgressCaches()
-                _syncVersion.value = _syncVersion.value + 1
+                if (subRes.ok) {
+                    finishFullSync(epoch, snap)
+                }
                 return subRes
             }
 
@@ -1571,6 +1595,7 @@ class PlaybackCoordinator(
                     val stillIdle = e == null || (!e.isPlaying && !e.playWhenReady)
                     if (stillIdle && userMutationSeq == startedUserSeq) {
                         if (full.audioUrl.isNotEmpty()) {
+                            resolvedCrossDeviceSwitch = true
                             val remoteSec = snap.latest?.progressSec ?: (decision.positionMs / 1000).toInt()
                             val auth = canAuthorize(full.eid, snap, flushOutcome, requireNonZeroRemoteTs = true) && decision.playedAtMs > 0L
                             val s = if (auth) {
@@ -1776,11 +1801,53 @@ class PlaybackCoordinator(
             }
         }
 
-        store.invalidateProgressCaches()
-        _syncVersion.value = _syncVersion.value + 1
+        finishFullSync(epoch, snap, resolvedCrossDeviceSwitch = resolvedCrossDeviceSwitch)
         // m3: 区分“请求成功”与“会话已完成仲裁”：仍为 Unverified 时标记 needsFollowUp 供外层继续温和核对
         val stillUnverified = activeSession?.let { it.accountEpoch == epoch && it.authority == WriteAuthority.Unverified } == true
         return FullSyncResult(ok = true, retryable = false, needsFollowUp = stillUnverified)
+    }
+
+    private fun buildRemoteHistoryFingerprint(
+        epoch: Long,
+        snap: Repository.RemoteSyncSnapshot,
+    ): RemoteHistoryFingerprint {
+        val episodes = snap.historyEpisodes.map { ep ->
+            val entry = snap.rawProgressMap[ep.eid]
+            val sec = entry?.first ?: ep.progressSec
+            RemoteEpisodeState(
+                eid = ep.eid,
+                hasProgressEntry = entry != null,
+                hasProgress = sec > 0,
+                finished = ep.finished,
+                completed = ep.isCompletedAt(sec),
+            )
+        }
+        val listeningEids = PlaybackSync.filterListening(snap.historyEpisodes, snap.rawProgressMap).map { it.eid }
+        return RemoteHistoryFingerprint(
+            accountEpoch = epoch,
+            episodes = episodes,
+            listeningEids = listeningEids,
+        )
+    }
+
+    private fun finishFullSync(
+        epoch: Long,
+        snap: Repository.RemoteSyncSnapshot,
+        resolvedCrossDeviceSwitch: Boolean = false,
+    ) {
+        val next = buildRemoteHistoryFingerprint(epoch, snap)
+        val prev = lastRemoteHistoryFingerprint?.takeIf { it.accountEpoch == epoch }
+        val historyChanged = if (prev == null) {
+            next.episodes.isNotEmpty() || next.listeningEids.isNotEmpty()
+        } else {
+            prev.episodes != next.episodes || prev.listeningEids != next.listeningEids
+        }
+        lastRemoteHistoryFingerprint = next
+        if (historyChanged || resolvedCrossDeviceSwitch) {
+            store.invalidateProgressCaches()
+            _historyRevision.value = _historyRevision.value + 1
+        }
+        _syncVersion.value = _syncVersion.value + 1
     }
 
     /** B1 + M1: 暂停态下单独仲裁未验证的当前集，恢复后严格校验 engineEpoch */

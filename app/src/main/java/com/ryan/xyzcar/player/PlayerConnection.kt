@@ -87,6 +87,7 @@ class PlayerConnection(
     val messages = MutableStateFlow<String?>(null)
     val notice: StateFlow<SyncNotice?> = coordinator.notice
     val syncVersion: StateFlow<Int> = coordinator.syncVersion
+    val historyRevision: StateFlow<Int> = coordinator.historyRevision
 
     init {
         scope.launch {
