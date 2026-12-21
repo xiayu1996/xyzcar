@@ -27,8 +27,6 @@ import com.ryan.xyzcar.data.ThemeColor
 object Dims {
     val touch = 72.dp
     val gap = 16.dp
-    val playButton = 128.dp
-    val sideButton = 96.dp
     val progressHit = 72.dp
     val cover = 96.dp
     val radius = 16.dp

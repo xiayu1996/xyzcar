@@ -10,7 +10,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import com.ryan.xyzcar.ui.components.BigButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -80,7 +79,6 @@ private fun ResultBox(text: String) {
 /** 临时测试用，默认关闭 */
 @Composable
 internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance.local) {
-    val x = Xyz
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var music by remember { mutableStateOf(store.labMusicRole) }

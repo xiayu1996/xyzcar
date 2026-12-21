@@ -157,26 +157,14 @@ fun RoundIconButton(
     description: String,
     size: Dp = Dims.touch,
     minTouch: Dp = Dims.touch,
-    primary: Boolean = false,
     enabled: Boolean = true,
     plain: Boolean = false,
-    tinted: Boolean = false,
     tint: Color? = null,
     onClick: () -> Unit,
 ) {
     val x = Xyz
-    val cs = MaterialTheme.colorScheme
-    val bg = when {
-        primary -> cs.primary
-        plain -> Color.Transparent
-        tinted -> x.accentFill
-        else -> x.fill
-    }
-    val fg = tint ?: when {
-        primary -> cs.onPrimary
-        tinted -> cs.primary
-        else -> x.text
-    }
+    val bg = if (plain) Color.Transparent else x.fill
+    val fg = tint ?: x.text
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -372,7 +360,7 @@ fun highlight(text: String, words: List<String>, color: Color): AnnotatedString 
 }
 
 /** second 为 true 时用强调色（在听） */
-fun episodeMeta(ep: Episode, showPodcast: Boolean, showDate: Boolean = true): Pair<String, Boolean> {
+fun episodeMeta(ep: Episode, showPodcast: Boolean): Pair<String, Boolean> {
     if (ep.paid) return "付费单集 · 暂不支持播放" to false
     val listening = ep.progressSec > 0 && ep.durationSec > 0 && ep.progressSec < ep.durationSec - 30 && !ep.finished
     if (listening) return "在听 · 剩 ${Fmt.minutes(ep.durationSec - ep.progressSec)}" to true
@@ -380,7 +368,7 @@ fun episodeMeta(ep: Episode, showPodcast: Boolean, showDate: Boolean = true): Pa
     return listOfNotNull(
         ep.podcastTitle.takeIf { showPodcast && it.isNotEmpty() },
         Fmt.minutes(ep.durationSec).takeIf { it.isNotEmpty() },
-        Fmt.date(ep.pubDate).takeIf { showDate && it.isNotEmpty() },
+        Fmt.date(ep.pubDate).takeIf { it.isNotEmpty() },
         "已听完".takeIf { done },
     ).joinToString(" · ") to false
 }
@@ -394,14 +382,13 @@ fun EpisodeRow(
     showPodcast: Boolean = true,
     playing: Boolean = false,
     highlightWords: List<String> = emptyList(),
-    coverSize: Dp = Dims.cover,
     modifier: Modifier = Modifier,
 ) {
     val x = Xyz
     com.ryan.xyzcar.ui.theme.Accented(ep.color) {
         BoxWithConstraints(modifier.fillMaxWidth()) {
             val compact = maxWidth < 460.dp
-            val effectiveCover = if (compact) coverSize.coerceAtMost(72.dp) else coverSize
+            val effectiveCover = if (compact) Dims.cover.coerceAtMost(72.dp) else Dims.cover
             val playSize = if (compact) 56.dp else 68.dp
             val touch = if (compact) 58.dp else Dims.touch
             val gapAfterPlay = if (compact) 6.dp else 10.dp
@@ -451,7 +438,7 @@ fun EpisodeRow(
 }
 
 @Composable
-fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), trailing: (@Composable () -> Unit)? = null, onOpen: () -> Unit) {
+fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), onOpen: () -> Unit) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -473,7 +460,6 @@ fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), trailing:
             if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (p.description.isNotEmpty()) Text(p.description, style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        trailing?.invoke()
     }
 }
 
