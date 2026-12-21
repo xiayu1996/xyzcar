@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
@@ -265,17 +266,17 @@ internal fun shouldShowSubsTodoEmpty(
     hasError: Boolean,
 ): Boolean {
     if (filter != SubsFeedFilter.Todo || !loadedOnce || totalItems == 0 || shownCount > 0 || loading || hasError) return false
-    val willAutoPage = !end && totalItems < 100
+    val willAutoPage = !end && totalItems < Repository.INBOX_AUTO_FILL_CAP
     return !willAutoPage
 }
 
 @Composable
 fun SubscriptionsScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Subscriptions:state") { SubsState() }
-    val inbox = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
+    val inbox = vm.pagedHolder<Episode>(AppViewModel.SUBS_INBOX_HOLDER_KEY, { it.eid }) { key ->
         vm.repo.inbox(key, st.forceInbox).also { st.forceInbox = false }
     }
-    val shows = vm.pagedHolder<Podcast>("tab:Subscriptions:shows", { it.pid }) { key ->
+    val shows = vm.pagedHolder<Podcast>(AppViewModel.SUBS_SHOWS_HOLDER_KEY, { it.pid }) { key ->
         if (key == null) {
             val first = vm.repo.subscriptionsFirstPage(st.forceShows)
             st.forceShows = false
@@ -308,10 +309,13 @@ fun SubscriptionsScreen(vm: AppViewModel) {
 
     val inboxWithLive = inbox.items.map { it.withLiveProgress(liveProgress) }
     val shownInbox = if (st.filter == SubsFeedFilter.Todo) inboxWithLive.filter { it.isTodo() } else inboxWithLive
-    // 只看未听时一页可能大半已听完：不满一屏就再拉一页，最多到 100 集
-    LaunchedEffect(st.view, st.filter, shownInbox.size, inbox.loading, inbox.end) {
-        if (st.view == SubsView.Feed && st.filter == SubsFeedFilter.Todo && inbox.loadedOnce && shownInbox.size < 8 && !inbox.end && !inbox.loading && inbox.error == null && inbox.items.size < 100) {
-            inbox.loadMore()
+    // 只看未听时一页可能大半已听完：按波次批量拉取原始页再统一并发补进度，最多到 100 集
+    LaunchedEffect(st.view, st.filter, shownInbox.size, inbox.items.size, inbox.loading, inbox.end, inbox.error) {
+        if (st.view == SubsView.Feed && st.filter == SubsFeedFilter.Todo && inbox.loadedOnce && shownInbox.size < 8 && !inbox.end && !inbox.loading && inbox.error == null && inbox.items.size < Repository.INBOX_AUTO_FILL_CAP) {
+            val remaining = Repository.INBOX_AUTO_FILL_CAP - inbox.items.size
+            inbox.loadMoreBatch { key ->
+                vm.repo.inboxBatch(key, maxPages = Repository.FILTER_WAVE_PAGES, maxItems = remaining)
+            }
         }
     }
 

@@ -59,6 +59,7 @@ import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.SearchResult
 import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
@@ -317,7 +318,7 @@ internal fun shouldShowHistoryListeningEmpty(
     hasError: Boolean,
 ): Boolean {
     if (!listeningOnly || !loadedOnce || totalItems == 0 || shownCount > 0 || loading || hasError) return false
-    val willAutoPage = !end && totalItems < 80
+    val willAutoPage = !end && totalItems < Repository.HISTORY_AUTO_FILL_CAP
     return !willAutoPage
 }
 
@@ -370,8 +371,13 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     }
     val itemsWithLive = h.items.map { it.withLiveProgress(liveProgress) }
     val shown = if (st.listeningOnly) itemsWithLive.filter { it.progressSec > 0 && it.isTodo() } else itemsWithLive
-    LaunchedEffect(st.listeningOnly, shown.size, h.loading, h.end) {
-        if (st.listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < 80) h.loadMore()
+    LaunchedEffect(st.listeningOnly, shown.size, h.items.size, h.loading, h.end, h.error) {
+        if (st.listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < Repository.HISTORY_AUTO_FILL_CAP) {
+            val remaining = Repository.HISTORY_AUTO_FILL_CAP - h.items.size
+            h.loadMoreBatch { key ->
+                vm.repo.historyBatch(key, maxPages = Repository.FILTER_WAVE_PAGES, maxItems = remaining)
+            }
+        }
     }
     val showListeningEmpty = shouldShowHistoryListeningEmpty(
         listeningOnly = st.listeningOnly,
