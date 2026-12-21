@@ -54,23 +54,14 @@ data class XyzColors(
     val accentText: Color,
     val accentFill: Color,
     val accentBorder: Color,
-    val peach: Chroma,
-    val lime: Chroma,
-    val lavender: Chroma,
     val shadow: Color,
 )
-
-@Immutable
-data class Chroma(val bg: Color, val border: Color, val fg: Color)
 
 val LightColors = XyzColors(
     dark = false,
     bg = Color(0xFFFFFFFF), card = Color(0xFFFFFFFF), text = Color(0xFF1A1A1C), sub = Color(0xFF75757B),
     fill = Color(0xFFF2F3F5), line = Color(0xFFEFEFF2), border = Color(0xFFE6E6EA),
     accent = Color(0xFF2E9BCF), accentText = Color(0xFF17719F), accentFill = Color(0xFFE8F5FC), accentBorder = Color(0xFFCDE8F6),
-    peach = Chroma(Color(0xFFFDEEE3), Color(0xFFF8DCC8), Color(0xFFB4501A)),
-    lime = Chroma(Color(0xFFEEF9CF), Color(0xFFDCEFA6), Color(0xFF4A6A0C)),
-    lavender = Chroma(Color(0xFFEEEDFC), Color(0xFFDCDAF7), Color(0xFF4B48B8)),
     shadow = Color(0x12182738),
 )
 
@@ -79,9 +70,6 @@ val DarkColors = XyzColors(
     bg = Color(0xFF121214), card = Color(0xFF1B1C1F), text = Color(0xFFF2F2F4), sub = Color(0xFFA0A0A7),
     fill = Color(0xFF1F2024), line = Color(0xFF2A2B2F), border = Color(0xFF2E2F34),
     accent = Color(0xFF56BBE8), accentText = Color(0xFF6CC6EE), accentFill = Color(0x2956BBE8), accentBorder = Color(0x6156BBE8),
-    peach = Chroma(Color(0x29F0884A), Color(0x52F0884A), Color(0xFFF4A574)),
-    lime = Chroma(Color(0x26A0D63C), Color(0x52A0D63C), Color(0xFFBFE27A)),
-    lavender = Chroma(Color(0x298B86F0), Color(0x528B86F0), Color(0xFFB7B3F7)),
     shadow = Color(0x00000000),
 )
 
@@ -150,16 +138,12 @@ private val colorAnim = tween<Color>(durationMillis = 450)
 private fun animated(c: Color, label: String): Color = animateColorAsState(c, colorAnim, label = label).value
 
 @Composable
-private fun animated(c: Chroma): Chroma = Chroma(animated(c.bg, "cb"), animated(c.border, "cbd"), animated(c.fg, "cf"))
-
-@Composable
 private fun animate(t: XyzColors): XyzColors = XyzColors(
     dark = t.dark,
     bg = animated(t.bg, "bg"), card = animated(t.card, "card"), text = animated(t.text, "text"), sub = animated(t.sub, "sub"),
     fill = animated(t.fill, "fill"), line = animated(t.line, "line"), border = animated(t.border, "border"),
     accent = animated(t.accent, "accent"), accentText = animated(t.accentText, "accentText"),
     accentFill = animated(t.accentFill, "accentFill"), accentBorder = animated(t.accentBorder, "accentBorder"),
-    peach = animated(t.peach), lime = animated(t.lime), lavender = animated(t.lavender),
     shadow = animated(t.shadow, "shadow"),
 )
 

@@ -69,7 +69,6 @@ import com.ryan.xyzcar.ui.NavRail
 import com.ryan.xyzcar.ui.Tab
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Chip
-import com.ryan.xyzcar.ui.components.ColorChip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.FullPlayer
@@ -94,7 +93,6 @@ import com.ryan.xyzcar.ui.screens.ThemeCard
 import com.ryan.xyzcar.ui.screens.TickSlider
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.Category
-import com.ryan.xyzcar.ui.theme.Chroma
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.ThemeMode
 import com.ryan.xyzcar.ui.theme.Xyz

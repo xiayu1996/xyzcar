@@ -84,7 +84,6 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.ui.Fmt
-import com.ryan.xyzcar.ui.theme.Chroma
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.parseHex
@@ -257,26 +256,6 @@ fun BigButton(
             Spacer(Modifier.width(10.dp))
         }
         Text(text, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
-    }
-}
-
-@Composable
-fun ColorChip(text: String, chroma: Chroma, icon: ImageVector? = null, onClick: () -> Unit) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(16.dp))
-            .background(chroma.bg)
-            .border(1.dp, chroma.border, RoundedCornerShape(16.dp))
-            .pressable { onClick() }
-            .padding(horizontal = 22.dp),
-    ) {
-        if (icon != null) {
-            Icon(icon, null, tint = chroma.fg, modifier = Modifier.size(26.dp))
-            Spacer(Modifier.width(8.dp))
-        }
-        Text(text, style = MaterialTheme.typography.labelLarge, color = chroma.fg, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
