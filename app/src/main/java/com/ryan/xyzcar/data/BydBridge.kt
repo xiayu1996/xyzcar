@@ -209,6 +209,34 @@ object BydBridge {
         return out
     }
 
+    data class MusicRoleResult(
+        val confirmed: Boolean,
+        val isSelf: Boolean,
+        val currentPkg: String?,
+        val currentLabel: String?,
+        val message: String,
+        val logReason: String,
+    )
+
+    internal fun fallbackAppLabel(pkg: String, selfPkg: String? = null): String = when {
+        pkg.isBlank() -> "未设置"
+        selfPkg != null && pkg == selfPkg -> "本应用"
+        pkg == "com.byd.mediacenter" -> "媒体中心"
+        pkg == "com.byd.localmusic" -> "本地音乐"
+        pkg == APPLE_MUSIC -> "Apple Music"
+        else -> "未知应用"
+    }
+
+    /** 通过 PackageManager 解析用户可读的应用名称；失败时回退到可读兜底文案，不向 UI 暴露原始包名 */
+    fun resolveAppLabel(ctx: Context, pkg: String): String {
+        if (pkg.isBlank()) return fallbackAppLabel(pkg, ctx.packageName)
+        val resolved = runCatching {
+            ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfoCompat(pkg, 0)).toString()
+        }.getOrNull()?.trim()
+        if (!resolved.isNullOrEmpty() && !PKG.matches(resolved)) return resolved
+        return fallbackAppLabel(pkg, ctx.packageName)
+    }
+
     private fun writeSwitch(ctx: Context, key: String, expected: String, value: String): Boolean {
         require(PKG.matches(value))
         var error: String? = null
@@ -220,19 +248,139 @@ object BydBridge {
         return back == value
     }
 
-    fun takeMusicRole(ctx: Context, store: LocalStore): String {
-        val cur = readSwitch(ctx, MUSIC_SWITCH) ?: return "读不到小迪的默认音乐设置".also { DebugLog.kv("voice", "take_music", "result" to "read_failed") }
-        if (cur == ctx.packageName) return "已经是本应用".also { DebugLog.kv("voice", "take_music", "result" to "already") }
-        if (PKG.matches(cur)) store.musicOriginal = cur
-        return if (writeSwitch(ctx, MUSIC_SWITCH, cur, ctx.packageName)) "已设为本应用（原来是 $cur）" else "设置失败（系统没接受写入）"
-    }
+    fun takeMusicRole(ctx: Context, store: LocalStore): MusicRoleResult = takeMusicRoleInternal(
+        selfPkg = ctx.packageName,
+        read = { readSwitch(ctx, MUSIC_SWITCH) },
+        write = { expected, value -> writeSwitch(ctx, MUSIC_SWITCH, expected, value) },
+        resolveLabel = { resolveAppLabel(ctx, it) },
+        saveOriginal = { store.musicOriginal = it },
+        log = { reason, extra -> DebugLog.kv("voice", "take_music", *buildList { add("result" to reason); addAll(extra) }.toTypedArray()) },
+    )
 
     /** 只有当前仍是本应用时才恢复，避免覆盖用户在系统里另选的应用 */
-    fun restoreMusicRole(ctx: Context, store: LocalStore): String {
-        val cur = readSwitch(ctx, MUSIC_SWITCH) ?: return "读不到小迪的默认音乐设置".also { DebugLog.kv("voice", "restore_music", "result" to "read_failed") }
-        if (cur != ctx.packageName) return "当前是 $cur，不需要恢复".also { DebugLog.kv("voice", "restore_music", "result" to "skip", "current" to cur) }
-        val orig = store.musicOriginal.ifEmpty { "com.byd.mediacenter" }
-        return if (writeSwitch(ctx, MUSIC_SWITCH, cur, orig)) "已恢复为 $orig" else "恢复失败（系统没接受写入）"
+    fun restoreMusicRole(ctx: Context, store: LocalStore): MusicRoleResult = restoreMusicRoleInternal(
+        selfPkg = ctx.packageName,
+        read = { readSwitch(ctx, MUSIC_SWITCH) },
+        write = { expected, value -> writeSwitch(ctx, MUSIC_SWITCH, expected, value) },
+        resolveLabel = { resolveAppLabel(ctx, it) },
+        getOriginal = { store.musicOriginal },
+        log = { reason, extra -> DebugLog.kv("voice", "restore_music", *buildList { add("result" to reason); addAll(extra) }.toTypedArray()) },
+    )
+
+    internal fun takeMusicRoleInternal(
+        selfPkg: String,
+        read: () -> String?,
+        write: (expected: String, value: String) -> Boolean,
+        resolveLabel: (String) -> String,
+        saveOriginal: (String) -> Unit,
+        log: (String, List<Pair<String, Any?>>) -> Unit = { _, _ -> },
+    ): MusicRoleResult {
+        val cur = read()
+        if (cur == null) {
+            log("read_failed", emptyList())
+            return MusicRoleResult(
+                confirmed = false,
+                isSelf = false,
+                currentPkg = null,
+                currentLabel = null,
+                message = "读不到小迪的默认音乐设置",
+                logReason = "read_failed",
+            )
+        }
+        val selfLabel = resolveLabel(selfPkg)
+        if (cur == selfPkg) {
+            log("already", listOf("current" to cur))
+            return MusicRoleResult(
+                confirmed = true,
+                isSelf = true,
+                currentPkg = cur,
+                currentLabel = selfLabel,
+                message = "当前已是$selfLabel",
+                logReason = "already",
+            )
+        }
+        if (PKG.matches(cur)) saveOriginal(cur)
+        val prevLabel = resolveLabel(cur)
+        val ok = write(cur, selfPkg)
+        if (ok) {
+            log("ok", listOf("from" to cur, "to" to selfPkg))
+            val suffix = if (cur.isBlank()) "" else "（原来是 $prevLabel）"
+            return MusicRoleResult(
+                confirmed = true,
+                isSelf = true,
+                currentPkg = selfPkg,
+                currentLabel = selfLabel,
+                message = "已设为$selfLabel$suffix",
+                logReason = "ok",
+            )
+        }
+        log("write_failed", listOf("from" to cur, "to" to selfPkg))
+        return MusicRoleResult(
+            confirmed = false,
+            isSelf = false,
+            currentPkg = cur,
+            currentLabel = prevLabel,
+            message = "设置失败（系统未接受写入）",
+            logReason = "write_failed",
+        )
+    }
+
+    internal fun restoreMusicRoleInternal(
+        selfPkg: String,
+        read: () -> String?,
+        write: (expected: String, value: String) -> Boolean,
+        resolveLabel: (String) -> String,
+        getOriginal: () -> String,
+        log: (String, List<Pair<String, Any?>>) -> Unit = { _, _ -> },
+    ): MusicRoleResult {
+        val cur = read()
+        if (cur == null) {
+            log("read_failed", emptyList())
+            return MusicRoleResult(
+                confirmed = false,
+                isSelf = false,
+                currentPkg = null,
+                currentLabel = null,
+                message = "读不到小迪的默认音乐设置",
+                logReason = "read_failed",
+            )
+        }
+        if (cur != selfPkg) {
+            val curLabel = resolveLabel(cur)
+            log("skip", listOf("current" to cur))
+            val msg = if (cur.isBlank()) "当前未设置默认音乐，无需恢复" else "当前已是 $curLabel，无需恢复"
+            return MusicRoleResult(
+                confirmed = true,
+                isSelf = false,
+                currentPkg = cur,
+                currentLabel = curLabel,
+                message = msg,
+                logReason = "skip",
+            )
+        }
+        val orig = getOriginal().ifEmpty { "com.byd.mediacenter" }
+        val origLabel = resolveLabel(orig)
+        val ok = write(cur, orig)
+        if (ok) {
+            log("ok", listOf("from" to cur, "to" to orig))
+            return MusicRoleResult(
+                confirmed = true,
+                isSelf = false,
+                currentPkg = orig,
+                currentLabel = origLabel,
+                message = "已恢复为 $origLabel",
+                logReason = "ok",
+            )
+        }
+        log("write_failed", listOf("from" to cur, "to" to orig))
+        return MusicRoleResult(
+            confirmed = false,
+            isSelf = true,
+            currentPkg = cur,
+            currentLabel = resolveLabel(cur),
+            message = "恢复失败（系统未接受写入）",
+            logReason = "write_failed",
+        )
     }
 
     /** localmusic 是海外固件的本地音乐，合作应用名单在它里面 */

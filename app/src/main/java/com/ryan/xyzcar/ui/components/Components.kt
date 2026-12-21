@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -44,9 +45,11 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -75,6 +78,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -250,6 +255,88 @@ fun BigButton(
             Spacer(Modifier.width(10.dp))
         }
         Text(text, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+    }
+}
+
+/** 驾驶位优先的开关卡片：全卡 80dp+ 可切换，左侧状态指示与 RadioOptionCard 对齐 */
+@Composable
+fun CarToggleCard(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val x = Xyz
+    val shape = RoundedCornerShape(18.dp)
+    val border by animateColorAsState(if (checked) x.accent else x.border, tween(250), label = "toggleBorder")
+    val bg by animateColorAsState(if (checked) x.accentFill.copy(alpha = 0.55f) else x.card, tween(250), label = "toggleBg")
+    val stroke by animateDpAsState(if (checked) 2.5.dp else 1.dp, tween(250), label = "toggleStroke")
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.985f else 1f,
+        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "togglePress",
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 80.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(shape)
+            .background(bg)
+            .border(stroke, border, shape)
+            .semantics { contentDescription = "$title，${if (checked) "已开启" else "已关闭"}" }
+            .toggleable(
+                value = checked,
+                interactionSource = source,
+                indication = androidx.compose.material3.ripple(bounded = true),
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .alpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+    ) {
+        ToggleBadge(checked)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                color = x.text,
+                fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+            )
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
+        }
+    }
+}
+
+@Composable
+private fun ToggleBadge(checked: Boolean, size: Dp = 28.dp) {
+    val x = Xyz
+    val shape = RoundedCornerShape(8.dp)
+    val fill by animateColorAsState(if (checked) x.accent else Color.Transparent, tween(220), label = "toggleBadgeFill")
+    val border by animateColorAsState(if (checked) x.accent else x.border, tween(220), label = "toggleBadgeBorder")
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(fill)
+            .border(2.dp, border, shape),
+    ) {
+        AnimatedVisibility(checked, enter = fadeIn(tween(150)), exit = fadeOut(tween(120))) {
+            Icon(
+                Icons.Filled.Check,
+                contentDescription = null,
+                tint = if (x.dark) Color(0xFF06212E) else Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
