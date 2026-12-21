@@ -1212,6 +1212,13 @@ class PlaybackCoordinatorTest {
 
             // 后台补齐完成后按 (accountEpoch, eid) 合并，绝不因 sessionId 变化丢失 pid！
             backfillGate.complete(epNoPid.copy(pid = "p-chapter-filled", podcastTitle = "章节补齐节目"))
+            kotlinx.coroutines.withTimeout(3_000L) {
+                while (coord.activeSession?.episode?.pid != "p-chapter-filled" ||
+                    store.lastPlayed?.episode?.pid != "p-chapter-filled"
+                ) {
+                    delay(10)
+                }
+            }
             assertEquals("p-chapter-filled", coord.activeSession?.episode?.pid)
             assertEquals("章节补齐节目", coord.activeSession?.episode?.podcastTitle)
             assertEquals("p-chapter-filled", store.lastPlayed?.episode?.pid)
