@@ -182,6 +182,8 @@ class PagedHolder<T>(
     var uiError by mutableStateOf<UiError?>(null)
         private set
     val error: String? get() = uiError?.message
+    var lastErrorWasRefresh by mutableStateOf(false)
+        private set
     var end by mutableStateOf(false)
     var loadedOnce by mutableStateOf(false)
     val listState = LazyListState()
@@ -189,7 +191,6 @@ class PagedHolder<T>(
     private var key: JsonElement? = null
     private var job: Job? = null
     private var loadSeq = 0L
-    private var lastFailedReset = false
 
     fun cancel() {
         loadSeq++
@@ -223,9 +224,9 @@ class PagedHolder<T>(
 
     fun retry() {
         if (loading) return
-        val retryReset = lastFailedReset || !loadedOnce
+        val retryReset = lastErrorWasRefresh || !loadedOnce
         uiError = null
-        lastFailedReset = false
+        lastErrorWasRefresh = false
         if (retryReset) refresh() else loadMore()
     }
 
@@ -257,7 +258,7 @@ class PagedHolder<T>(
                     end = page.loadMoreKey == null
                 }
                 uiError = null
-                lastFailedReset = false
+                lastErrorWasRefresh = false
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
@@ -272,7 +273,7 @@ class PagedHolder<T>(
         job?.cancel()
         loading = true
         uiError = null
-        lastFailedReset = false
+        lastErrorWasRefresh = false
         job = scope.launch {
             try {
                 val page = pageLoader(if (reset) null else key)
@@ -288,7 +289,7 @@ class PagedHolder<T>(
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 ErrorMapper.logDiagnostic("ui", "page_load_failed", e, "reset" to reset)
-                lastFailedReset = reset
+                lastErrorWasRefresh = reset
                 uiError = ErrorMapper.map(e)
             } finally {
                 if (seq == loadSeq) loading = false
