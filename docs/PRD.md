@@ -44,7 +44,7 @@
 
 - **UI**：Kotlin + Jetpack Compose + Material 3（纯 Kotlin，无需 NDK/WebView）
 - **播放**：Media3（`ExoPlayer` + `MediaSessionService` + OkHttp 数据源）
-- **网络与存储**：OkHttp + Kotlinx Serialization；token 使用 `EncryptedSharedPreferences` 加密保存，不落日志
+- **网络与存储**：OkHttp + Kotlinx Serialization；token 使用 Google Tink AEAD（`AES256_GCM` + Android Keystore）加密保存，不落日志
 
 **客户端架构**
 

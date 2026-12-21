@@ -2,8 +2,16 @@ package com.ryan.xyzcar.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import com.google.crypto.tink.Aead
+import com.google.crypto.tink.DeterministicAead
+import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.RegistryConfiguration
+import com.google.crypto.tink.aead.AeadConfig
+import com.google.crypto.tink.daead.DeterministicAeadConfig
+import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.subtle.Base64
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 /** 抽成接口供 JVM 上的登录验证工具和单元测试替换实现；不写日志 */
@@ -127,23 +135,212 @@ open class AccountStore(private val kv: KeyValue) : AuthTokens {
     }
 }
 
-class TokenStore(context: Context) : AccountStore(PrefsKeyValue(securePrefs(context)))
-
-private fun securePrefs(context: Context): SharedPreferences = try {
-    val key = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
-    EncryptedSharedPreferences.create(
-        context, "auth_secure", key,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
-} catch (e: Exception) {
-    // Keystore 异常时退回普通存储，保证能用
-    context.getSharedPreferences("auth_fallback", Context.MODE_PRIVATE)
+class TokenStore internal constructor(kv: KeyValue) : AccountStore(kv) {
+    constructor(context: Context) : this(createTokenKeyValue(context))
 }
 
-private class PrefsKeyValue(private val prefs: SharedPreferences) : KeyValue {
+internal const val AUTH_V2_PREFS_NAME = "auth_v2"
+internal const val AUTH_V2_KEYSET_ALIAS = "__xyzcar_tink_keyset__"
+internal const val AUTH_V2_MASTER_KEY_URI = "android-keystore://xyzcar_auth_v2_master_key"
+
+internal const val LEGACY_PREFS_NAME = "auth_secure"
+internal const val LEGACY_MASTER_KEY_URI = "android-keystore://_androidx_security_master_key_"
+internal const val LEGACY_KEY_KEYSET_ALIAS = "__androidx_security_crypto_encrypted_prefs_key_keyset__"
+internal const val LEGACY_VALUE_KEYSET_ALIAS = "__androidx_security_crypto_encrypted_prefs_value_keyset__"
+private const val LEGACY_NULL_VALUE = "__NULL__"
+
+internal const val AUTH_FALLBACK_PREFS_NAME = "auth_fallback"
+
+private const val LEGACY_TYPE_STRING = 0
+private const val LEGACY_TYPE_INT = 2
+private const val LEGACY_TYPE_LONG = 3
+private const val LEGACY_TYPE_FLOAT = 4
+private const val LEGACY_TYPE_BOOLEAN = 5
+
+internal data class LegacyCrypto(
+    val keyDaead: DeterministicAead,
+    val valueAead: Aead,
+)
+
+private fun createTokenKeyValue(context: Context): KeyValue {
+    val appContext = context.applicationContext ?: context
+    return createTokenKeyValue(
+        v2PrefsProvider = { appContext.getSharedPreferences(AUTH_V2_PREFS_NAME, Context.MODE_PRIVATE) },
+        legacyPrefsProvider = { appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE) },
+        fallbackPrefsProvider = { appContext.getSharedPreferences(AUTH_FALLBACK_PREFS_NAME, Context.MODE_PRIVATE) },
+        v2AeadProvider = {
+            AeadConfig.register()
+            val handle = AndroidKeysetManager.Builder()
+                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                .withSharedPref(appContext, AUTH_V2_KEYSET_ALIAS, AUTH_V2_PREFS_NAME)
+                .withMasterKeyUri(AUTH_V2_MASTER_KEY_URI)
+                .build()
+                .keysetHandle
+            handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+        },
+        legacyCryptoProvider = {
+            AeadConfig.register()
+            DeterministicAeadConfig.register()
+            val keyHandle = AndroidKeysetManager.Builder()
+                .withSharedPref(appContext, LEGACY_KEY_KEYSET_ALIAS, LEGACY_PREFS_NAME)
+                .withMasterKeyUri(LEGACY_MASTER_KEY_URI)
+                .build()
+                .keysetHandle
+            val valueHandle = AndroidKeysetManager.Builder()
+                .withSharedPref(appContext, LEGACY_VALUE_KEYSET_ALIAS, LEGACY_PREFS_NAME)
+                .withMasterKeyUri(LEGACY_MASTER_KEY_URI)
+                .build()
+                .keysetHandle
+            LegacyCrypto(
+                keyDaead = keyHandle.getPrimitive(RegistryConfiguration.get(), DeterministicAead::class.java),
+                valueAead = valueHandle.getPrimitive(RegistryConfiguration.get(), Aead::class.java),
+            )
+        },
+    )
+}
+
+internal fun createTokenKeyValue(
+    v2PrefsProvider: () -> SharedPreferences,
+    legacyPrefsProvider: () -> SharedPreferences,
+    fallbackPrefsProvider: () -> SharedPreferences,
+    v2AeadProvider: () -> Aead,
+    legacyCryptoProvider: () -> LegacyCrypto,
+): KeyValue = try {
+    val v2Kv = TinkKeyValue(v2PrefsProvider(), v2AeadProvider())
+    try {
+        migrateLegacyAuthSecure(legacyPrefsProvider(), v2Kv, legacyCryptoProvider)
+    } catch (_: Exception) {
+        // 旧 auth_secure 解密失败不影响新的 auth_v2 正常使用
+    }
+    v2Kv
+} catch (_: Exception) {
+    // Keystore 或 Tink 初始化异常时退回普通存储，保证能用
+    PrefsKeyValue(fallbackPrefsProvider())
+}
+
+/**
+ * 一次性幂等迁移：用 Tink 直接解密旧 EncryptedSharedPreferences（auth_secure），
+ * 写入 auth_v2 并回读校验通过后再清空 auth_secure。
+ */
+internal fun migrateLegacyAuthSecure(
+    legacyPrefs: SharedPreferences,
+    target: TinkKeyValue,
+    legacyCryptoProvider: () -> LegacyCrypto,
+): Boolean {
+    val legacyAll = legacyPrefs.all
+    if (legacyAll.isEmpty()) return false
+
+    val dataEntries = legacyAll.filterKeys { it != LEGACY_KEY_KEYSET_ALIAS && it != LEGACY_VALUE_KEYSET_ALIAS }
+    if (dataEntries.isEmpty()) {
+        legacyPrefs.edit().clear().apply()
+        return false
+    }
+    if (!legacyAll.containsKey(LEGACY_KEY_KEYSET_ALIAS) || !legacyAll.containsKey(LEGACY_VALUE_KEYSET_ALIAS)) {
+        return false
+    }
+
+    val crypto = legacyCryptoProvider()
+    val fileNameAad = LEGACY_PREFS_NAME.toByteArray(StandardCharsets.UTF_8)
+    val decrypted = LinkedHashMap<String, String>(dataEntries.size)
+    for ((encKey, rawVal) in dataEntries) {
+        val encVal = rawVal as? String ?: continue
+        val plainKeyBytes = crypto.keyDaead.decryptDeterministically(Base64.decode(encKey, 0), fileNameAad)
+        val plainKey = String(plainKeyBytes, StandardCharsets.UTF_8)
+        if (plainKey == LEGACY_NULL_VALUE || plainKey == AUTH_V2_KEYSET_ALIAS) continue
+
+        val plainValBytes = crypto.valueAead.decrypt(
+            Base64.decode(encVal, 0),
+            encKey.toByteArray(StandardCharsets.UTF_8),
+        )
+        val plainVal = decodeLegacyEncryptedPrefValue(plainValBytes) ?: continue
+        decrypted[plainKey] = plainVal
+    }
+
+    if (decrypted.isEmpty()) {
+        legacyPrefs.edit().clear().commit()
+        return false
+    }
+
+    val toWrite = decrypted.filterKeys { target.get(it) == null }
+    if (toWrite.isNotEmpty()) {
+        if (!target.putAllCommit(toWrite)) return false
+        if (toWrite.any { (k, v) -> target.get(k) != v }) return false
+    }
+    if (decrypted.keys.any { target.get(it) == null }) return false
+
+    legacyPrefs.edit().clear().commit()
+    return true
+}
+
+private fun decodeLegacyEncryptedPrefValue(bytes: ByteArray): String? {
+    val buf = ByteBuffer.wrap(bytes)
+    if (buf.remaining() < 4) return null
+    return when (buf.int) {
+        LEGACY_TYPE_STRING -> {
+            if (buf.remaining() < 4) return null
+            val len = buf.int
+            if (len < 0 || len > buf.remaining()) return null
+            val strBytes = ByteArray(len)
+            buf.get(strBytes)
+            val str = String(strBytes, StandardCharsets.UTF_8)
+            if (str == LEGACY_NULL_VALUE) null else str
+        }
+        LEGACY_TYPE_INT -> if (buf.remaining() >= 4) buf.int.toString() else null
+        LEGACY_TYPE_LONG -> if (buf.remaining() >= 8) buf.long.toString() else null
+        LEGACY_TYPE_FLOAT -> if (buf.remaining() >= 4) buf.float.toString() else null
+        LEGACY_TYPE_BOOLEAN -> if (buf.remaining() >= 1) (buf.get() != 0.toByte()).toString() else null
+        else -> null
+    }
+}
+
+internal class TinkKeyValue(
+    private val prefs: SharedPreferences,
+    private val aead: Aead,
+) : KeyValue {
+    override fun get(key: String): String? {
+        if (key == AUTH_V2_KEYSET_ALIAS) return null
+        val encoded = try {
+            prefs.getString(key, null)
+        } catch (_: ClassCastException) {
+            return null
+        } ?: return null
+        return try {
+            val plain = aead.decrypt(Base64.decode(encoded, 0), key.toByteArray(StandardCharsets.UTF_8))
+            String(plain, StandardCharsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun put(vararg pairs: Pair<String, String?>) {
+        val e = prefs.edit()
+        pairs.forEach { (k, v) ->
+            if (k == AUTH_V2_KEYSET_ALIAS) return@forEach
+            if (v == null) e.remove(k) else e.putString(k, encrypt(k, v))
+        }
+        e.apply()
+    }
+
+    internal fun putAllCommit(entries: Map<String, String>): Boolean {
+        val e = prefs.edit()
+        entries.forEach { (k, v) ->
+            if (k != AUTH_V2_KEYSET_ALIAS) e.putString(k, encrypt(k, v))
+        }
+        return e.commit()
+    }
+
+    private fun encrypt(key: String, value: String): String {
+        val cipher = aead.encrypt(
+            value.toByteArray(StandardCharsets.UTF_8),
+            key.toByteArray(StandardCharsets.UTF_8),
+        )
+        return Base64.encode(cipher)
+    }
+}
+
+internal class PrefsKeyValue(private val prefs: SharedPreferences) : KeyValue {
     // 0.0.5 及以前 saved_at 存的是 Long
-    override fun get(key: String): String? = try { prefs.getString(key, null) } catch (e: ClassCastException) { prefs.getLong(key, 0L).toString() }
+    override fun get(key: String): String? = try { prefs.getString(key, null) } catch (_: ClassCastException) { prefs.getLong(key, 0L).toString() }
     override fun put(vararg pairs: Pair<String, String?>) {
         val e = prefs.edit()
         pairs.forEach { (k, v) -> if (v == null) e.remove(k) else e.putString(k, v) }
