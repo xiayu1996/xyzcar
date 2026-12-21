@@ -1213,4 +1213,72 @@ class SyncRetryAndErrorTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun reconcileAndFlushPendingDoesNotReportConcurrentlyStagedUnqueriedPendingAsHeld() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val listInFlight = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val errListInFlight = CountDownLatch(1)
+        val errReleaseList = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    listInFlight.countDown()
+                    releaseList.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"data":[{"eid":"eOld","progress":80,"playedAt":"2026-12-17T08:00:00.000Z"}]}""")
+                }
+                "/v1/playback-progress/update" -> MockResponse().setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            repo.stagePendingProgress(Episode("eOld", "pOld", "旧集", durationSec = 1800), 100, "acct_a", t1, 80)
+
+            val conflicts = mutableSetOf<String>()
+            val flushJob = async(Dispatchers.IO) {
+                repo.reconcileAndFlushPending("acct_a", onConflicts = { conflicts += it })
+            }
+            assertTrue("eOld backfill should reach server", listInFlight.await(3, TimeUnit.SECONDS))
+
+            // Stage an unqueried newly verified episode eB while eOld backfill is in flight
+            repo.stagePendingProgress(Episode("eB", "pB", "新集B", durationSec = 1800), 360, "acct_a", t1, 300)
+            releaseList.countDown()
+
+            val outcome = flushJob.await()
+            assertEquals(listOf("eOld"), outcome.uploaded.map { it.eid })
+            assertTrue("unqueried eB must not be included in FlushOutcome.held", outcome.held.isEmpty())
+            assertTrue("unqueried eB must not be reported in onConflicts", conflicts.isEmpty())
+            assertEquals("unqueried eB must remain in local pending queue", listOf("eB"), local.pendingProgress.map { it.eid })
+
+            // Error path: backfill fails for eOld2 while eC is staged concurrently -> eC must still not be in held
+            local.updatePending("acct_a") { emptyList() }
+            repo.stagePendingProgress(Episode("eOld2", "pOld2", "旧集2", durationSec = 1800), 100, "acct_a", t1, 80)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    errListInFlight.countDown()
+                    errReleaseList.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(500)
+                }
+            }
+            val errFlushJob = async(Dispatchers.IO) { repo.reconcileAndFlushPending("acct_a") }
+            assertTrue("eOld2 backfill should reach server", errListInFlight.await(3, TimeUnit.SECONDS))
+            repo.stagePendingProgress(Episode("eC", "pC", "新集C", durationSec = 1800), 200, "acct_a", t1, 150)
+            errReleaseList.countDown()
+
+            val errOutcome = errFlushJob.await()
+            assertEquals(listOf("eOld2"), errOutcome.held.map { it.eid })
+            assertTrue("concurrently staged eC must not be in error FlushOutcome.held", errOutcome.held.none { it.eid == "eC" })
+            assertTrue("eC must remain in local pending queue", local.pendingProgress.any { it.eid == "eC" })
+        } finally {
+            releaseList.countDown()
+            errReleaseList.countDown()
+            server.shutdown()
+        }
+    }
 }

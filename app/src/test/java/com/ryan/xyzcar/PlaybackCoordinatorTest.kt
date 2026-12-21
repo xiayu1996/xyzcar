@@ -2228,4 +2228,173 @@ class PlaybackCoordinatorTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun switchingToNewlyVerifiedEpisodeDuringPendingBackfillDoesNotRevokeWriteAuthority() = runBlocking {
+        val mainExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val oldBackfillInFlight = java.util.concurrent.CountDownLatch(1)
+        val releaseOldBackfill = java.util.concurrent.CountDownLatch(1)
+        val uploadedEids = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/v1/episode-played/list-history" -> okhttp3.mockwebserver.MockResponse().setBody(
+                        """{"data":[{"episode":{"eid":"eA","pid":"p-eA","title":"单集-eA","duration":3600,"enclosure":{"url":"https://cdn.example/eA.m4a"}}}]}""",
+                    )
+                    "/v1/playback-progress/list" -> when {
+                        body.contains("\"eOld\"") -> {
+                            oldBackfillInFlight.countDown()
+                            releaseOldBackfill.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                            okhttp3.mockwebserver.MockResponse().setBody(
+                                """{"data":[{"eid":"eOld","pid":"p-eOld","progress":80,"playedAt":"2026-12-17T08:00:00.000Z"}]}""",
+                            )
+                        }
+                        body.contains("\"eB\"") -> okhttp3.mockwebserver.MockResponse().setBody(
+                            """{"data":[{"eid":"eB","pid":"p-eB","progress":300,"playedAt":"2026-12-17T08:00:00.000Z"}]}""",
+                        )
+                        else -> okhttp3.mockwebserver.MockResponse().setBody(
+                            """{"data":[{"eid":"eA","pid":"p-eA","progress":600,"playedAt":"2026-12-17T08:00:00.000Z"}]}""",
+                        )
+                    }
+                    "/v1/playback-progress/update" -> {
+                        if (body.contains("\"eOld\"")) uploadedEids += "eOld"
+                        if (body.contains("\"eB\"")) uploadedEids += "eB"
+                        okhttp3.mockwebserver.MockResponse().setBody("{}")
+                    }
+                    "/v1/episode-played/create" -> okhttp3.mockwebserver.MockResponse().setBody("{}")
+                    else -> okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val memKv = object : com.ryan.xyzcar.data.KeyValue {
+                private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+                override fun get(key: String): String? = map[key]
+                override fun put(vararg pairs: Pair<String, String?>) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = com.ryan.xyzcar.data.AccountStore(memKv).apply { save("tok", "ref") }
+            val local = object : com.ryan.xyzcar.data.RepoLocalStore {
+                private val queues = HashMap<String, List<PendingProgress>>()
+                override val pendingProgress: List<PendingProgress>
+                    @Synchronized get() = queues[accounts.activeId].orEmpty()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                @Synchronized
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+                    queues[id] = change(queues[id].orEmpty())
+                }
+                @Synchronized
+                override fun dropAccount(id: String) { queues.remove(id) }
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(com.ryan.xyzcar.data.api.XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val acc = accounts.activeId!!
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            // Existing offline pending for eOld (not in history snapshot -> triggers backfill query under uploadLock)
+            repo.stagePendingProgress(ep("eOld"), 100, acc, t1, 80)
+
+            var lastPlayedHolder: LastPlayed? = LastPlayed(epA, 600_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 600, verified = true)
+            val store = object : PlaybackCoordinator.Store {
+                override val isLoggedIn get() = repo.isLoggedIn
+                override val isDemo get() = repo.demo
+                override val activeAccountId get() = repo.accountId
+                override var lastPlayed: LastPlayed?
+                    get() = lastPlayedHolder
+                    set(v) { lastPlayedHolder = v }
+                override val pendingProgress get() = local.pendingProgress
+                override val speed = 1f
+                override suspend fun ensurePlayable(ep: Episode, fast: Boolean) = ep
+                override suspend fun episodeRemoteProgressFast(ep: Episode, account: String?) = repo.episodeRemoteProgressFast(ep, account)
+                override suspend fun remoteSyncSnapshot(currentEid: String?, account: String?) = repo.remoteSyncSnapshot(currentEid, account)
+                override suspend fun reconcileAndFlushPending(
+                    account: String?,
+                    knownRemoteMap: Map<String, Pair<Int, String>>?,
+                    knownQueriedEids: Set<String>?,
+                    onConflicts: (Set<String>) -> Unit,
+                ) = repo.reconcileAndFlushPending(account, knownRemoteMap, knownQueriedEids, onConflicts)
+                override fun stagePendingProgress(
+                    ep: Episode,
+                    progressSec: Int,
+                    account: String?,
+                    baseRemotePlayedAtMs: Long,
+                    baseRemoteProgressSec: Int,
+                    baseConfirmedEmpty: Boolean,
+                ) = repo.stagePendingProgress(ep, progressSec, account, baseRemotePlayedAtMs, baseRemoteProgressSec, baseConfirmedEmpty)
+                override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean) =
+                    repo.uploadVerifiedProgress(item, account, guard)
+                override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
+                    repo.markPlayed(ep, account, guard)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
+                override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
+            }
+
+            val engine = FakeEngine()
+            val coord = PlaybackCoordinator(
+                store = store,
+                ioScope = ioScope,
+                mainScope = mainScope,
+                retryDelaysMs = longArrayOf(5_000L),
+            )
+            kotlinx.coroutines.withContext(mainDispatcher) {
+                coord.attachEngine(engine)
+                coord.onForeground()
+            }
+
+            // 1. Full sync is now holding per-account uploadLock while backfilling eOld
+            assertTrue("eOld backfill query should be in flight", oldBackfillInFlight.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            // 2. While eOld backfill is in flight, user switches to unqueried eB and passes single-episode fast verification
+            kotlinx.coroutines.withContext(mainDispatcher) { coord.requestPlayEpisode(epB) }
+            kotlinx.coroutines.withTimeout(3_000L) {
+                while (coord.activeSession?.eid != "eB" || coord.activeSession?.authority != WriteAuthority.Verified) {
+                    delay(10)
+                }
+            }
+
+            // 3. Verified eB produces new progress into pending and queues uploadVerifiedProgress behind uploadLock
+            kotlinx.coroutines.withContext(mainDispatcher) {
+                coord.submitVerifiedProgress(coord.activeSession, 360, acc)
+            }
+            assertTrue("eB pending progress should be staged while eOld backfill is in flight", local.pendingProgress.any { it.eid == "eB" })
+
+            val syncVersionBefore = coord.syncVersion.value
+            // 4. Release eOld backfill -> full sync completes; eB must NOT be put into held or revoked, and must upload cleanly
+            releaseOldBackfill.countDown()
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (coord.syncVersion.value <= syncVersionBefore || local.pendingProgress.isNotEmpty() || "eOld" !in uploadedEids || "eB" !in uploadedEids) {
+                    delay(10)
+                }
+            }
+            // Wait for mainScope post-flush callbacks to settle
+            kotlinx.coroutines.withContext(mainDispatcher) {
+                assertEquals("eB", coord.activeSession?.eid)
+                assertEquals("eB must keep Verified authority after eOld backfill finishes", WriteAuthority.Verified, coord.activeSession?.authority)
+            }
+            assertTrue("eOld should be uploaded", "eOld" in uploadedEids)
+            assertTrue("eB should be uploaded after uploadLock releases", "eB" in uploadedEids)
+            assertTrue("pending queue should drain completely", local.pendingProgress.isEmpty())
+        } finally {
+            releaseOldBackfill.countDown()
+            ioScope.cancel()
+            mainScope.cancel()
+            mainExecutor.shutdownNow()
+            server.shutdown()
+        }
+    }
 }

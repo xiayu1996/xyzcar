@@ -644,7 +644,7 @@ class Repository(
                         local.pendingProgress
                     } ?: return@withLock FlushOutcome()
                     if (currentPending.isEmpty()) return@withLock FlushOutcome()
-                    val (queriedPending, unqueriedPending) = currentPending.partition { it.eid in queriedEids }
+                    val queriedPending = currentPending.filter { it.eid in queriedEids }
                     val res = PlaybackSync.resolvePending(queriedPending, remoteMap)
                     val conflictEids = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
                     // B2: 发现冲突时在账号 uploadLock 内、发出任何后续上传之前，立即同步通知协调器撤销活跃会话写权限
@@ -664,14 +664,13 @@ class Repository(
                         acknowledgeUploadedProgress(acct, uploaded)
                         DebugLog.kv("sync", "flush_ok", "count" to uploaded.size)
                     }
-                    FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold + unqueriedPending)
+                    // 未在本次查询范围（queriedEids）内的新暂存 pending 仅留在本地队列等待其自身上传或后续补查，
+                    // 不混入表示“已查询但冲突/暂缓撤权”的 held，避免误撤销补查在途期间切集并已验证的新会话写权限
+                    FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    val held = stateLock.withLock {
-                        if (isSlotActive(acct, slot)) local.pendingProgress else initialPending
-                    }
-                    DebugLog.kv("sync", "flush_err", "count" to held.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
-                    FlushOutcome(held = held)
+                    DebugLog.kv("sync", "flush_err", "count" to initialPending.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+                    FlushOutcome(held = initialPending)
                 }
             }
         }
