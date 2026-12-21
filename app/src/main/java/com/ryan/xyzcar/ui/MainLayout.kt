@@ -105,7 +105,7 @@ fun MainLayout(vm: AppViewModel) {
     LaunchedEffect(notice?.id) {
         val cur = notice ?: return@LaunchedEffect
         kotlinx.coroutines.delay(cur.durationMs)
-        vm.player.dismissNotice(cur.id)
+        vm.player.dismissNotice(cur.id, userInitiated = false)
     }
 
     BackHandler(enabled = vm.playerExpanded || vm.stack.size > 1) { vm.back() }
@@ -217,35 +217,57 @@ fun MainLayout(vm: AppViewModel) {
                     transcript = transcript,
                     transcriptSize = vm.transcriptSize,
                 )
-                AutoNextBanner(
-                    ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
-                    // 让开左上角的「收起」按钮
-                    Modifier.align(Alignment.TopCenter).padding(start = if (narrow) 80.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp).widthIn(max = 720.dp),
-                )
+                // 全屏顶部叠加列：AutoNextBanner 与 SyncNoticePill 纵向协同排布，互不遮挡且让开左上角「收起」按钮
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(start = if (narrow) 96.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp)
+                        .widthIn(max = 720.dp),
+                ) {
+                    AutoNextBanner(
+                        ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
+                        Modifier.fillMaxWidth(),
+                    )
+                    AnimatedVisibility(
+                        visible = notice != null,
+                        enter = slideInVertically(tween(260, easing = PlayerEase)) { -(it / 2) } + fadeIn(tween(220)),
+                        exit = slideOutVertically(tween(200, easing = PlayerEase)) { -(it / 2) } + fadeOut(tween(160)),
+                    ) {
+                        shownNotice?.let { cur ->
+                            SyncNoticePill(
+                                notice = cur,
+                                onAction = { vm.player.applyNoticeAction(cur.id) },
+                                onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
+                            )
+                        }
+                    }
+                }
             }
         }
-        // 顶层同步提示条：底栏与全屏播放页共用，不被遮挡；退场保留末帧确保退出动画完整
+        // 折叠态顶层同步提示条：贴底栏上方，退场保留末帧确保退出动画完整
         AnimatedVisibility(
-            visible = notice != null,
+            visible = !vm.playerExpanded && notice != null,
             enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
             exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = if (vm.playerExpanded) 28.dp else if (narrow) 172.dp else 112.dp),
+                .padding(start = 24.dp, end = 24.dp, bottom = if (narrow) 172.dp else 112.dp),
         ) {
             shownNotice?.let { cur ->
                 SyncNoticePill(
                     notice = cur,
                     onAction = { vm.player.applyNoticeAction(cur.id) },
-                    onDismiss = { vm.player.dismissNotice(cur.id) },
+                    onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
                 )
             }
         }
     }
 }
 
+/** 按钮在左（驾驶位一侧，遵循 AutoNextBanner 规范），触控高度 ≥ 72dp，深浅主题均采用 onPrimary 保证对比度 */
 @Composable
-private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
+internal fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -255,8 +277,26 @@ private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: 
             .clip(RoundedCornerShape(50))
             .background(x.text.copy(alpha = 0.94f))
             .pressable(pressedScale = 0.985f) { onDismiss() }
-            .padding(start = 24.dp, end = if (notice.actionLabel != null) 8.dp else 24.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = if (notice.actionLabel != null) 8.dp else 24.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
     ) {
+        notice.actionLabel?.let { label ->
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 88.dp, minHeight = Dims.touch)
+                    .clip(RoundedCornerShape(50))
+                    .background(x.accent)
+                    .pressable(pressedScale = 0.94f) { onAction() }
+                    .padding(horizontal = 22.dp),
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
         Text(
             notice.message,
             style = MaterialTheme.typography.bodyLarge,
@@ -265,19 +305,6 @@ private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: 
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
         )
-        notice.actionLabel?.let { label ->
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 84.dp, minHeight = 64.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(x.accent)
-                    .pressable(pressedScale = 0.94f) { onAction() }
-                    .padding(horizontal = 22.dp),
-            ) {
-                Text(label, style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.Bold)
-            }
-        }
     }
 }
 
