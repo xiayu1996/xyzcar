@@ -3,10 +3,14 @@ package com.ryan.xyzcar.ui.screens
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.components.SeekBar
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -60,6 +64,9 @@ internal fun episodeShownotesPhase(hasText: Boolean, loading: Boolean, hasError:
     !hasText && hasError -> 1
     else -> 2
 }
+
+internal fun showInlineShownotesRetry(hasText: Boolean, loading: Boolean, hasError: Boolean): Boolean =
+    hasText && !loading && hasError
 
 internal fun episodePlayButtonLabel(ep: Episode, playingEid: String?): String = when {
     ep.paid -> "付费单集 · 暂不支持播放"
@@ -162,13 +169,46 @@ internal fun EpisodeShownotesSection(
     onRetry: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    var lastError by remember { mutableStateOf("") }
+    val trimmedError = error?.trim().orEmpty()
+    if (trimmedError.isNotEmpty()) lastError = trimmedError
+
     Swap(episodeShownotesPhase(hasText, loading, error != null)) { phase ->
         when (phase) {
             0 -> Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Xyz.accent)
             }
             1 -> ErrorBox(error.orEmpty(), onRetry)
-            else -> content()
+            else -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                AnimatedVisibility(
+                    visible = showInlineShownotesRetry(hasText, loading, error != null),
+                    enter = expandVertically(tween(240)) + fadeIn(tween(220)),
+                    exit = shrinkVertically(tween(200)) + fadeOut(tween(160)),
+                ) {
+                    val prompt = if (lastError.isEmpty()) "完整详情加载失败" else "完整详情加载失败：$lastError"
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Xyz.card)
+                            .border(1.dp, Xyz.border, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = prompt,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        BigButton("重试", tinted = true, onClick = onRetry)
+                    }
+                }
+                content()
+            }
         }
     }
 }

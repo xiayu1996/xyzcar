@@ -5,7 +5,10 @@ import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.ui.screens.episodePlayButtonLabel
 import com.ryan.xyzcar.ui.screens.episodeShownotesPhase
 import com.ryan.xyzcar.ui.screens.guardEpisodeSeek
+import com.ryan.xyzcar.ui.screens.showInlineShownotesRetry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EpisodeScreenTest {
@@ -28,6 +31,14 @@ class EpisodeScreenTest {
         assertEquals(2, episodeShownotesPhase(hasText = true, loading = true, hasError = false))
         assertEquals(2, episodeShownotesPhase(hasText = true, loading = false, hasError = true))
         assertEquals(2, episodeShownotesPhase(hasText = true, loading = false, hasError = false))
+    }
+
+    @Test fun showInlineShownotesRetryCoversHasTextLoadingAndError() {
+        assertTrue(showInlineShownotesRetry(hasText = true, loading = false, hasError = true))
+        assertFalse(showInlineShownotesRetry(hasText = true, loading = true, hasError = true))
+        assertFalse(showInlineShownotesRetry(hasText = true, loading = false, hasError = false))
+        assertFalse(showInlineShownotesRetry(hasText = false, loading = false, hasError = true))
+        assertFalse(showInlineShownotesRetry(hasText = false, loading = true, hasError = false))
     }
 
     @Test fun playButtonLabelHandlesPaidPlayingContinueAndPlay() {
