@@ -235,10 +235,15 @@ internal val XYZ_LINK = Regex(
 
 internal fun normalizeSafeExternalUrl(url: String?): String? {
     val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
-        return null
+    val authorityStart = when {
+        trimmed.startsWith("http://", ignoreCase = true) -> 7
+        trimmed.startsWith("https://", ignoreCase = true) -> 8
+        else -> return null
     }
     if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    // 拦截 OkHttp 静默折叠多余斜杠/反斜杠导致把路径首段解析成 host 的畸形 URL
+    val firstAuthorityChar = trimmed.getOrNull(authorityStart) ?: return null
+    if (firstAuthorityChar in "/\\?#@:") return null
     val parsed = trimmed.toHttpUrlOrNull() ?: return null
     if ((parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.isEmpty()) return null
     return parsed.toString()

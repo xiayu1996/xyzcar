@@ -428,6 +428,11 @@ class ParsingTest {
             "http:example.com",
             "http://",
             "https:///",
+            "https:///example.com/path",
+            "https:////example.com/path",
+            "https://\\example.com/path",
+            "http:///example.com/path",
+            "https://@example.com/path",
             "https://?query=only",
             "https://#fragment",
             // empty host
