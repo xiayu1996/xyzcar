@@ -59,7 +59,7 @@ object CarLab {
     }
 
     fun launcherLabels(ctx: Context): String = runCatching {
-        ctx.packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName), 0)
+        ctx.packageManager.queryIntentActivitiesCompat(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName), 0)
             .joinToString(",") { "${it.activityInfo.name.substringAfterLast('.')}:${it.loadLabel(ctx.packageManager)}" }
     }.getOrElse { "error:${it.javaClass.simpleName}" }
 
