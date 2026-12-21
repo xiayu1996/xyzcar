@@ -110,7 +110,9 @@ class AuthSessionController(
     private var pollingActive = false
     private var confirming = false
     private var pendingCompletion = false
+    private var autoCompletionAttempts = 0
     private var generation = 0L
+    private var resetEpoch = 0L
     private var workJob: Job? = null
     private var networkHandle: AutoCloseable? = null
 
@@ -129,11 +131,14 @@ class AuthSessionController(
     fun refresh() {
         val retryCompletion: Boolean
         val gen: Long?
+        val epoch: Long
         synchronized(stateLock) {
             if (confirming) return
             uiStarted = true
+            epoch = resetEpoch
             if (pendingCompletion) {
                 pendingCompletion = false
+                autoCompletionAttempts = 0
                 confirming = true
                 pollingActive = false
                 ++generation
@@ -150,7 +155,7 @@ class AuthSessionController(
             workJob = null
             unregisterNetwork()
             _state.value = QrLifecycleState.Loading
-            scope.launch { onConfirmed() }
+            dispatchConfirmed(epoch)
         } else {
             registerNetworkIfNeeded()
             fetchAndPoll(gen!!)
@@ -175,7 +180,9 @@ class AuthSessionController(
             pollingActive = false
             confirming = false
             pendingCompletion = false
+            autoCompletionAttempts = 0
             ++generation
+            ++resetEpoch
         }
         workJob?.cancel()
         workJob = null
@@ -187,48 +194,74 @@ class AuthSessionController(
         val shouldListenNetwork = synchronized(stateLock) {
             confirming = false
             pendingCompletion = retryCompletion
+            if (!retryCompletion) autoCompletionAttempts = 0
             pollingActive = uiStarted
             ++generation
             uiStarted
         }
         workJob?.cancel()
         workJob = null
-        if (shouldListenNetwork) registerNetworkIfNeeded()
         _state.value = QrLifecycleState.Failed(
             message = message,
             waitingForNetwork = !networkMonitor.isOnline(),
         )
+        if (shouldListenNetwork) registerNetworkIfNeeded()
     }
 
     private fun isGenerationActive(gen: Long): Boolean = synchronized(stateLock) {
         pollingActive && generation == gen
     }
 
+    private fun dispatchConfirmed(epoch: Long) {
+        scope.launch {
+            val stillValid = synchronized(stateLock) { resetEpoch == epoch && confirming }
+            if (!stillValid) return@launch
+            onConfirmed()
+        }
+    }
+
     private fun tryCommit(qr: XyzApi.LoginQr, gen: Long, block: () -> Boolean): Boolean {
         val handleToClose: AutoCloseable?
+        val epoch: Long
         val committed = synchronized(stateLock) {
             if (!pollingActive || generation != gen) return false
             if (!block()) return false
             pollingActive = false
             confirming = true
             pendingCompletion = false
+            autoCompletionAttempts = 0
             ++generation
+            epoch = resetEpoch
             handleToClose = networkHandle
             networkHandle = null
             true
         }
         if (!committed) return false
-        _state.value = QrLifecycleState.Ready(qr = qr, state = XyzApi.QrState.CONFIRMED, pollError = null)
+        if (synchronized(stateLock) { resetEpoch == epoch }) {
+            _state.value = QrLifecycleState.Ready(qr = qr, state = XyzApi.QrState.CONFIRMED, pollError = null)
+        }
         handleToClose?.let { runCatching { it.close() } }
-        scope.launch { onConfirmed() }
+        dispatchConfirmed(epoch)
         return true
     }
 
     private fun registerNetworkIfNeeded() {
-        synchronized(stateLock) {
-            if (networkHandle != null) return
-            networkHandle = networkMonitor.register { onNetworkAvailable() }
+        val alreadyRegistered = synchronized(stateLock) { networkHandle != null }
+        if (alreadyRegistered) return
+        val suppressInitialAvailable = AtomicBoolean(networkMonitor.isOnline())
+        val handle = networkMonitor.register {
+            if (suppressInitialAvailable.compareAndSet(true, false)) return@register
+            onNetworkAvailable()
         }
+        val shouldClose = synchronized(stateLock) {
+            if (networkHandle != null || !uiStarted || confirming) {
+                true
+            } else {
+                networkHandle = handle
+                false
+            }
+        }
+        if (shouldClose) runCatching { handle.close() }
     }
 
     private fun unregisterNetwork() {
@@ -240,31 +273,85 @@ class AuthSessionController(
 
     private fun onNetworkAvailable() {
         scope.launch {
+            val schedule = backoffScheduleMs.ifEmpty { listOf(0L) }
             val retryCompletion: Boolean
-            val gen: Long?
+            val gen: Long
+            val epoch: Long
+            var completionAttempt = 0
+            var completionWaitMs = 0L
             synchronized(stateLock) {
                 if (!pollingActive || confirming || _state.value !is QrLifecycleState.Failed) return@launch
+                epoch = resetEpoch
                 if (pendingCompletion) {
-                    pendingCompletion = false
-                    confirming = true
-                    pollingActive = false
-                    ++generation
+                    if (autoCompletionAttempts >= schedule.size) return@launch
+                    completionWaitMs = schedule[autoCompletionAttempts]
+                    autoCompletionAttempts++
+                    completionAttempt = autoCompletionAttempts
                     retryCompletion = true
-                    gen = null
+                    gen = ++generation
                 } else {
                     retryCompletion = false
                     gen = ++generation
                 }
             }
             if (retryCompletion) {
-                workJob?.cancel()
-                workJob = null
-                unregisterNetwork()
-                _state.value = QrLifecycleState.Loading
-                onConfirmed()
+                startCompletionAutoRetry(
+                    gen = gen,
+                    epoch = epoch,
+                    attempt = completionAttempt,
+                    maxAttempts = schedule.size,
+                    waitMs = completionWaitMs,
+                )
             } else {
-                startAutoRetry(gen!!)
+                startAutoRetry(gen)
             }
+        }
+    }
+
+    private fun startCompletionAutoRetry(
+        gen: Long,
+        epoch: Long,
+        attempt: Int,
+        maxAttempts: Int,
+        waitMs: Long,
+    ) {
+        workJob?.cancel()
+        val reason = (_state.value as? QrLifecycleState.Failed)?.message ?: "网络已恢复"
+        _state.value = QrLifecycleState.Retrying(
+            attempt = attempt,
+            maxAttempts = maxAttempts,
+            reason = reason,
+        )
+        workJob = scope.launch {
+            try {
+                if (waitMs > 0L) delayFn(waitMs)
+            } catch (e: CancellationException) {
+                val restoreFailed = synchronized(stateLock) {
+                    resetEpoch == epoch && pendingCompletion && !confirming
+                }
+                if (restoreFailed) {
+                    _state.value = QrLifecycleState.Failed(
+                        message = reason,
+                        waitingForNetwork = !networkMonitor.isOnline(),
+                    )
+                }
+                throw e
+            }
+            val shouldConfirm = synchronized(stateLock) {
+                if (!pollingActive || generation != gen || resetEpoch != epoch || !pendingCompletion) {
+                    false
+                } else {
+                    pendingCompletion = false
+                    confirming = true
+                    pollingActive = false
+                    ++generation
+                    true
+                }
+            }
+            if (!shouldConfirm) return@launch
+            unregisterNetwork()
+            _state.value = QrLifecycleState.Loading
+            dispatchConfirmed(epoch)
         }
     }
 

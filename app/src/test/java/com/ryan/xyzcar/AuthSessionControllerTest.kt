@@ -16,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -23,11 +24,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class AuthSessionControllerTest {
 
-    private class FakeNetworkMonitor(var online: Boolean = true) : NetworkMonitor {
+    private class FakeNetworkMonitor(
+        var online: Boolean = true,
+        private val emitOnRegister: Boolean = true,
+    ) : NetworkMonitor {
         var registerCount = 0
         var unregisterCount = 0
         private var listener: (() -> Unit)? = null
@@ -37,6 +44,9 @@ class AuthSessionControllerTest {
         override fun register(onAvailable: () -> Unit): AutoCloseable {
             registerCount++
             listener = onAvailable
+            if (emitOnRegister && online) {
+                onAvailable()
+            }
             return AutoCloseable {
                 unregisterCount++
                 listener = null
@@ -568,5 +578,129 @@ class AuthSessionControllerTest {
         assertEquals("获取登录二维码失败，请稍后重试", text)
         assertFalse(text.contains("SECRET_SNIPPET"))
         assertFalse(text.contains("JSON"))
+    }
+
+    @Test
+    fun persistentHttp500WhileOnlineDoesNotLoopAndAutoCompletionRetriesAreCappedWithBackoff() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true, emitOnRegister = true)
+            val createCount = AtomicInteger()
+            val confirmAttempts = AtomicInteger()
+            val recordedDelays = mutableListOf<Long>()
+            val qr = XyzApi.LoginQr("qr-500", "https://h5.example/500")
+            lateinit var controller: AuthSessionController
+
+            controller = AuthSessionController(
+                scope = scope,
+                createQr = {
+                    createCount.incrementAndGet()
+                    qr
+                },
+                pollQr = { _, commit ->
+                    if (commit { true }) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                },
+                onConfirmed = {
+                    confirmAttempts.incrementAndGet()
+                    controller.failAndRecover("服务器异常，请稍后重试", retryCompletion = true)
+                },
+                networkMonitor = network,
+                delayFn = { ms -> recordedDelays += ms },
+                backoffScheduleMs = listOf(10L, 20L, 40L),
+            )
+
+            controller.start()
+            awaitUntil { controller.state.value is QrLifecycleState.Failed && confirmAttempts.get() == 1 }
+            recordedDelays.clear()
+
+            // Immediate onAvailable() callback fired on register() while online must NOT trigger a retry loop
+            Thread.sleep(50)
+            assertEquals("Immediate onAvailable() while online must be ignored", 1, confirmAttempts.get())
+            assertTrue("No backoff delay should be scheduled on immediate online register", recordedDelays.isEmpty())
+            assertTrue(controller.state.value is QrLifecycleState.Failed)
+            assertEquals(1, createCount.get())
+
+            // Subsequent connectivity transitions auto-retry with backoff and stop after the 3-attempt cap
+            repeat(5) {
+                network.emitAvailable()
+                awaitUntil { controller.state.value is QrLifecycleState.Failed }
+            }
+            assertEquals("Auto completion retries must be capped at 3 (1 initial + 3 auto)", 4, confirmAttempts.get())
+            assertEquals(listOf(10L, 20L, 40L), recordedDelays)
+            assertEquals(1, createCount.get())
+
+            // Manual refresh resets the auto-retry cap and retries immediately
+            controller.refresh()
+            awaitUntil { controller.state.value is QrLifecycleState.Failed && confirmAttempts.get() == 5 }
+            assertEquals(1, createCount.get())
+
+            controller.reset()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun resetInvalidatesAlreadyQueuedOnConfirmedCoroutine() = runBlocking {
+        val mainExecutor = Executors.newSingleThreadExecutor()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val network = FakeNetworkMonitor(online = true, emitOnRegister = true)
+            val qr = XyzApi.LoginQr("qr-cancel-add", "https://h5.example/cancel")
+            val confirmedCount = AtomicInteger()
+            val pollEnteredIo = CountDownLatch(1)
+            val allowCommit = CountDownLatch(1)
+            val commitDone = CountDownLatch(1)
+
+            val controller = AuthSessionController(
+                scope = scope,
+                createQr = { qr },
+                pollQr = { _, commit ->
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        pollEnteredIo.countDown()
+                        assertTrue(allowCommit.await(2, TimeUnit.SECONDS))
+                        val committed = commit { true }
+                        assertTrue("Expected commit to succeed before reset()", committed)
+                        commitDone.countDown()
+                        XyzApi.QrState.CONFIRMED
+                    }
+                },
+                onConfirmed = { confirmedCount.incrementAndGet() },
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            assertTrue(pollEnteredIo.await(2, TimeUnit.SECONDS))
+
+            // Block the single-threaded main dispatcher so scope.launch { onConfirmed() } stays queued
+            val mainBlocked = CountDownLatch(1)
+            val releaseMain = CountDownLatch(1)
+            mainExecutor.execute {
+                mainBlocked.countDown()
+                releaseMain.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(mainBlocked.await(2, TimeUnit.SECONDS))
+
+            // Let IO thread commit tokens and queue onConfirmed() on the blocked main dispatcher
+            allowCommit.countDown()
+            assertTrue(commitDone.await(2, TimeUnit.SECONDS))
+
+            // User cancels "add account" -> reset() increments resetEpoch before queued callback executes
+            controller.reset()
+
+            // Unblock main dispatcher and drain all queued tasks
+            releaseMain.countDown()
+            val drained = CountDownLatch(1)
+            mainExecutor.execute { drained.countDown() }
+            assertTrue(drained.await(2, TimeUnit.SECONDS))
+
+            assertEquals("reset() must invalidate already-queued onConfirmed() coroutine", 0, confirmedCount.get())
+        } finally {
+            scope.cancel()
+            mainDispatcher.close()
+            mainExecutor.shutdownNow()
+        }
     }
 }
