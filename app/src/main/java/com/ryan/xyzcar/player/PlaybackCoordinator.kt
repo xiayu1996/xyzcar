@@ -75,6 +75,14 @@ data class SyncNotice(
     }
 }
 
+/** 播放错误状态：绑定出错时的 (accountEpoch, sessionId, eid)，静默切集或切账号立即失效 */
+data class PlaybackErrorState(
+    val accountEpoch: Long,
+    val sessionId: Long,
+    val eid: String?,
+    val message: String,
+)
+
 /**
  * 进程级唯一播放与多端同步协调器（服务侧架构）：
  * - 统一收口 App UI、列表、队列、AutoNext、方向盘媒体键与系统媒体卡片的所有起播意图
@@ -230,7 +238,7 @@ class PlaybackCoordinator(
     val activeSession: PlaybackSession?
         get() = _activeSession
 
-    /** 统一更新活跃会话：一旦会话、写授权代次或写权限发生变化，立即清理已失效的冲突提示 */
+    /** 统一更新活跃会话：一旦会话、写授权代次或写权限发生变化，立即清理已失效的冲突提示与旧播放错误 */
     private fun setActiveSession(next: PlaybackSession?) {
         val prev = _activeSession
         _activeSession = next
@@ -239,6 +247,10 @@ class PlaybackCoordinator(
             if (cur != null && cur.action != null && (next == null || cur.accountEpoch != next.accountEpoch || cur.sessionId != next.sessionId || cur.writeEpoch != next.writeEpoch)) {
                 _notice.value = null
             }
+        }
+        val err = _playbackError.value
+        if (err != null && (next == null || err.accountEpoch != next.accountEpoch || err.sessionId != next.sessionId || err.eid != next.eid)) {
+            _playbackError.value = null
         }
     }
 
@@ -282,6 +294,10 @@ class PlaybackCoordinator(
     /** 顶层同步纠偏 / 错误提示（底栏与全屏页共用） */
     private val _notice = MutableStateFlow<SyncNotice?>(null)
     val notice: StateFlow<SyncNotice?> = _notice.asStateFlow()
+
+    /** 持久化播放错误态：绑定 (accountEpoch, sessionId, eid)，避免 Media3 stop() 残留旧 playerError 串集或串账号 */
+    private val _playbackError = MutableStateFlow<PlaybackErrorState?>(null)
+    val playbackError: StateFlow<PlaybackErrorState?> = _playbackError.asStateFlow()
 
     /** 每次与服务端完成同步后递增，驱动列表静默刷新 */
     private val _syncVersion = MutableStateFlow(0)
@@ -454,6 +470,7 @@ class PlaybackCoordinator(
         retryLoopJob?.cancel()
         retryLoopJob = null
         _notice.value = null
+        _playbackError.value = null
         activeSession?.let { if (it.writeEpoch > 0L) revokedWriteEpochs.add(it.writeEpoch) }
         setActiveSession(null)
     }
@@ -471,6 +488,7 @@ class PlaybackCoordinator(
         suppressExternalPlayUntilMs = 0L
         userSeekProtectUntilMs = 0L
         deferredPlayAction = null
+        _playbackError.value = null
         val e = engine
         val last = store.lastPlayed
         if (e != null) {
@@ -650,7 +668,16 @@ class PlaybackCoordinator(
         DebugLog.kv("sync", "user_override_dismiss", "eid" to s.eid.take(8), "sec" to (posMs / 1000), "user" to userInitiated)
     }
 
+    /** 若新提示覆盖了尚未处理的跨端同步冲突提示，重置去重键，确保后续对账可再次提醒 */
+    private fun clearConflictKeyIfReplacingNotice() {
+        val prevAction = _notice.value?.action
+        if (prevAction is SyncNotice.Action.SeekEarlier || prevAction is SyncNotice.Action.SwitchEpisode) {
+            notifiedConflictKey = null
+        }
+    }
+
     fun postMessage(text: String) {
+        clearConflictKeyIfReplacingNotice()
         _notice.value = SyncNotice(
             id = ++nextNoticeId,
             accountEpoch = accountEpoch,
@@ -661,19 +688,47 @@ class PlaybackCoordinator(
         )
     }
 
-    /** 播放出错提示：带一键重试按钮，绑定当前账号代次、会话与写授权代次防跨账号/过期错触 */
-    fun postPlaybackError(message: String) {
+    /** 播放出错提示：带一键重试按钮，绑定当前账号代次、会话、单集与写授权代次防跨账号/过期错触 */
+    fun postPlaybackError(message: String, eid: String? = engine?.currentEid ?: activeSession?.eid) {
         if (accountSwitching) return
+        clearConflictKeyIfReplacingNotice()
+        val sessionId = activeSession?.sessionId ?: 0L
+        _playbackError.value = PlaybackErrorState(
+            accountEpoch = accountEpoch,
+            sessionId = sessionId,
+            eid = eid,
+            message = message,
+        )
         _notice.value = SyncNotice(
             id = ++nextNoticeId,
             accountEpoch = accountEpoch,
-            sessionId = activeSession?.sessionId ?: 0L,
+            sessionId = sessionId,
             message = message,
             actionLabel = "重试",
             action = SyncNotice.Action.RetryPlayback,
             durationMs = 6_000L,
             writeEpoch = activeSession?.writeEpoch ?: 0L,
         )
+    }
+
+    /** 仅当错误仍归属于当前 (accountEpoch, sessionId, eid) 时才暴露，防止 Media3 stop() 残留旧 playerError 串集/串账号 */
+    fun activePlaybackErrorMessage(eid: String? = activeSession?.eid): String? {
+        if (accountSwitching) return null
+        val err = _playbackError.value ?: return null
+        if (err.accountEpoch != accountEpoch) return null
+        val currentSessionId = activeSession?.sessionId ?: 0L
+        if (err.sessionId != currentSessionId) return null
+        if (err.eid != eid) return null
+        return err.message
+    }
+
+    fun hasActivePlaybackError(eid: String? = activeSession?.eid): Boolean =
+        activePlaybackErrorMessage(eid) != null
+
+    /** 清除当前播放错误态与播放重试提示，不影响跨端同步纠偏提示 */
+    fun clearPlaybackError() {
+        _playbackError.value = null
+        clearPlaybackErrorNotice()
     }
 
     /** 仅清除播放错误类提示，不影响跨端同步纠偏提示 */

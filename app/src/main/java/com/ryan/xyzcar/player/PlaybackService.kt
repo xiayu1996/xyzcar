@@ -99,7 +99,8 @@ class PlaybackService : MediaSessionService() {
         override val playWhenReady: Boolean get() = ::exo.isInitialized && exo.playWhenReady
         override val isIdle: Boolean get() = !::exo.isInitialized || exo.playbackState == Player.STATE_IDLE
         override val isEnded: Boolean get() = ::exo.isInitialized && exo.playbackState == Player.STATE_ENDED
-        override val hasError: Boolean get() = ::exo.isInitialized && exo.playerError != null
+        override val hasError: Boolean
+            get() = ::exo.isInitialized && exo.playerError != null && coordinator.hasActivePlaybackError(currentEpisode()?.eid)
         override val mediaItemCount: Int get() = if (::exo.isInitialized) exo.mediaItemCount else 0
         override val currentEid: String? get() = currentEpisode()?.eid
         override val currentPositionMs: Long get() = if (::exo.isInitialized) exo.currentPosition.coerceAtLeast(0L) else 0L
@@ -112,6 +113,7 @@ class PlaybackService : MediaSessionService() {
             runSuppressed {
                 // 只设媒体项与位置，不提前 prepare() 抢占刚上车弱网下的同步带宽
                 if (exo.playerError != null) exo.stop()
+                coordinator.clearPlaybackError()
                 exo.setMediaItem(buildMediaItem(ep), pos)
                 trackedSession = coordinator.activeSession
                 trackedEpisode = ep
@@ -200,6 +202,7 @@ class PlaybackService : MediaSessionService() {
                 exo.pause()
                 exo.stop()
                 exo.clearMediaItems()
+                coordinator.clearPlaybackError()
             }
         }
     }
@@ -363,7 +366,7 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             if (isPlaying) {
-                coordinator.clearPlaybackErrorNotice()
+                coordinator.clearPlaybackError()
                 playingSinceElapsedMs = SystemClock.elapsedRealtime()
                 val ep = currentEpisode()
                 val s = currentSession()
@@ -394,7 +397,7 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_BUFFERING || state == Player.STATE_READY) {
-                coordinator.clearPlaybackErrorNotice()
+                coordinator.clearPlaybackError()
             }
             if (state == Player.STATE_ENDED) {
                 val ep = currentEpisode() ?: return
@@ -482,7 +485,10 @@ class PlaybackService : MediaSessionService() {
                 "codeInt" to error.errorCode,
                 "eid" to currentEpisode()?.eid?.take(8),
             )
-            coordinator.postPlaybackError(formatPlaybackError(error) ?: "播放出错，请重试")
+            coordinator.postPlaybackError(
+                message = formatPlaybackError(error) ?: "播放出错，请重试",
+                eid = currentEpisode()?.eid,
+            )
         }
     }
 

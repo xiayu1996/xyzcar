@@ -358,6 +358,7 @@ class PlaybackErrorAndSwapTest {
         val ep1 = ep("e1")
         val (coord, scope) = newCoordinator(store)
         try {
+            coord.onForeground()
             coord.attachEngine(engine)
             coord.bindUnverifiedSession(ep1, PlaybackSync.PlayOrigin.Resume)
             engine.loadSilent(ep1, 45_000L)
@@ -366,12 +367,238 @@ class PlaybackErrorAndSwapTest {
             coord.postPlaybackError("网络异常，播放已中断")
             val notice = coord.notice.value
             assertNotNull(notice)
+            assertTrue("Session writeEpoch must be non-zero", (coord.activeSession?.writeEpoch ?: 0L) > 0L)
             assertEquals(coord.activeSession?.writeEpoch, notice!!.writeEpoch)
 
             // User-initiated dismissal of a playback error notice must NOT grant UserOverride
             coord.dismissNotice(notice.id, userInitiated = true)
             assertNull(coord.notice.value)
             assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            // Persistent playback error state remains visible on the failing episode until recovery/switch
+            assertEquals("网络异常，播放已中断", coord.activePlaybackErrorMessage(ep1.eid))
+
+            // Auto-timeout dismissal even when foreground & playing must also NOT grant UserOverride
+            engine.isPlaying = true
+            coord.postPlaybackError("网络异常，播放已中断")
+            val timeoutNotice = coord.notice.value!!
+            coord.dismissNotice(timeoutNotice.id, userInitiated = false)
+            assertNull(coord.notice.value)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun retryPlaybackNotice_succeedsWithActiveNonZeroWriteEpoch() = runBlocking {
+        val store = FakeStore()
+        val engine = FakeEngine()
+        val ep1 = ep("e1")
+        store.lastPlayed = LastPlayed(ep1, 90_000L, 1f)
+        val (coord, scope) = newCoordinator(store)
+        try {
+            coord.onForeground()
+            coord.attachEngine(engine)
+            delay(50)
+            // Advance writeEpoch beyond 1 via explicit user seek / rebind
+            coord.onUserSeek(ep1.eid, 120_000L)
+            val epochBefore = coord.activeSession?.writeEpoch ?: 0L
+            assertTrue("Expected non-zero writeEpoch > 1, got $epochBefore", epochBefore > 1L)
+
+            engine.isPlaying = false
+            engine.playWhenReady = true
+            engine.isIdle = true
+            engine.hasError = true
+
+            coord.postPlaybackError("网络异常，播放已中断", eid = ep1.eid)
+            val notice = coord.notice.value!!
+            assertEquals(epochBefore, notice.writeEpoch)
+
+            coord.applyNoticeAction(notice.id)
+            assertNull(coord.notice.value)
+            assertEquals(1, engine.playCurrentCalls)
+            assertTrue(engine.isPlaying)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun playbackErrorOverwritingConflictNotice_resetsNotifiedConflictKeyAndRepromptsAfterRetry() = runBlocking {
+        val store = FakeStore()
+        val engine = FakeEngine()
+        val ep1 = ep("e1")
+        val t1Iso = "2026-12-21T08:00:00.000Z"
+        val t2Iso = "2026-12-21T10:00:00.000Z"
+        val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+        val t2 = PlaybackSync.parseIsoMs(t2Iso)!!
+        store.lastPlayed = LastPlayed(
+            episode = ep1,
+            positionMs = 300_000L,
+            speed = 1f,
+            savedAt = t1,
+            remotePlayedAtMs = t1,
+            remoteProgressSec = 300,
+            verified = true,
+        )
+        // Start offline during attachEngine so idle sync does not overwrite store.lastPlayed before playback starts
+        store.snapshotImpl = { _, _ -> throw IOException("offline during cold attach") }
+        val (coord, scope) = newCoordinator(store)
+        try {
+            coord.onForeground()
+            coord.attachEngine(engine)
+            delay(50)
+            // Bind Unverified playing session ahead of remote progress (300s vs 120s)
+            coord.bindUnverifiedSession(ep1, PlaybackSync.PlayOrigin.Resume, remotePlayedAtMs = t1, remoteProgressSec = 300)
+            engine.playEpisode(ep1, 300_000L)
+
+            // Network comes back with remote rolled back to 120s at t2 -> SuggestSeekEarlier
+            store.snapshotImpl = { eid, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(ep1, progressSec = 120, playedAtMs = t2),
+                    queriedEids = setOfNotNull(eid, ep1.eid),
+                    rawProgressMap = mapOf(ep1.eid to (120 to t2Iso)),
+                )
+            }
+
+            // 1. Conflict sync prompts SeekEarlier
+            coord.onAudioStartedPlaying()
+            delay(50)
+            val firstConflict = coord.notice.value
+            assertNotNull("Expected initial SeekEarlier conflict notice", firstConflict)
+            assertTrue(
+                "Expected SeekEarlier action, got ${firstConflict?.action}",
+                firstConflict?.action is SyncNotice.Action.SeekEarlier,
+            )
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 2. Playback error overwrites the conflict notice
+            engine.isPlaying = false
+            engine.playWhenReady = true
+            engine.isIdle = true
+            engine.hasError = true
+            coord.postPlaybackError("网络异常，播放已中断", eid = ep1.eid)
+            val errorNotice = coord.notice.value
+            assertEquals(SyncNotice.Action.RetryPlayback, errorNotice?.action)
+
+            // 3. User retries -> playback resumes -> sync re-prompts the same conflict
+            coord.applyNoticeAction(errorNotice!!.id)
+            delay(50)
+            assertEquals(1, engine.playCurrentCalls)
+            assertTrue(engine.isPlaying)
+            coord.clearPlaybackError()
+
+            // Trigger post-resume reconcile (simulating PlaybackService onIsPlayingChanged -> onAudioStartedPlaying)
+            coord.onAudioStartedPlaying()
+            delay(50)
+            val reprompted = coord.notice.value
+            assertNotNull("Conflict notice must be re-prompted after retry", reprompted)
+            assertTrue(
+                "Expected re-prompted SeekEarlier action, got ${reprompted?.action}",
+                reprompted?.action is SyncNotice.Action.SeekEarlier,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun playbackErrorState_invalidatedOnSilentEpisodeSwitchAndAccountSwitchEvenIfRawErrorPersists() = runBlocking {
+        val store = FakeStore()
+        // Simulate Media3 1.5.1 behavior: ExoPlayer.stop() in loadSilent/clearInternal preserves raw playerError in STATE_IDLE
+        val rawErrorRetainingEngine = object : PlaybackCoordinator.Engine {
+            override var isPlaying: Boolean = false
+            override var playWhenReady: Boolean = false
+            override var isIdle: Boolean = true
+            override var isEnded: Boolean = false
+            var rawExoError: Boolean = false
+            override val hasError: Boolean get() = rawExoError
+            override var mediaItemCount: Int = 0
+            override var currentEid: String? = null
+            override var currentPositionMs: Long = 0L
+            override var currentSpeed: Float = 1f
+
+            override fun loadSilent(ep: Episode, positionMs: Long) {
+                currentEid = ep.eid
+                currentPositionMs = positionMs
+                mediaItemCount = 1
+                isIdle = true
+                isPlaying = false
+                playWhenReady = false
+                // Deliberately keep rawExoError = true (Media3 1.5.1 ExoPlayer.stop() semantics)
+            }
+
+            override fun seekSilent(positionMs: Long) { currentPositionMs = positionMs }
+            override fun playEpisode(ep: Episode, positionMs: Long) {
+                currentEid = ep.eid; currentPositionMs = positionMs; mediaItemCount = 1
+                isIdle = false; isEnded = false; rawExoError = false; playWhenReady = true; isPlaying = true
+            }
+            override fun playCurrent(resetToZero: Boolean) {
+                if (resetToZero) currentPositionMs = 0L
+                rawExoError = false; isIdle = false; isEnded = false; playWhenReady = true; isPlaying = true
+            }
+            override fun pauseInternal() { isPlaying = false; playWhenReady = false }
+            override fun clearInternal() {
+                currentEid = null; currentPositionMs = 0L; mediaItemCount = 0
+                isPlaying = false; playWhenReady = false; isIdle = true
+                // Deliberately keep rawExoError = true (Media3 1.5.1 ExoPlayer.stop() semantics)
+            }
+        }
+        val ep1 = ep("e1")
+        val ep2 = ep("e2")
+        val remoteIso = "2026-12-21T10:30:00.000Z"
+        val remoteMs = PlaybackSync.parseIsoMs(remoteIso)!!
+        store.lastPlayed = LastPlayed(ep1, 30_000L, 1f, savedAt = remoteMs - 60_000L)
+        store.snapshotImpl = { eid, _ ->
+            Repository.RemoteSyncSnapshot(null, setOfNotNull(eid), emptyMap())
+        }
+        val (coord, scope) = newCoordinator(store)
+        try {
+            coord.onForeground()
+            coord.attachEngine(rawErrorRetainingEngine)
+            delay(50)
+
+            // 1. Episode e1 fails
+            rawErrorRetainingEngine.rawExoError = true
+            coord.postPlaybackError("网络异常，播放已中断", eid = ep1.eid)
+            assertEquals("网络异常，播放已中断", coord.activePlaybackErrorMessage(ep1.eid))
+            assertTrue(coord.hasActivePlaybackError(ep1.eid))
+            assertNull("Error bound to e1 must not leak to e2", coord.activePlaybackErrorMessage(ep2.eid))
+
+            // 2. Silent episode switch via remote sync (e2 loaded silently while rawExoError stays true)
+            store.snapshotImpl = { eid, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(ep2, progressSec = 90, playedAtMs = remoteMs),
+                    queriedEids = setOfNotNull(eid, ep1.eid, ep2.eid),
+                    rawProgressMap = mapOf(ep2.eid to (90 to remoteIso)),
+                )
+            }
+            coord.onForeground()
+            delay(50)
+            assertEquals(ep2.eid, rawErrorRetainingEngine.currentEid)
+            assertTrue("Raw ExoPlayer error is still set in STATE_IDLE", rawErrorRetainingEngine.rawExoError)
+            assertNull("Bound error state must clear on silent episode switch", coord.playbackError.value)
+            assertNull(coord.activePlaybackErrorMessage(ep2.eid))
+            assertFalse(coord.hasActivePlaybackError(ep2.eid))
+
+            // 3. Episode e2 fails, then account switches to accB (even if accB also has e2 as lastPlayed)
+            coord.postPlaybackError("音频加载失败，请重试", eid = ep2.eid)
+            assertEquals("音频加载失败，请重试", coord.activePlaybackErrorMessage(ep2.eid))
+
+            coord.onAccountChanging()
+            assertNull(coord.playbackError.value)
+            assertNull(coord.activePlaybackErrorMessage(ep2.eid))
+            store.activeAccountId = "accB"
+            store.lastPlayed = LastPlayed(ep2, 10_000L, 1f)
+            store.snapshotImpl = { eid, _ ->
+                Repository.RemoteSyncSnapshot(null, setOfNotNull(eid), emptyMap())
+            }
+            coord.onAccountAttached()
+            delay(50)
+            assertTrue("Raw ExoPlayer error is still set after stop()", rawErrorRetainingEngine.rawExoError)
+            assertNull("Stale error from accA must not leak into accB", coord.playbackError.value)
+            assertNull(coord.activePlaybackErrorMessage(ep2.eid))
+            assertFalse(coord.hasActivePlaybackError(ep2.eid))
         } finally {
             scope.cancel()
         }
