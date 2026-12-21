@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import com.ryan.xyzcar.data.DebugLog
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +31,7 @@ class CrashLogTest {
     @After
     fun tearDown() {
         Thread.setDefaultUncaughtExceptionHandler(originalHandler)
+        CrashLog.resetForTest()
         DebugLog.initForTest(null)
     }
 
@@ -144,5 +148,140 @@ class CrashLogTest {
         assertFalse("Oldest crash file should have been pruned", remaining.contains("crash-20200101-000000.txt"))
         assertFalse("Second oldest crash file should have been pruned", remaining.contains("crash-20200101-000001.txt"))
         assertFalse("Third oldest crash file should have been pruned", remaining.contains("crash-20200101-000002.txt"))
+    }
+
+    @Test
+    fun redactsBearerCookiesNestedCauseSuppressedAndThreadName() {
+        val internalDir = tempFolder.newFolder("internal-auth-cookie")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        var forwardedThread: Thread? = null
+        var forwardedError: Throwable? = null
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            forwardedThread = t
+            forwardedError = e
+        }
+
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val rootCause = IllegalStateException(
+            "Authorization: Bearer NESTED_BEARER_SECRET_999\n" +
+                "Set-Cookie: sid=SET_COOKIE_SID_111; Path=/; HttpOnly; Secure\n" +
+                "Host: api.example.com",
+        )
+        val error = RuntimeException(
+            "HTTP 401 Authorization: Bearer TOP_BEARER_SECRET_123 " +
+                "fallback Bearer STANDALONE_BEARER_SECRET_456\n" +
+                "Cookie: sid=COOKIE_SID_AAA; auth=COOKIE_AUTH_BBB; pref=COOKIE_PREF_CCC\n" +
+                "\"Cookie\": \"quoted_sid=QUOTED_COOKIE_DDD; quoted_auth=QUOTED_COOKIE_EEE\", \"Host\": \"safe.example.com\"",
+            rootCause,
+        )
+        error.addSuppressed(
+            IOException(
+                "suppressed Cookie: s_sid=SUPPRESSED_SID_777; s_tok=SUPPRESSED_TOK_888",
+            ),
+        )
+        val sensitiveThread = Thread("sync-Authorization: Bearer THREAD_BEARER_SECRET_000")
+
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(sensitiveThread, error)
+
+        assertSame(sensitiveThread, forwardedThread)
+        assertSame(error, forwardedError)
+
+        val crashFile = File(internalDir, "crash").listFiles().orEmpty().single()
+        val content = crashFile.readText()
+        val leakedSecrets = listOf(
+            "TOP_BEARER_SECRET_123",
+            "STANDALONE_BEARER_SECRET_456",
+            "NESTED_BEARER_SECRET_999",
+            "THREAD_BEARER_SECRET_000",
+            "COOKIE_SID_AAA",
+            "COOKIE_AUTH_BBB",
+            "COOKIE_PREF_CCC",
+            "QUOTED_COOKIE_DDD",
+            "QUOTED_COOKIE_EEE",
+            "SET_COOKIE_SID_111",
+            "SUPPRESSED_SID_777",
+            "SUPPRESSED_TOK_888",
+        )
+        for (secret in leakedSecrets) {
+            assertFalse("Crash file leaked $secret:\n$content", content.contains(secret))
+        }
+        assertTrue("Non-sensitive host line should be preserved:\n$content", content.contains("Host: api.example.com"))
+        assertTrue("Non-sensitive JSON field should be preserved:\n$content", content.contains("\"Host\": \"safe.example.com\""))
+        assertTrue("Nested cause marker should be present:\n$content", content.contains("Caused by:"))
+        assertTrue("Suppressed marker should be present:\n$content", content.contains("Suppressed:"))
+
+        val debugLogContent = DebugLog.read()
+        for (secret in leakedSecrets) {
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+    }
+
+    @Test
+    fun writeFailureStillForwardsToPreviousHandlerAndLogsToDebugLog() {
+        val internalDir = tempFolder.newFolder("internal-write-fail")
+        // Place a regular file where the crash directory should be so crash file writes fail naturally.
+        val blockingFile = File(internalDir, "crash").apply { writeText("not-a-directory") }
+        assertTrue(blockingFile.isFile)
+
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        var forwardedThread: Thread? = null
+        var forwardedError: Throwable? = null
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            forwardedThread = t
+            forwardedError = e
+        }
+
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val thread = Thread("write-fail-worker")
+        val error = RuntimeException("boom Authorization: Bearer WRITE_FAIL_SECRET_123")
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(thread, error)
+
+        assertSame("Previous handler must still be invoked when crash file write fails", thread, forwardedThread)
+        assertSame(error, forwardedError)
+
+        val debugLogContent = DebugLog.read()
+        assertTrue("DebugLog should still record the crash entry", debugLogContent.contains("uncaught"))
+        assertFalse("DebugLog must still redact secrets on write failure", debugLogContent.contains("WRITE_FAIL_SECRET_123"))
+    }
+
+    @Test
+    fun stalledCrashWriteTimesOutAndForwardsToPreviousHandler() {
+        val internalDir = tempFolder.newFolder("internal-stall")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        val writeStarted = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        CrashLog.timeoutMsForTest = 100L
+        CrashLog.writeFileForTest = { _, _ ->
+            writeStarted.countDown()
+            releaseWrite.await(10, TimeUnit.SECONDS)
+        }
+
+        var forwardedThread: Thread? = null
+        var forwardedError: Throwable? = null
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            forwardedThread = t
+            forwardedError = e
+        }
+
+        CrashLog.install(ctx)
+        val thread = Thread("stall-worker")
+        val error = RuntimeException("slow-storage-crash")
+
+        try {
+            Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(thread, error)
+            assertTrue("Expected stalled writer to start", writeStarted.await(2, TimeUnit.SECONDS))
+            // Assert forwarding completed BEFORE releaseWrite is unblocked.
+            assertSame("Previous handler must be invoked after timeout even while write is stalled", thread, forwardedThread)
+            assertSame(error, forwardedError)
+        } finally {
+            releaseWrite.countDown()
+        }
     }
 }

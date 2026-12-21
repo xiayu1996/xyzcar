@@ -185,6 +185,12 @@ object DebugLog {
         return if (s.isEmpty() || s.any { it == ' ' || it == '"' }) "\"" + s.replace("\"", "'") + "\"" else s
     }
 
+    private val AUTH_HEADER = Regex(
+        "(?i)\\b(authorization)([\"']?[ \\t]*[=:][ \\t]*[\"']?)(?:(?:bearer|basic|digest|token)[ \\t]+)?[^\\s&,;\"'\\r\\n]+",
+    )
+    private val BEARER = Regex("(?i)\\b(bearer)([ \\t]+)[^\\s,;\"'\\r\\n]+")
+    private val COOKIE_QUOTED = Regex("(?i)\\b((?:set-)?cookie)\\b([\"']?[ \\t]*[=:][ \\t]*)([\"'])[^\"'\\r\\n]+\\3")
+    private val COOKIE_HEADER = Regex("(?i)\\b((?:set-)?cookie)\\b([ \\t]*[=:][ \\t]*)[^\\r\\n\"'|]+")
     private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
     private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
     private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
@@ -194,8 +200,12 @@ object DebugLog {
     private val VIN = Regex("\\b[A-HJ-NPR-Z0-9]{17}\\b")
     private val LONG_DIGITS = Regex("(?<![\\d.])\\d{14,20}(?![\\d.])")
 
-    /** 兜底脱敏：token、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
+    /** 兜底脱敏：token、Authorization/Bearer、Cookie、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
     fun redact(s: String): String = s
+        .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
+        .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" }
+        .replace(COOKIE_QUOTED) { it.groupValues[1] + it.groupValues[2] + it.groupValues[3] + "***" + it.groupValues[3] }
+        .replace(COOKIE_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(JWT, "<jwt>")
         .replace(PHONE, "<phone>")
