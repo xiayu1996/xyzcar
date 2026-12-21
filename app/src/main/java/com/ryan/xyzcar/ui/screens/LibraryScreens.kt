@@ -61,8 +61,6 @@ import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.SearchResult
-import com.ryan.xyzcar.data.isTodo
-import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.components.BigButton
@@ -357,7 +355,8 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("history:list", { it.eid }) { key -> vm.repo.history(key) }
     val st = vm.holder("history:state") { HistoryState() }
     val syncVersion by vm.player.syncVersion.collectAsState()
-    val liveProgress by vm.repo.progressFlow.collectAsState()
+    val historySnapshot = rememberEpisodeSnapshot(h.items)
+    val relevantProgress = rememberRelevantProgress(vm.repo.progressFlow, historySnapshot)
     LaunchedEffect(Unit) { h.ensureLoaded() }
     LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
@@ -369,11 +368,12 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         Chip("全部", selected = !st.listeningOnly) { st.listeningOnly = false }
         Chip("正在听", selected = st.listeningOnly) { st.listeningOnly = true }
     }
-    val itemsWithLive = h.items.map { it.withLiveProgress(liveProgress) }
-    val shown = if (st.listeningOnly) itemsWithLive.filter { it.progressSec > 0 && it.isTodo() } else itemsWithLive
-    LaunchedEffect(st.listeningOnly, shown.size, h.items.size, h.loading, h.end, h.error) {
-        if (st.listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < Repository.HISTORY_AUTO_FILL_CAP) {
-            val remaining = Repository.HISTORY_AUTO_FILL_CAP - h.items.size
+    val shown = remember(historySnapshot, st.listeningOnly, relevantProgress) {
+        projectHistoryItems(historySnapshot, st.listeningOnly, relevantProgress)
+    }
+    LaunchedEffect(st.listeningOnly, shown.size, historySnapshot.size, h.loading, h.end, h.error) {
+        if (st.listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && historySnapshot.size < Repository.HISTORY_AUTO_FILL_CAP) {
+            val remaining = Repository.HISTORY_AUTO_FILL_CAP - historySnapshot.size
             h.loadMoreBatch { key ->
                 vm.repo.historyBatch(key, maxPages = Repository.FILTER_WAVE_PAGES, maxItems = remaining)
             }
@@ -382,7 +382,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val showListeningEmpty = shouldShowHistoryListeningEmpty(
         listeningOnly = st.listeningOnly,
         loadedOnce = h.loadedOnce,
-        totalItems = h.items.size,
+        totalItems = historySnapshot.size,
         shownCount = shown.size,
         loading = h.loading,
         end = h.end,
@@ -391,7 +391,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     Swap(if (showListeningEmpty) 0 else 1, Modifier.fillMaxSize()) { phase ->
         if (phase == 0) {
             HistoryListeningEmptyBox(
-                loadedCount = h.items.size,
+                loadedCount = historySnapshot.size,
                 end = h.end,
                 onShowAll = { st.listeningOnly = false },
                 onLoadMore = { h.loadMore() },

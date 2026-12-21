@@ -1,0 +1,408 @@
+package com.ryan.xyzcar
+
+import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.KeyValue
+import com.ryan.xyzcar.data.PendingProgress
+import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.RepoLocalStore
+import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.ThemeColor
+import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.data.isTodo
+import com.ryan.xyzcar.data.withLiveProgress
+import com.ryan.xyzcar.ui.SubsFeedFilter
+import com.ryan.xyzcar.ui.screens.episodeProgressFlow
+import com.ryan.xyzcar.ui.screens.projectHistoryItems
+import com.ryan.xyzcar.ui.screens.projectPodcastEpisodes
+import com.ryan.xyzcar.ui.screens.projectRelevantProgress
+import com.ryan.xyzcar.ui.screens.projectSubscriptionsInbox
+import com.ryan.xyzcar.ui.screens.relevantProgressFlow
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProgressMapAndProjectionTest {
+
+    private class MemLocalStore(private val accounts: AccountStore) : RepoLocalStore {
+        private val queues = HashMap<String, List<PendingProgress>>()
+        override val pendingProgress: List<PendingProgress>
+            get() = synchronized(queues) { queues[accounts.activeId].orEmpty() }
+        override var recentSearches: List<String> = emptyList()
+        override var autoRejected: List<String> = emptyList()
+        override var autoFresh: Boolean = false
+        override var queue: List<Episode> = emptyList()
+        override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+            synchronized(queues) { queues[id] = change(queues[id].orEmpty()) }
+        }
+        override fun dropAccount(id: String) {
+            synchronized(queues) { queues.remove(id) }
+        }
+        override fun putCache(key: String, value: String) = Unit
+        override fun getCache(key: String): Pair<String, Long>? = null
+    }
+
+    private fun newRepo(baseUrl: String = "http://127.0.0.1:1"): Triple<Repository, AccountStore, MemLocalStore> {
+        val memKv = object : KeyValue {
+            private val map = HashMap<String, String>()
+            override fun get(key: String): String? = synchronized(map) { map[key] }
+            override fun put(vararg pairs: Pair<String, String?>) = synchronized(map) {
+                pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            }
+        }
+        val accounts = AccountStore(memKv).apply { save("tokA", "refA") }
+        val local = MemLocalStore(accounts)
+        val repo = Repository(XyzApi(accounts, base = baseUrl, webBase = baseUrl), local, accounts)
+        return Triple(repo, accounts, local)
+    }
+
+    private fun ep(
+        eid: String,
+        durationSec: Int = 1800,
+        progressSec: Int = 0,
+        finished: Boolean = false,
+        podcastTitle: String = "Podcast",
+    ) = Episode(
+        eid = eid,
+        pid = "p1",
+        title = "Episode $eid",
+        podcastTitle = podcastTitle,
+        durationSec = durationSec,
+        progressSec = progressSec,
+        finished = finished,
+    )
+
+    @Test
+    fun progressFlowCapsAt500EntriesWithLruEviction() {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+        assertEquals(500, cap)
+
+        // Populate 500 entries via publishProgress: e0 .. e499
+        val initialBatch = LinkedHashMap<String, Int>(cap)
+        for (i in 0 until cap) {
+            initialBatch["e$i"] = i + 10
+        }
+        repo.publishProgress(initialBatch)
+        assertEquals(cap, repo.progressFlow.value.size)
+
+        // Access e0 via recordLocalProgress (sub-threshold still touches LRU access order)
+        repo.recordLocalProgress("e0", 12, durationSec = 1800)
+        // Also touch e1 via publishProgress no-op
+        repo.publishProgress(mapOf("e1" to 11))
+
+        // Insert 20 new entries via recordLocalProgress and publishProgress
+        for (i in cap until cap + 10) {
+            repo.recordLocalProgress("e$i", 100, durationSec = 1800)
+            assertTrue("Size must never exceed $cap", repo.progressFlow.value.size <= cap)
+        }
+        val extraBatch = (cap + 10 until cap + 20).associate { "e$it" to 200 }
+        repo.publishProgress(extraBatch)
+
+        val snap = repo.progressFlow.value
+        assertEquals(cap, snap.size)
+        // e0 and e1 were recently accessed so they must survive LRU eviction
+        assertTrue("Recently accessed e0 should remain", "e0" in snap)
+        assertTrue("Recently accessed e1 should remain", "e1" in snap)
+        // e2..e21 were the eldest untouched entries and must be evicted
+        for (i in 2 until 22) {
+            assertFalse("Eldest entry e$i should be evicted", "e$i" in snap)
+        }
+        // Newest entries must be present
+        for (i in cap until cap + 20) {
+            assertTrue("New entry e$i should be present", "e$i" in snap)
+        }
+    }
+
+    @Test
+    fun recordLocalProgressGatesSubThresholdUpdatesAndEmitsImmediatelyOnFinish() {
+        val (repo, _, _) = newRepo()
+        assertEquals(15, Repository.PROGRESS_EMIT_DELTA_SEC)
+
+        // First write always emits
+        repo.recordLocalProgress("e1", 100, durationSec = 1800)
+        val snap1 = repo.progressFlow.value
+        assertEquals(Repository.EpisodeProgress(100, false), snap1["e1"])
+
+        // Sub-threshold ticks (+5s, +10s, +14s) must NOT allocate a new map or emit
+        repo.recordLocalProgress("e1", 105, durationSec = 1800)
+        assertSame(snap1, repo.progressFlow.value)
+        repo.recordLocalProgress("e1", 110, durationSec = 1800)
+        assertSame(snap1, repo.progressFlow.value)
+        repo.recordLocalProgress("e1", 114, durationSec = 1800)
+        assertSame(snap1, repo.progressFlow.value)
+
+        // Reaching delta >= 15s emits a new map
+        repo.recordLocalProgress("e1", 115, durationSec = 1800)
+        val snap2 = repo.progressFlow.value
+        assertNotSame(snap1, snap2)
+        assertEquals(Repository.EpisodeProgress(115, false), snap2["e1"])
+
+        // Flipping done to true via explicit finished=true emits immediately even with 0s delta
+        repo.recordLocalProgress("e1", 115, durationSec = 1800, finished = true)
+        val snap3 = repo.progressFlow.value
+        assertNotSame(snap2, snap3)
+        assertEquals(Repository.EpisodeProgress(115, true), snap3["e1"])
+
+        // Flipping done to true via duration cutoff emits immediately even with 5s delta
+        repo.recordLocalProgress("e2", 1765, durationSec = 1800)
+        val snap4 = repo.progressFlow.value
+        assertEquals(Repository.EpisodeProgress(1765, false), snap4["e2"])
+        repo.recordLocalProgress("e2", 1770, durationSec = 1800)
+        val snap5 = repo.progressFlow.value
+        assertNotSame(snap4, snap5)
+        assertEquals(Repository.EpisodeProgress(1770, true), snap5["e2"])
+
+        // Subsequent sub-threshold tick when already finished does not re-emit
+        repo.recordLocalProgress("e2", 1775, durationSec = 1800)
+        assertSame(snap5, repo.progressFlow.value)
+
+        // Restarting a finished episode (done flips true -> false) emits immediately
+        repo.recordLocalProgress("e2", 0, durationSec = 1800, finished = false)
+        val snap6 = repo.progressFlow.value
+        assertNotSame(snap5, snap6)
+        assertEquals(Repository.EpisodeProgress(0, false), snap6["e2"])
+    }
+
+    @Test
+    fun publishProgressSuppressesIdenticalUpdates() {
+        val (repo, _, _) = newRepo()
+        val eps = listOf(ep("e1", durationSec = 1000), ep("e2", durationSec = 1000))
+
+        repo.publishProgress(mapOf("e1" to 200, "e2" to 980), eps)
+        val snap1 = repo.progressFlow.value
+        assertEquals(Repository.EpisodeProgress(200, false), snap1["e1"])
+        assertEquals(Repository.EpisodeProgress(980, true), snap1["e2"])
+
+        // Identical values must not allocate or emit a new map
+        repo.publishProgress(mapOf("e1" to 200, "e2" to 980), eps)
+        assertSame(snap1, repo.progressFlow.value)
+
+        // Subset with identical values must also be a no-op
+        repo.publishProgress(mapOf("e1" to 200), eps)
+        assertSame(snap1, repo.progressFlow.value)
+
+        // Changing one entry emits a new map
+        repo.publishProgress(mapOf("e1" to 250, "e2" to 980), eps)
+        val snap2 = repo.progressFlow.value
+        assertNotSame(snap1, snap2)
+        assertEquals(Repository.EpisodeProgress(250, false), snap2["e1"])
+    }
+
+    @Test
+    fun accountLifecycleResetsClearBoundedProgressMap() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"data":{"uid":"u1","nickname":"User 1"}}"""),
+            )
+            server.start()
+            val base = server.url("").toString().trimEnd('/')
+            val (repo, accounts, _) = newRepo(base)
+
+            // 1. switchAccount clears both _progressFlow and underlying progressCache
+            repo.recordLocalProgress("eA", 300, durationSec = 1800)
+            assertEquals(1, repo.progressFlow.value.size)
+            repo.switchAccount(null)
+            assertTrue(repo.progressFlow.value.isEmpty())
+            repo.recordLocalProgress("eNew", 50, durationSec = 1800)
+            assertEquals(setOf("eNew"), repo.progressFlow.value.keys)
+
+            // 2. removeAccount clears map
+            val accId = accounts.accounts().first().id
+            repo.removeAccount(accId)
+            assertTrue(repo.progressFlow.value.isEmpty())
+
+            // 3. finishLogin clears map
+            accounts.save("tokB", "refB")
+            repo.recordLocalProgress("eBeforeLogin", 120, durationSec = 1800)
+            assertEquals(1, repo.progressFlow.value.size)
+            val err = repo.finishLogin()
+            assertNull(err)
+            assertTrue(repo.progressFlow.value.isEmpty())
+            repo.recordLocalProgress("eAfterLogin", 60, durationSec = 1800)
+            assertEquals(setOf("eAfterLogin"), repo.progressFlow.value.keys)
+
+            // 4. logout clears map
+            repo.logout()
+            assertTrue(repo.progressFlow.value.isEmpty())
+            repo.recordLocalProgress("ePostLogout", 30, durationSec = 1800)
+            assertEquals(setOf("ePostLogout"), repo.progressFlow.value.keys)
+        }
+    }
+
+    @Test
+    fun scopedProgressFlowSkipsEmissionsForUnrelatedEpisodes() = runBlocking {
+        val progressFlow = MutableStateFlow<Map<String, Repository.EpisodeProgress>>(emptyMap())
+        val items = (1..20).map { ep("e$it", durationSec = 1800) }
+        val eids = items.map { it.eid }.toSet()
+
+        val listEmissions = mutableListOf<Map<String, Repository.EpisodeProgress>>()
+        val epEmissions = mutableListOf<Repository.EpisodeProgress?>()
+
+        val job1 = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(progressFlow, eids).collect { listEmissions += it }
+        }
+        val job2 = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(progressFlow, "e5").collect { epEmissions += it }
+        }
+
+        // Initial emissions
+        assertEquals(1, listEmissions.size)
+        assertEquals(emptyMap<String, Repository.EpisodeProgress>(), listEmissions.last())
+        assertEquals(1, epEmissions.size)
+        assertNull(epEmissions.last())
+
+        // Update unrelated episodes repeatedly -> zero new emissions
+        for (tick in 1..20) {
+            progressFlow.value = progressFlow.value + ("unrelated" to Repository.EpisodeProgress(tick * 15, false))
+            yield()
+        }
+        assertEquals("Unrelated updates must not emit to list projection", 1, listEmissions.size)
+        assertEquals("Unrelated updates must not emit to episode screen", 1, epEmissions.size)
+
+        // Update e3 (in list, not e5) -> list emits once, e5 does not
+        progressFlow.value = progressFlow.value + ("e3" to Repository.EpisodeProgress(120, false))
+        yield()
+        assertEquals(2, listEmissions.size)
+        assertEquals(mapOf("e3" to Repository.EpisodeProgress(120, false)), listEmissions.last())
+        assertEquals(1, epEmissions.size)
+
+        // Update e5 -> both emit
+        progressFlow.value = progressFlow.value + ("e5" to Repository.EpisodeProgress(600, false))
+        yield()
+        assertEquals(3, listEmissions.size)
+        assertEquals(2, epEmissions.size)
+        assertEquals(Repository.EpisodeProgress(600, false), epEmissions.last())
+
+        job1.cancel()
+        job2.cancel()
+    }
+
+    @Test
+    fun projectionHelpersPreserveSemanticsAndSkipUnrelatedRebuilds() {
+        val items = listOf(
+            ep("e1", durationSec = 1000, progressSec = 0),
+            ep("e2", durationSec = 1000, progressSec = 100),
+            ep("e3", durationSec = 1000, progressSec = 990, finished = true),
+        )
+        val eids = items.map { it.eid }.toSet()
+
+        // No matching progress returns emptyMap singleton
+        val relEmpty = projectRelevantProgress(
+            mapOf("other" to Repository.EpisodeProgress(500, false)),
+            eids,
+        )
+        assertSame(emptyMap<String, Repository.EpisodeProgress>(), relEmpty)
+
+        // Subscriptions Todo filter hides finished episodes once progress crosses completion
+        val subsBefore = projectSubscriptionsInbox(items, SubsFeedFilter.Todo, relEmpty)
+        assertEquals(listOf("e1", "e2"), subsBefore.map { it.eid })
+
+        val relFinishE2 = projectRelevantProgress(
+            mapOf(
+                "other" to Repository.EpisodeProgress(500, false),
+                "e2" to Repository.EpisodeProgress(975, true),
+            ),
+            eids,
+        )
+        val subsAfter = projectSubscriptionsInbox(items, SubsFeedFilter.Todo, relFinishE2)
+        assertEquals(listOf("e1"), subsAfter.map { it.eid })
+
+        // History listeningOnly keeps only progressSec > 0 && isTodo()
+        val relStartE1 = projectRelevantProgress(
+            mapOf("e1" to Repository.EpisodeProgress(60, false)),
+            eids,
+        )
+        val histListening = projectHistoryItems(items, listeningOnly = true, relStartE1)
+        assertEquals(listOf("e1", "e2"), histListening.map { it.eid })
+        assertEquals(60, histListening.first().progressSec)
+
+        // Podcast projection fills missing podcast metadata and overlays live progress
+        val rawPodcastEps = listOf(ep("e1", durationSec = 1000, podcastTitle = ""))
+        val pod = Podcast("p1", "My Show", coverUrl = "https://img/cover.png", color = ThemeColor("#112233"))
+        val podProjected = projectPodcastEpisodes(rawPodcastEps, relStartE1, pod)
+        assertEquals("My Show", podProjected.single().podcastTitle)
+        assertEquals("https://img/cover.png", podProjected.single().coverUrl)
+        assertEquals(60, podProjected.single().progressSec)
+    }
+
+    @Test
+    fun benchmarkRecordLocalProgressAndListProjectionOver200Ticks() {
+        val listSize = 100
+        val ticks = 200
+        val items = (0 until listSize).map { ep("list-$it", durationSec = 3600, progressSec = if (it % 2 == 0) 100 else 0) }
+        val eids = items.map { it.eid }.toSet()
+
+        // --- Baseline (before): unbounded map copy every 5s tick + unmemoized list projection every tick ---
+        var baselineMap = (0 until 600).associate { "hist-$it" to Repository.EpisodeProgress(it * 5, false) }
+        var baselineMapCopies = 0
+        var baselineListProjections = 0
+        val baselineStart = System.nanoTime()
+        for (tick in 1..ticks) {
+            val sec = tick * 5
+            val prev = baselineMap["playing-unrelated"]
+            if (prev == null || kotlin.math.abs(prev.progressSec - sec) >= 5) {
+                baselineMap = baselineMap + ("playing-unrelated" to Repository.EpisodeProgress(sec, false))
+                baselineMapCopies++
+            }
+            val projected = items.map { it.withLiveProgress(baselineMap) }.filter { it.isTodo() }
+            if (projected.isNotEmpty()) baselineListProjections++
+        }
+        val baselineNs = System.nanoTime() - baselineStart
+
+        // --- Optimized (after): bounded LRU + 15s threshold + scoped relevantProgress memoization ---
+        val (repo, _, _) = newRepo()
+        repo.publishProgress((0 until 600).associate { "hist-$it" to it * 5 })
+        var afterMapCopies = 0
+        var afterListProjections = 0
+        var lastFlowRef = repo.progressFlow.value
+        var lastRelevant = projectRelevantProgress(lastFlowRef, eids)
+        var memoizedList = projectSubscriptionsInbox(items, SubsFeedFilter.Todo, lastRelevant)
+        val afterStart = System.nanoTime()
+        for (tick in 1..ticks) {
+            val sec = tick * 5
+            repo.recordLocalProgress("playing-unrelated", sec, durationSec = 3600)
+            val curRef = repo.progressFlow.value
+            if (curRef !== lastFlowRef) {
+                lastFlowRef = curRef
+                afterMapCopies++
+                val nextRelevant = projectRelevantProgress(curRef, eids)
+                if (nextRelevant != lastRelevant) {
+                    lastRelevant = nextRelevant
+                    memoizedList = projectSubscriptionsInbox(items, SubsFeedFilter.Todo, nextRelevant)
+                    afterListProjections++
+                }
+            }
+        }
+        val afterNs = System.nanoTime() - afterStart
+
+        println(
+            "BENCHMARK (100 items x 200 ticks, unrelated playing): " +
+                "baseline[mapCopies=$baselineMapCopies, listProjections=$baselineListProjections, mapSize=${baselineMap.size}, timeUs=${baselineNs / 1000}] vs " +
+                "after[mapCopies=$afterMapCopies, listProjections=$afterListProjections, mapSize=${repo.progressFlow.value.size}, timeUs=${afterNs / 1000}]"
+        )
+
+        assertEquals(200, baselineMapCopies)
+        assertEquals(200, baselineListProjections)
+        assertEquals(601, baselineMap.size)
+        // 15s threshold cuts 5s-tick emissions by ~3x (1 initial + 66 subsequent = 67)
+        assertEquals(67, afterMapCopies)
+        // Unrelated playing episode triggers ZERO list projections
+        assertEquals(0, afterListProjections)
+        assertEquals(Repository.MAX_PROGRESS_ENTRIES, repo.progressFlow.value.size)
+        assertEquals(listSize, memoizedList.size)
+    }
+}

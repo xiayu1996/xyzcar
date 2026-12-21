@@ -57,8 +57,11 @@ import kotlinx.coroutines.flow.StateFlow
 fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
     val h = vm.loadHolder("ep:${initial.eid}") { _ -> vm.repo.episode(initial.eid) }
     LaunchedEffect(initial.eid) { h.ensureLoaded() }
-    val liveProgress by vm.repo.progressFlow.collectAsState()
-    val ep = (h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial).withLiveProgress(liveProgress)
+    val episodeProgress = rememberEpisodeProgress(vm.repo.progressFlow, initial.eid)
+    val ep = remember(h.data, initial, episodeProgress) {
+        val base = h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial
+        episodeProgress?.let { base.withLiveProgress(mapOf(base.eid to it)) } ?: base
+    }
     val actions = EpisodeActions(vm)
 
     Accented(ep.color) {

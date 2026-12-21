@@ -44,26 +44,40 @@ class Repository(
 
     /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
     data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
+    /** accessOrder = true：按访问顺序淘汰，避免长会话无限增长 */
+    private val progressCache = object : LinkedHashMap<String, EpisodeProgress>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EpisodeProgress>?) = size > MAX_PROGRESS_ENTRIES
+    }
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
     fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
-        val cur = _progressFlow.value
-        val prev = cur[eid]
-        if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
-        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done))
+        synchronized(progressCache) {
+            val prev = progressCache[eid]
+            if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < PROGRESS_EMIT_DELTA_SEC) return
+            progressCache[eid] = EpisodeProgress(progressSec, done)
+            _progressFlow.value = LinkedHashMap(progressCache)
+        }
     }
 
-    private fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
+    internal fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
         if (entries.isEmpty()) return
-        val byEid = eps.associateBy { it.eid }
-        val next = _progressFlow.value.toMutableMap()
-        entries.forEach { (eid, sec) ->
-            next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+        val byEid = if (eps.isEmpty()) emptyMap() else eps.associateBy { it.eid }
+        synchronized(progressCache) {
+            var changed = false
+            entries.forEach { (eid, sec) ->
+                val next = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+                if (progressCache[eid] != next) {
+                    progressCache[eid] = next
+                    changed = true
+                }
+            }
+            if (changed) {
+                _progressFlow.value = LinkedHashMap(progressCache)
+            }
         }
-        _progressFlow.value = next
     }
 
     /** 远端发现其他端有更新记录时重置顶置去重标记，保证本端下次继续播旧集也能重新顶置到历史首位 */
@@ -139,7 +153,10 @@ class Repository(
 
     private fun resetAccountCaches(profile: User? = null) {
         synchronized(memCache) { clearMemCacheLocked() }
-        _progressFlow.value = emptyMap()
+        synchronized(progressCache) {
+            progressCache.clear()
+            _progressFlow.value = emptyMap()
+        }
         profileCache = profile
     }
 
@@ -862,6 +879,8 @@ class Repository(
         const val CACHE_MS = 5 * 60 * 1000L
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
+        const val MAX_PROGRESS_ENTRIES = 500
+        const val PROGRESS_EMIT_DELTA_SEC = 15
         const val PROGRESS_CHUNK_SIZE = 50
         const val PROGRESS_MAX_CONCURRENCY = 4
         const val FILTER_WAVE_PAGES = 3
