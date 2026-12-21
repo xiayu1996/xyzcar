@@ -7,6 +7,8 @@ import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.RepoLocalStore
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.ApiException
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.PagedHolder
 import kotlinx.coroutines.CancellationException
@@ -643,6 +645,183 @@ class ProgressBatchHydrationTest {
                 runCatching { job.await() }.exceptionOrNull()
             }
             assertTrue("expected AccountSwitchedException, got $err", err is AccountSwitchedException)
+        } finally {
+            switchServer.shutdown()
+        }
+    }
+
+    @Test
+    fun midBatchAccountSwitchThrowsAccountSwitchedAndStopsSubsequentPages() = runBlocking {
+        val page1Arrived = CountDownLatch(1)
+        val releasePage1 = CountDownLatch(1)
+        val inboxHits = AtomicInteger()
+        val progressHits = AtomicInteger()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/inbox/list" -> {
+                    val n = inboxHits.incrementAndGet()
+                    if (n == 1) {
+                        page1Arrived.countDown()
+                        releasePage1.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody(inboxPageJson(listOf("a1", "a2"), "k2"))
+                    } else {
+                        MockResponse().setBody(inboxPageJson(listOf("b1", "b2"), null))
+                    }
+                }
+                "/v1/playback-progress/list" -> {
+                    progressHits.incrementAndGet()
+                    val eids = parseRequestedEids(request.body.readUtf8())
+                    MockResponse().setBody(progressListJson(eids, { 120 }))
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val (repo, accounts) = newRepo(server)
+            val accA = accounts.activeId!!
+            accounts.activate(null)
+            accounts.save("tokB", "refB")
+            val accB = accounts.activeId!!
+            accounts.activate(accA)
+
+            val err = supervisorScope {
+                val job = async(Dispatchers.IO) {
+                    repo.inboxBatch(key = JsonPrimitive("k1"), maxPages = 3, maxItems = 60, force = true)
+                }
+                assertTrue("page 1 should reach server", page1Arrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(accB)
+                releasePage1.countDown()
+                runCatching { job.await() }.exceptionOrNull()
+            }
+            assertTrue("expected AccountSwitchedException, got $err", err is AccountSwitchedException)
+            assertEquals("must not fetch page 2 after account switch", 1, inboxHits.get())
+            assertEquals("must not hydrate progress after account switch", 0, progressHits.get())
+            assertTrue("Account B progressFlow must remain untouched", repo.progressFlow.value.isEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun withProgressPreservesSuccessfulChunksOnPartialFailureWhileSyncFailsFast() = runBlocking {
+        // 1. List hydration (withProgress) preserves chunks 1 & 3 when chunk 2 fails with HTTP 500
+        val listServer = MockWebServer()
+        listServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/playback-progress/list") return MockResponse().setResponseCode(404)
+                val eids = parseRequestedEids(request.body.readUtf8())
+                if ("e51" in eids) return MockResponse().setResponseCode(500).setBody("{}")
+                return MockResponse().setBody(progressListJson(eids, { eid -> eid.removePrefix("e").toInt() * 10 }))
+            }
+        }
+        listServer.start()
+        try {
+            val (repo) = newRepo(listServer)
+            val eps = (1..150).map { i -> Episode("e$i", "p1", "Ep $i", durationSec = 3600) }
+            val hydrated = repo.withProgress(eps)
+
+            assertEquals(150, hydrated.size)
+            for (i in 1..50) {
+                assertEquals(i * 10, hydrated[i - 1].progressSec)
+                assertEquals(i * 10, repo.progressFlow.value["e$i"]?.progressSec)
+            }
+            for (i in 51..100) {
+                assertEquals(0, hydrated[i - 1].progressSec)
+                assertNull(repo.progressFlow.value["e$i"])
+            }
+            for (i in 101..150) {
+                assertEquals(i * 10, hydrated[i - 1].progressSec)
+                assertEquals(i * 10, repo.progressFlow.value["e$i"]?.progressSec)
+            }
+        } finally {
+            listServer.shutdown()
+        }
+
+        // 2. Sync path (remoteSyncSnapshot) keeps strict fail-fast behavior on any chunk error
+        val syncServer = MockWebServer()
+        syncServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode-played/list-history" -> MockResponse().setBody(historyPageJson(emptyList(), null))
+                "/v1/playback-progress/list" -> {
+                    val eids = parseRequestedEids(request.body.readUtf8())
+                    if ("p51" in eids) MockResponse().setResponseCode(400).setBody("""{"toast":"bad request"}""")
+                    else MockResponse().setBody(progressListJson(eids, { 100 }))
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        syncServer.start()
+        try {
+            val (repo, accounts, local) = newRepo(syncServer)
+            val acc = accounts.activeId!!
+            local.updatePending(acc) {
+                (1..150).map { i ->
+                    PendingProgress("p$i", "pod1", 10, "2026-12-17T07:00:00.000Z", id = "id-$i")
+                }
+            }
+            val err = runCatching { repo.remoteSyncSnapshot(currentEid = null, account = acc) }.exceptionOrNull()
+            assertTrue("expected ApiException on sync chunk failure, got $err", err is ApiException)
+        } finally {
+            syncServer.shutdown()
+        }
+    }
+
+    @Test
+    fun withProgressRethrowsAuthExpiredAndAccountSwitched() = runBlocking {
+        // 1. AuthExpiredException is rethrown instead of degraded to emptyMap()
+        val authServer = MockWebServer()
+        authServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> MockResponse().setResponseCode(401).setBody("{}")
+                "/app_auth_tokens.refresh" -> MockResponse().setResponseCode(401).setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        authServer.start()
+        try {
+            val (repo) = newRepo(authServer)
+            val eps = (1..100).map { i -> Episode("e$i", "p1", "Ep $i", durationSec = 3600) }
+            val err = runCatching { repo.withProgress(eps) }.exceptionOrNull()
+            assertTrue("expected AuthExpiredException, got $err", err is AuthExpiredException)
+        } finally {
+            authServer.shutdown()
+        }
+
+        // 2. AccountSwitchedException is rethrown instead of degraded to emptyMap()
+        val arrived = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val switchServer = MockWebServer()
+        switchServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/playback-progress/list") return MockResponse().setResponseCode(404)
+                val eids = parseRequestedEids(request.body.readUtf8())
+                arrived.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse().setBody(progressListJson(eids, { 240 }))
+            }
+        }
+        switchServer.start()
+        try {
+            val (repo, accounts) = newRepo(switchServer)
+            val accA = accounts.activeId!!
+            accounts.activate(null)
+            accounts.save("tokB", "refB")
+            val accB = accounts.activeId!!
+            accounts.activate(accA)
+
+            val eps = (1..100).map { i -> Episode("e$i", "p1", "Ep $i", durationSec = 3600) }
+            val err = supervisorScope {
+                val job = async(Dispatchers.IO) { repo.withProgress(eps) }
+                assertTrue("both chunks should reach server", arrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(accB)
+                release.countDown()
+                runCatching { job.await() }.exceptionOrNull()
+            }
+            assertTrue("expected AccountSwitchedException, got $err", err is AccountSwitchedException)
+            assertTrue("Account B progressFlow must remain empty", repo.progressFlow.value.isEmpty())
         } finally {
             switchServer.shutdown()
         }

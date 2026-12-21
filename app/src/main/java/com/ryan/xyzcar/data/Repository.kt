@@ -171,8 +171,10 @@ class Repository(
 
     suspend fun episodes(pid: String, key: JsonElement?): Page<Episode> {
         if (demo) return Page(DemoData.podcastEpisodes[pid] ?: DemoData.allEpisodes().filter { it.pid == pid }.ifEmpty { DemoData.episodes }, null)
+        val account = tokens.activeId
         val page = if (key == null) cached("eps:$pid", false) { api.episodes(pid, null) } else api.episodes(pid, key)
-        return Page(withProgress(page.items), page.loadMoreKey)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        return Page(withProgress(page.items, account), page.loadMoreKey)
     }
 
     private suspend fun <V> fetchProgressChunksParallel(
@@ -197,17 +199,22 @@ class Repository(
         return merged
     }
 
-    suspend fun withProgress(eps: List<Episode>): List<Episode> {
-        if (eps.isEmpty()) return eps
-        val account = tokens.activeId
-        val map = runCatching {
-            fetchProgressChunksParallel(eps.map { it.eid }.distinct()) { chunk -> api.progress(chunk) }
+    suspend fun withProgress(eps: List<Episode>, account: String? = tokens.activeId): List<Episode> {
+        if (eps.isEmpty()) {
+            if (tokens.activeId != account) throw AccountSwitchedException()
+            return eps
         }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrDefault(emptyMap())
-        if (tokens.activeId == account) {
-            publishProgress(map, eps)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        val map = fetchProgressChunksParallel(eps.map { it.eid }.distinct()) { chunk ->
+            if (tokens.activeId != account) throw AccountSwitchedException()
+            catchNonCancel {
+                val res = api.progress(chunk)
+                if (tokens.activeId != account) throw AccountSwitchedException()
+                res
+            }.getOrDefault(emptyMap())
         }
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        publishProgress(map, eps)
         return eps.map { e -> map[e.eid]?.let { e.copy(progressSec = it) } ?: e }
     }
 
@@ -502,12 +509,15 @@ class Repository(
         fetchPage: suspend (JsonElement?) -> Page<Episode>,
     ): Page<Episode> {
         if (maxPages <= 0 || maxItems <= 0) return Page(emptyList(), startKey)
+        val account = tokens.activeId
         val collected = ArrayList<Episode>()
         val seen = HashSet<String>()
         var key = startKey
         var pagesFetched = 0
         while (pagesFetched < maxPages && collected.size < maxItems) {
+            if (tokens.activeId != account) throw AccountSwitchedException()
             val page = fetchPage(key)
+            if (tokens.activeId != account) throw AccountSwitchedException()
             pagesFetched++
             if (page.items.isEmpty()) {
                 key = null
@@ -517,14 +527,19 @@ class Repository(
             key = page.loadMoreKey
             if (key == null) break
         }
-        return Page(withProgress(collected), key)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        val hydrated = withProgress(collected, account)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        return Page(hydrated, key)
     }
 
     /** 合并服务端进度，用来区分未听 / 在听 / 已听完 */
     suspend fun inbox(key: JsonElement?, force: Boolean = false): Page<Episode> {
         if (demo) return Page(DemoData.allEpisodes().take(12), null)
+        val account = tokens.activeId
         val page = if (key == null) cached("inbox", force) { api.inbox(null) } else api.inbox(key)
-        return Page(withProgress(page.items), page.loadMoreKey)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        return Page(withProgress(page.items, account), page.loadMoreKey)
     }
 
     /** 筛选自动补页用：先连续拉取多页原始订阅更新，再一次并发补齐全部进度 */
@@ -553,8 +568,10 @@ class Repository(
 
     suspend fun history(key: JsonElement?, force: Boolean = true): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
+        val account = tokens.activeId
         val page = if (key == null) cached("history", force) { api.history(null) } else api.history(key)
-        return Page(withProgress(page.items), page.loadMoreKey)
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        return Page(withProgress(page.items, account), page.loadMoreKey)
     }
 
     /** 筛选自动补页用：先连续拉取多页原始收听历史，再一次并发补齐全部进度 */
