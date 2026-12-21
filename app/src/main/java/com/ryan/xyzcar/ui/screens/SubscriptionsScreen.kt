@@ -272,10 +272,10 @@ internal fun shouldShowSubsTodoEmpty(
 @Composable
 fun SubscriptionsScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Subscriptions:state") { SubsState() }
-    val inbox = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
+    val inbox = vm.pagedHolder<Episode>(AppViewModel.SUBS_INBOX_HOLDER_KEY, { it.eid }) { key ->
         vm.repo.inbox(key, st.forceInbox).also { st.forceInbox = false }
     }
-    val shows = vm.pagedHolder<Podcast>("tab:Subscriptions:shows", { it.pid }) { key ->
+    val shows = vm.pagedHolder<Podcast>(AppViewModel.SUBS_SHOWS_HOLDER_KEY, { it.pid }) { key ->
         if (key == null) {
             val first = vm.repo.subscriptionsFirstPage(st.forceShows)
             st.forceShows = false
