@@ -38,60 +38,57 @@ class Updater(
     /** 各源上次的 ETag 和内容，用于 If-None-Match / 304 */
     private val metaDir = File(dir, "meta")
 
-    /**
-     * 拉取发行版列表，汇总从 [currentVersion] 到最新版之间跨越的所有版本中文更新说明；
-     * 若列表接口不可用则自动回退到单版 /latest 接口。
-     */
-    fun check(currentVersion: String): Release {
+    private fun <T> trySources(block: (Source) -> T): T {
         val errors = mutableListOf<String>()
         for (s in sources) {
             try {
-                val list = runCatching { parseReleases(getCached(s.name + "_list", s.releasesApi)) }.getOrNull().orEmpty()
-                if (list.isNotEmpty()) {
-                    val sorted = list.sortedWith { a, b -> compareVersions(b.version, a.version) }
-                    val top = sorted.first()
-                    val newer = sorted.filter { isNewer(it.version, currentVersion) }
-                    val sections = newer.mapNotNull { r ->
-                        r.notes.takeIf { it.isNotBlank() }?.let { VersionNotes(r.tag, it) }
-                    }
-                    return top.copy(changelog = sections)
-                }
-                val single = parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
-                val sections = if (isNewer(single.version, currentVersion) && single.notes.isNotBlank()) {
-                    listOf(VersionNotes(single.tag, single.notes))
-                } else emptyList()
-                return single.copy(changelog = sections)
+                return block(s)
             } catch (e: Exception) {
                 errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
             }
         }
         throw IOException(errors.joinToString("；"))
     }
+    /**
+     * 拉取发行版列表，汇总从 [currentVersion] 到最新版之间跨越的所有版本中文更新说明；
+     * 若列表接口不可用则自动回退到单版 /latest 接口。
+     */
+    fun check(currentVersion: String): Release = trySources { s ->
+        val list = runCatching { parseReleases(getCached(s.name + "_list", s.releasesApi)) }.getOrNull().orEmpty()
+        if (list.isNotEmpty()) {
+            val sorted = list.sortedWith { a, b -> compareVersions(b.version, a.version) }
+            val top = sorted.first()
+            val newer = sorted.filter { isNewer(it.version, currentVersion) }
+            val sections = newer.mapNotNull { r ->
+                r.notes.takeIf { it.isNotBlank() }?.let { VersionNotes(r.tag, it) }
+            }
+            return@trySources top.copy(changelog = sections)
+        }
+        val single = parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
+        val sections = if (isNewer(single.version, currentVersion) && single.notes.isNotBlank()) {
+            listOf(VersionNotes(single.tag, single.notes))
+        } else emptyList()
+        single.copy(changelog = sections)
+    }
 
     fun download(r: Release, onProgress: (Float) -> Unit): File {
         dir.mkdirs()
         val out = File(dir, r.apkName)
         dir.listFiles()?.filter { it.isFile && it.name != out.name }?.forEach { it.delete() }
-        val errors = mutableListOf<String>()
-        for (s in sources) {
-            try {
-                val url = "${s.downloadBase}/${r.tag}/${r.apkName}"
-                val expected = parseSha(get("$url.sha256")) ?: throw IOException("校验文件格式不对")
-                if (out.exists() && sha256(out) == expected) return out.also { onProgress(1f) }
-                val part = File(dir, r.apkName + ".part")
-                val actual = fetchTo(url, part, onProgress)
-                if (actual != expected) {
-                    part.delete()
-                    throw IOException("文件校验不一致")
-                }
-                out.delete()
-                if (!part.renameTo(out)) throw IOException("保存失败")
-                return out
-            } catch (e: Exception) {
-                errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
+        return trySources { s ->
+            val url = "${s.downloadBase}/${r.tag}/${r.apkName}"
+            val expected = parseSha(get("$url.sha256")) ?: throw IOException("校验文件格式不对")
+            if (out.exists() && sha256(out) == expected) return@trySources out.also { onProgress(1f) }
+            val part = File(dir, r.apkName + ".part")
+            val actual = fetchTo(url, part, onProgress)
+            if (actual != expected) {
+                part.delete()
+                throw IOException("文件校验不一致")
             }
+            out.delete()
+            if (!part.renameTo(out)) throw IOException("保存失败")
+            out
         }
-        throw IOException(errors.joinToString("；"))
     }
 
     private fun getCached(cacheName: String, url: String): String {

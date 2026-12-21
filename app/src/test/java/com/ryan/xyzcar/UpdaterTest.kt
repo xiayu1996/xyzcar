@@ -175,4 +175,37 @@ class UpdaterTest {
         assertTrue(r.changelog[0].notes.contains("多端播放进度与正在听无缝同步"))
         assertTrue("历史英文发布自动转中文摘要", r.changelog[1].notes.contains("Android 7.0+"))
     }
+
+    @Test fun checkFallsBackToSecondSource() {
+        serve(gitee, latest = 503)
+        serve(github)
+        val r = updater().check("0.0.2")
+        assertEquals("v0.0.3", r.tag)
+        assertEquals(listOf("v0.0.3"), r.changelog.map { it.tag })
+        assertEquals("• 新增：add update", r.changelog[0].notes)
+    }
+
+    @Test fun checkFailsWithBothReasons() {
+        serve(gitee, latest = 503)
+        serve(github, latest = 404)
+        try {
+            updater().check("0.0.2"); fail()
+        } catch (e: IOException) {
+            assertEquals("Gitee：HTTP 503；GitHub：HTTP 404", e.message)
+        }
+    }
+
+    @Test fun emptySourcesThrowsEmptyIOException() {
+        val u = Updater(OkHttpClient(), dir, emptyList())
+        try {
+            u.check("0.0.2"); fail()
+        } catch (e: IOException) {
+            assertEquals("", e.message)
+        }
+        try {
+            u.download(Updater.Release("v0.0.3", "")) {}; fail()
+        } catch (e: IOException) {
+            assertEquals("", e.message)
+        }
+    }
 }
