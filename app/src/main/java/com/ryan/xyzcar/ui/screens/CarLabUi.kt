@@ -65,7 +65,9 @@ import com.ryan.xyzcar.data.PublicFiles
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,10 +108,8 @@ internal data class CarLabMusicRoleState(
 internal fun applyMusicRoleResult(
     prev: CarLabMusicRoleState,
     result: BydBridge.MusicRoleResult,
-    persistRole: (Boolean) -> Unit,
 ): CarLabMusicRoleState {
     if (result.confirmed) {
-        persistRole(result.isSelf)
         return prev.copy(
             busy = false,
             currentPkg = result.currentPkg,
@@ -126,21 +126,50 @@ internal fun applyMusicRoleResult(
     )
 }
 
+/**
+ * 将 BYD 系统写入与确认后的 [persistRole] 绑定在进程级 [ioScope] 事务中执行，
+ * 即使调用方 Compose 作用域因折叠或离开页面被取消，也不会出现系统开关与本地偏好分叉。
+ */
+internal suspend fun executeMusicRoleChange(
+    prevState: CarLabMusicRoleState,
+    ioScope: CoroutineScope,
+    execute: () -> BydBridge.MusicRoleResult,
+    persistRole: (Boolean) -> Unit,
+    onErrorLog: (Throwable) -> Unit = {},
+    onResultLog: (BydBridge.MusicRoleResult) -> Unit = {},
+): BydBridge.MusicRoleResult = ioScope.async {
+    runCatching { execute() }.getOrElse {
+        onErrorLog(it)
+        BydBridge.MusicRoleResult(
+            confirmed = false,
+            isSelf = prevState.isSelf,
+            currentPkg = prevState.currentPkg,
+            currentLabel = prevState.currentLabel,
+            message = "操作失败，请稍后重试",
+            logReason = "exception:${it.javaClass.simpleName}",
+        )
+    }.also { res ->
+        if (res.confirmed) persistRole(res.isSelf)
+        onResultLog(res)
+    }
+}.await()
+
 /** 临时测试用，默认关闭 */
 @Composable
 internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance.local) {
     val ctx = LocalContext.current
+    val appCtx = remember(ctx) { ctx.applicationContext }
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf(CarLabMusicRoleState()) }
 
     LaunchedEffect(Unit) {
-        val pkg = withContext(Dispatchers.IO) { BydBridge.readSwitch(ctx, BydBridge.MUSIC_SWITCH) }
-        val label = pkg?.let { withContext(Dispatchers.IO) { BydBridge.resolveAppLabel(ctx, it) } }
+        val pkg = withContext(Dispatchers.IO) { BydBridge.readSwitch(appCtx, BydBridge.MUSIC_SWITCH) }
+        val label = pkg?.let { withContext(Dispatchers.IO) { BydBridge.resolveAppLabel(appCtx, it) } }
         state = state.copy(
             loading = false,
             currentPkg = pkg,
             currentLabel = label,
-            isSelf = pkg == ctx.packageName,
+            isSelf = pkg == appCtx.packageName,
         )
     }
 
@@ -149,23 +178,21 @@ internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance
         onAction = {
             if (state.loading || state.busy) return@CarLabMusicRoleCard
             val restoring = state.isSelf
+            val prevState = state
             state = state.copy(busy = true)
             scope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (restoring) BydBridge.restoreMusicRole(ctx, store)
-                        else BydBridge.takeMusicRole(ctx, store)
-                    }.getOrElse {
+                val res = executeMusicRoleChange(
+                    prevState = prevState,
+                    ioScope = App.instance.ioScope,
+                    execute = {
+                        if (restoring) BydBridge.restoreMusicRole(appCtx, store)
+                        else BydBridge.takeMusicRole(appCtx, store)
+                    },
+                    persistRole = { store.labMusicRole = it },
+                    onErrorLog = {
                         DebugLog.kv("lab", "music_role_error", "action" to if (restoring) "restore" else "take", "error" to it.javaClass.simpleName)
-                        BydBridge.MusicRoleResult(
-                            confirmed = false,
-                            isSelf = state.isSelf,
-                            currentPkg = state.currentPkg,
-                            currentLabel = state.currentLabel,
-                            message = "操作失败，请稍后重试",
-                            logReason = "exception:${it.javaClass.simpleName}",
-                        )
-                    }.also {
+                    },
+                    onResultLog = {
                         DebugLog.kv(
                             "lab", "music_role",
                             "action" to if (restoring) "restore" else "take",
@@ -173,9 +200,9 @@ internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance
                             "pkg" to it.currentPkg,
                             "reason" to it.logReason,
                         )
-                    }
-                }
-                state = applyMusicRoleResult(state, res) { store.labMusicRole = it }
+                    },
+                )
+                state = applyMusicRoleResult(state, res)
             }
         },
     )

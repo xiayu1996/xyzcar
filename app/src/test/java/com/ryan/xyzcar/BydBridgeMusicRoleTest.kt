@@ -3,6 +3,16 @@ package com.ryan.xyzcar
 import com.ryan.xyzcar.data.BydBridge
 import com.ryan.xyzcar.ui.screens.CarLabMusicRoleState
 import com.ryan.xyzcar.ui.screens.applyMusicRoleResult
+import com.ryan.xyzcar.ui.screens.executeMusicRoleChange
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -152,46 +162,137 @@ class BydBridgeMusicRoleTest {
         assertFalse(res.message.contains("com."))
     }
 
-    @Test fun applyMusicRoleResultPersistsOnlyWhenConfirmed() {
-        val initial = CarLabMusicRoleState(
-            loading = false,
-            busy = true,
-            currentPkg = mediaCenterPkg,
-            currentLabel = "媒体中心",
-            isSelf = false,
-        )
-        var persisted: Boolean? = null
+    @Test fun executeMusicRoleChangePersistsOnlyWhenConfirmedAndUpdatesUiState() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val initial = CarLabMusicRoleState(
+                loading = false,
+                busy = true,
+                currentPkg = mediaCenterPkg,
+                currentLabel = "媒体中心",
+                isSelf = false,
+            )
+            var persisted: Boolean? = null
 
-        val failed = BydBridge.MusicRoleResult(
-            confirmed = false,
-            isSelf = false,
-            currentPkg = mediaCenterPkg,
-            currentLabel = "媒体中心",
-            message = "设置失败（系统未接受写入）",
-            logReason = "write_failed",
-        )
-        val afterFail = applyMusicRoleResult(initial, failed) { persisted = it }
-        assertNull("store.labMusicRole must not be modified on failure", persisted)
-        assertFalse(afterFail.busy)
-        assertFalse(afterFail.isSelf)
-        assertEquals("媒体中心", afterFail.currentLabel)
-        assertTrue(afterFail.isError)
-        assertEquals("设置失败（系统未接受写入）", afterFail.feedback)
+            val failed = BydBridge.MusicRoleResult(
+                confirmed = false,
+                isSelf = false,
+                currentPkg = mediaCenterPkg,
+                currentLabel = "媒体中心",
+                message = "设置失败（系统未接受写入）",
+                logReason = "write_failed",
+            )
+            val failRes = executeMusicRoleChange(
+                prevState = initial,
+                ioScope = ioScope,
+                execute = { failed },
+                persistRole = { persisted = it },
+            )
+            val afterFail = applyMusicRoleResult(initial, failRes)
+            assertNull("store.labMusicRole must not be modified on failure", persisted)
+            assertFalse(afterFail.busy)
+            assertFalse(afterFail.isSelf)
+            assertEquals("媒体中心", afterFail.currentLabel)
+            assertTrue(afterFail.isError)
+            assertEquals("设置失败（系统未接受写入）", afterFail.feedback)
 
-        val succeeded = BydBridge.MusicRoleResult(
-            confirmed = true,
-            isSelf = true,
-            currentPkg = selfPkg,
-            currentLabel = "小宇宙车机版",
-            message = "已设为小宇宙车机版（原来是 媒体中心）",
-            logReason = "ok",
-        )
-        val afterSuccess = applyMusicRoleResult(afterFail.copy(busy = true), succeeded) { persisted = it }
-        assertEquals(true, persisted)
-        assertFalse(afterSuccess.busy)
-        assertTrue(afterSuccess.isSelf)
-        assertEquals("小宇宙车机版", afterSuccess.currentLabel)
-        assertFalse(afterSuccess.isError)
+            val succeeded = BydBridge.MusicRoleResult(
+                confirmed = true,
+                isSelf = true,
+                currentPkg = selfPkg,
+                currentLabel = "小宇宙车机版",
+                message = "已设为小宇宙车机版（原来是 媒体中心）",
+                logReason = "ok",
+            )
+            val okRes = executeMusicRoleChange(
+                prevState = afterFail.copy(busy = true),
+                ioScope = ioScope,
+                execute = { succeeded },
+                persistRole = { persisted = it },
+            )
+            val afterSuccess = applyMusicRoleResult(afterFail.copy(busy = true), okRes)
+            assertEquals(true, persisted)
+            assertFalse(afterSuccess.busy)
+            assertTrue(afterSuccess.isSelf)
+            assertEquals("小宇宙车机版", afterSuccess.currentLabel)
+            assertFalse(afterSuccess.isError)
+        } finally {
+            ioScope.cancel()
+        }
+    }
+
+    @Test fun executeMusicRoleChangePersistsEvenWhenCallerScopeIsCancelled() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val started = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+            val persisted = CompletableDeferred<Boolean>()
+            val initial = CarLabMusicRoleState(
+                loading = false,
+                busy = true,
+                currentPkg = selfPkg,
+                currentLabel = "小宇宙车机版",
+                isSelf = true,
+            )
+
+            val job = uiScope.launch {
+                executeMusicRoleChange(
+                    prevState = initial,
+                    ioScope = ioScope,
+                    execute = {
+                        started.countDown()
+                        assertTrue(allowFinish.await(5, TimeUnit.SECONDS))
+                        BydBridge.MusicRoleResult(
+                            confirmed = true,
+                            isSelf = false,
+                            currentPkg = mediaCenterPkg,
+                            currentLabel = "媒体中心",
+                            message = "已恢复为 媒体中心",
+                            logReason = "ok",
+                        )
+                    },
+                    persistRole = { persisted.complete(it) },
+                )
+            }
+
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            // Simulate user collapsing CarLabSection / leaving the screen mid-flight
+            uiScope.cancel()
+            job.join()
+            allowFinish.countDown()
+
+            assertEquals(false, persisted.await())
+        } finally {
+            uiScope.cancel()
+            ioScope.cancel()
+        }
+    }
+
+    @Test fun executeMusicRoleChangeDoesNotPersistOnException() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            var persisted: Boolean? = null
+            val initial = CarLabMusicRoleState(
+                loading = false,
+                busy = true,
+                currentPkg = selfPkg,
+                currentLabel = "小宇宙车机版",
+                isSelf = true,
+            )
+            val res = executeMusicRoleChange(
+                prevState = initial,
+                ioScope = ioScope,
+                execute = { throw SecurityException("provider denied") },
+                persistRole = { persisted = it },
+            )
+            assertNull(persisted)
+            assertFalse(res.confirmed)
+            assertTrue(res.isSelf)
+            assertEquals("exception:SecurityException", res.logReason)
+        } finally {
+            ioScope.cancel()
+        }
     }
 
     @Test fun fallbackAppLabelNeverExposesRawPackageNames() {

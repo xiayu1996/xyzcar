@@ -16,7 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -67,24 +66,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -941,6 +935,8 @@ private fun DiagRow(label: String, valueContent: @Composable () -> Unit) {
     Hairline()
 }
 
+private const val MASKED_DIAG_VALUE = "••••••••"
+
 @Composable
 private fun SensitiveDiagRow(label: String, value: String, revealed: Boolean, onToggle: () -> Unit) {
     val shape = RoundedCornerShape(12.dp)
@@ -950,30 +946,28 @@ private fun SensitiveDiagRow(label: String, value: String, revealed: Boolean, on
             .fillMaxWidth()
             .heightIn(min = Dims.touch)
             .clip(shape)
-            .semantics { contentDescription = if (revealed) "$label：$value，点击隐藏" else "$label：已隐藏，点击显示" }
             .pressable(pressedScale = 0.99f) { onToggle() }
+            .clearAndSetSemantics {
+                contentDescription = if (revealed) "$label：$value，点击隐藏" else "$label：已隐藏，点击显示"
+            }
             .padding(vertical = 10.dp),
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = Xyz.sub, modifier = Modifier.weight(0.32f))
         Box(Modifier.weight(0.68f)) {
-            BlurredTextValue(value = value, revealed = revealed)
+            MaskedTextValue(value = value, revealed = revealed)
         }
     }
     Hairline()
 }
 
 /**
- * 柔和文字模糊：默认对文本自身做高斯模糊遮盖并附带锁图标提示，整行 72dp 点击平滑变清晰，再点恢复模糊。
- * API 31+ 走原生 Modifier.blur；API 24–30 及截图环境用 Paint BlurMaskFilter 呈现一致的柔焦文字效果。
+ * 敏感诊断值遮盖：未展开时仅渲染固定占位符（••••••••）并附带锁图标提示，绝不将真实敏感字符串传入 Text/Canvas 或无障碍语义树；
+ * 整行 72dp 点击平滑切换明文，再点恢复遮盖。
  */
 @Composable
-private fun BlurredTextValue(value: String, revealed: Boolean) {
+private fun MaskedTextValue(value: String, revealed: Boolean) {
     val x = Xyz
     val style = MaterialTheme.typography.bodyLarge
-    val blurFrac by animateFloatAsState(if (revealed) 0f else 1f, tween(240), label = "blurFrac")
-    val useNativeBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-        android.os.Build.FINGERPRINT != "robolectric" &&
-        !android.os.Build.DISPLAY.contains("test-keys")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth(),
@@ -982,32 +976,17 @@ private fun BlurredTextValue(value: String, revealed: Boolean) {
             contentAlignment = Alignment.CenterStart,
             modifier = Modifier.weight(1f),
         ) {
-            if (blurFrac <= 0.01f) {
-                Text(value, style = style, color = x.text)
-            } else if (useNativeBlur) {
+            AnimatedContent(
+                targetState = revealed,
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                label = "sensitiveValue",
+            ) { isRevealed ->
                 Text(
-                    value,
+                    text = if (isRevealed) value else MASKED_DIAG_VALUE,
                     style = style,
-                    color = x.text.copy(alpha = 0.72f + 0.28f * (1f - blurFrac)),
-                    modifier = Modifier.blur((9.5f * blurFrac).dp, BlurredEdgeTreatment.Unbounded),
+                    color = if (isRevealed) x.text else x.sub,
+                    maxLines = if (isRevealed) Int.MAX_VALUE else 1,
                 )
-            } else {
-                val density = androidx.compose.ui.platform.LocalDensity.current
-                val textSizePx = with(density) { style.fontSize.toPx() }
-                val blurPx = with(density) { (8.5f * blurFrac).dp.toPx() }.coerceAtLeast(1f)
-                val colorArgb = x.text.copy(alpha = 0.52f).toArgb()
-                val preview = remember(value) { value.take(28) }
-                Canvas(Modifier.fillMaxWidth().height(with(density) { (textSizePx * 1.45f).toDp() }).clipToBounds()) {
-                    drawIntoCanvas { canvas ->
-                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                            color = colorArgb
-                            textSize = textSizePx
-                            maskFilter = android.graphics.BlurMaskFilter(blurPx, android.graphics.BlurMaskFilter.Blur.NORMAL)
-                        }
-                        val baseline = (size.height - (paint.descent() + paint.ascent())) / 2f
-                        canvas.nativeCanvas.drawText(preview, 0f, baseline, paint)
-                    }
-                }
             }
         }
         Spacer(Modifier.width(12.dp))
