@@ -12,6 +12,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -29,6 +30,7 @@ import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.NextPicker
+import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.data.TranscriptLine
 import com.ryan.xyzcar.player.AutoNext
@@ -43,7 +45,11 @@ import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptLines
 import com.ryan.xyzcar.ui.components.TranscriptUi
 import com.ryan.xyzcar.ui.components.currentLine
+import com.ryan.xyzcar.ui.screens.RetainedEpisodeProgress
+import com.ryan.xyzcar.ui.screens.RetainedProgress
 import com.ryan.xyzcar.ui.screens.Shownotes
+import com.ryan.xyzcar.ui.screens.rememberEpisodeProgress
+import com.ryan.xyzcar.ui.screens.rememberRelevantProgress
 import com.ryan.xyzcar.ui.theme.ThemeMode
 import com.ryan.xyzcar.ui.theme.XyzCarTheme
 import java.lang.reflect.Proxy
@@ -470,6 +476,99 @@ class PositionMsRecompositionTest {
             "Error MiniPlayer subtitle should display errorMessage: ${snapshots[1]}",
             "网络异常，点击重试" in snapshots[1],
         )
+    }
+
+    @Test fun rememberRelevantProgressContinuesReceivingUpdatesAfterRefreshVersionIncrement() {
+        val progressFlow = MutableStateFlow(
+            mapOf("e1" to Repository.EpisodeProgress(120, false)),
+        )
+        val itemsState = mutableStateOf(listOf(sampleEpisode.copy(eid = "e1", progressSec = 0, finished = false)))
+        val refreshVersionState = mutableLongStateOf(1L)
+        val retained = RetainedProgress()
+        var observed: Map<String, Repository.EpisodeProgress> = emptyMap()
+        var observedBeforeRefresh: Repository.EpisodeProgress? = null
+        var observedAfterRefresh: Repository.EpisodeProgress? = null
+        var scenarioCompleted = false
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            observed = rememberRelevantProgress(
+                progressFlow = progressFlow,
+                items = itemsState.value,
+                retained = retained,
+                refreshVersion = refreshVersionState.longValue,
+            )
+            LaunchedEffect(Unit) {
+                repeat(2) { withFrameNanos { } }
+                observedBeforeRefresh = observed["e1"]
+
+                // Silent refresh: same eid set & same initial progress (120s), only refreshVersion increments.
+                // scopedFlow is reused while state is recreated; LaunchedEffect must restart for the new state.
+                refreshVersionState.longValue = 2L
+                repeat(2) { withFrameNanos { } }
+                observedAfterRefresh = observed["e1"]
+
+                // Subsequent playback progress update must reach the active state (must not freeze at 120s)
+                progressFlow.value = mapOf("e1" to Repository.EpisodeProgress(240, false))
+                repeat(3) { withFrameNanos { } }
+                scenarioCompleted = true
+            }
+            Box(Modifier.fillMaxSize())
+        }
+
+        paparazzi.gif(view, "relevant_progress_refresh", 0, 1200, 20)
+
+        assertTrue("Scenario coroutine should finish within frame budget", scenarioCompleted)
+        assertEquals(Repository.EpisodeProgress(120, false), observedBeforeRefresh)
+        assertEquals(Repository.EpisodeProgress(120, false), observedAfterRefresh)
+        assertEquals(Repository.EpisodeProgress(240, false), observed["e1"])
+    }
+
+    @Test fun rememberEpisodeProgressContinuesReceivingUpdatesAfterEpisodeChange() {
+        val progressFlow = MutableStateFlow(
+            mapOf("e1" to Repository.EpisodeProgress(120, false)),
+        )
+        val episodeState = mutableStateOf<Episode?>(
+            sampleEpisode.copy(eid = "e1", progressSec = 0, finished = false, podcastTitle = "Show v1"),
+        )
+        val retained = RetainedEpisodeProgress()
+        var observed: Repository.EpisodeProgress? = null
+        var observedBeforeChange: Repository.EpisodeProgress? = null
+        var observedAfterChange: Repository.EpisodeProgress? = null
+        var scenarioCompleted = false
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            observed = rememberEpisodeProgress(
+                progressFlow = progressFlow,
+                eid = "e1",
+                retained = retained,
+                episode = episodeState.value,
+            )
+            LaunchedEffect(Unit) {
+                repeat(2) { withFrameNanos { } }
+                observedBeforeChange = observed
+
+                // Episode object changes while eid and initial progress (120s) stay identical.
+                // scopedFlow is reused while state is recreated; LaunchedEffect must restart for the new state.
+                episodeState.value = sampleEpisode.copy(eid = "e1", progressSec = 0, finished = false, podcastTitle = "Show v2")
+                repeat(2) { withFrameNanos { } }
+                observedAfterChange = observed
+
+                // Subsequent playback progress update must reach the active state (must not freeze at 120s)
+                progressFlow.value = mapOf("e1" to Repository.EpisodeProgress(360, false))
+                repeat(3) { withFrameNanos { } }
+                scenarioCompleted = true
+            }
+            Box(Modifier.fillMaxSize())
+        }
+
+        paparazzi.gif(view, "episode_progress_change", 0, 1200, 20)
+
+        assertTrue("Scenario coroutine should finish within frame budget", scenarioCompleted)
+        assertEquals(Repository.EpisodeProgress(120, false), observedBeforeChange)
+        assertEquals(Repository.EpisodeProgress(120, false), observedAfterChange)
+        assertEquals(Repository.EpisodeProgress(360, false), observed)
     }
 }
 

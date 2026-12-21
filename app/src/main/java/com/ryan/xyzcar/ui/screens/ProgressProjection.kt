@@ -206,7 +206,7 @@ internal fun rememberRelevantProgress(
         relevantProgressFlow(progressFlow, eids, initial = initial)
     }
     val state = remember(progressFlow, items, refreshVersion, retained) { mutableStateOf(initial) }
-    LaunchedEffect(scopedFlow) {
+    LaunchedEffect(scopedFlow, state) {
         scopedFlow.collect {
             retained.map = it
             state.value = it
@@ -230,7 +230,7 @@ internal fun rememberEpisodeProgress(
         episodeProgressFlow(progressFlow, eid, initial = initial)
     }
     val state = remember(progressFlow, eid, episode, retained) { mutableStateOf(initial) }
-    LaunchedEffect(scopedFlow) {
+    LaunchedEffect(scopedFlow, state) {
         scopedFlow.collect {
             retained.value = it
             state.value = it

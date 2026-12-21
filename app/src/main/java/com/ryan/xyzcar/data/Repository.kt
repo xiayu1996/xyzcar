@@ -47,7 +47,7 @@ class Repository(
     /** accessOrder = true：按最近访问/写入的 LRU 顺序淘汰，避免长会话无限增长；仅保护当前播放与本地活跃条目 */
     private val progressCache = LinkedHashMap<String, EpisodeProgress>(16, 0.75f, true)
     private var activeLocalEid: String? = null
-    private val localProgressEids = HashSet<String>()
+    private val localProgressEids = LinkedHashSet<String>()
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
@@ -63,7 +63,7 @@ class Repository(
         val next = EpisodeProgress(progressSec, done)
         synchronized(progressCache) {
             activeLocalEid = eid
-            localProgressEids.add(eid)
+            touchLocalProtectedLocked(eid)
             val prev = progressCache[eid]
             if (prev == next) return
             val stateBoundaryChanged = prev == null || prev.finished != done || (prev.progressSec > 0) != (progressSec > 0)
@@ -90,6 +90,16 @@ class Repository(
                 evictIfNeededLocked()
                 _progressFlow.value = LinkedHashMap(progressCache)
             }
+        }
+    }
+
+    private fun touchLocalProtectedLocked(eid: String) {
+        localProgressEids.remove(eid)
+        localProgressEids.add(eid)
+        while (localProgressEids.size > MAX_PROTECTED_LOCAL_ENTRIES) {
+            val it = localProgressEids.iterator()
+            it.next()
+            it.remove()
         }
     }
 
@@ -915,6 +925,7 @@ class Repository(
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
         const val MAX_PROGRESS_ENTRIES = 500
+        internal const val MAX_PROTECTED_LOCAL_ENTRIES = 64
         const val PROGRESS_EMIT_DELTA_SEC = 15
         const val PROGRESS_CHUNK_SIZE = 50
         const val PROGRESS_MAX_CONCURRENCY = 4

@@ -815,4 +815,46 @@ class ProgressMapAndProjectionTest {
         assertEquals(Repository.MAX_PROGRESS_ENTRIES, repo.progressFlow.value.size)
         assertEquals(listSize, memoizedList.size)
     }
+
+    @Test
+    fun remoteWriteSurvivesAfter500LocalEntriesSaturateCache() {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+        val protectedCap = Repository.MAX_PROTECTED_LOCAL_ENTRIES
+
+        // 1. Saturate global progressCache with 500 distinct local playback records
+        for (i in 0 until cap) {
+            repo.recordLocalProgress("local-$i", 100 + (i % 60), durationSec = 1800)
+        }
+        assertEquals(cap, repo.progressFlow.value.size)
+
+        // 2. Write a new remote progress record -> must NOT be immediately evicted by 500 historical local entries
+        val remoteEp = ep("remote-new", durationSec = 1800, progressSec = 300, finished = false)
+        repo.publishProgress(mapOf("remote-new" to 300), listOf(remoteEp))
+
+        val snap1 = repo.progressFlow.value
+        assertEquals(cap, snap1.size)
+        assertEquals(Repository.EpisodeProgress(300, false), snap1["remote-new"])
+        assertFalse("Oldest unprotected local-0 should be evicted", "local-0" in snap1)
+        assertTrue("Active local-499 must survive", "local-${cap - 1}" in snap1)
+
+        // 3. Write a batch of 50 more remote records -> all new remote records + protected recent local entries survive
+        val remoteBatchEps = (0 until 50).map { ep("remote-batch-$it", durationSec = 1800) }
+        repo.publishProgress(remoteBatchEps.associate { it.eid to 450 }, remoteBatchEps)
+
+        val snap2 = repo.progressFlow.value
+        assertEquals(cap, snap2.size)
+        assertEquals(Repository.EpisodeProgress(300, false), snap2["remote-new"])
+        for (i in 0 until 50) {
+            assertEquals(Repository.EpisodeProgress(450, false), snap2["remote-batch-$i"])
+        }
+        // Oldest 51 unprotected local entries were evicted in LRU order
+        for (i in 0 until 51) {
+            assertFalse("Unprotected local-$i should be evicted", "local-$i" in snap2)
+        }
+        // Most recent protectedCap local entries (including activeLocalEid) remain protected
+        for (i in cap - protectedCap until cap) {
+            assertTrue("Recent local-$i should remain protected", "local-$i" in snap2)
+        }
+    }
 }
