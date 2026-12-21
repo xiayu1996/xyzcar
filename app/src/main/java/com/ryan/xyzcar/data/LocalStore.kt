@@ -82,6 +82,7 @@ class LocalStore internal constructor(
     )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val queueCache = HashMap<String, List<Episode>>()
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
     private fun scoped(key: String, id: String? = account()): String = when (id) {
@@ -103,8 +104,20 @@ class LocalStore internal constructor(
         set(v) = putScopedJson("last_played", v)
 
     override var queue: List<Episode>
-        get() = getScopedJson("queue") ?: emptyList()
-        set(v) = putScopedJson("queue", v)
+        get() = synchronized(queueCache) {
+            val key = scoped("queue")
+            queueCache.getOrPut(key) {
+                prefs.getString(key, null)?.let {
+                    runCatching { json.decodeFromString<List<Episode>>(it) }.getOrNull()
+                } ?: emptyList()
+            }
+        }
+        set(v) = synchronized(queueCache) {
+            val key = scoped("queue")
+            val copy = v.toList()
+            queueCache[key] = copy
+            prefs.edit().putString(key, json.encodeToString(copy)).apply()
+        }
 
     override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
 
@@ -138,11 +151,14 @@ class LocalStore internal constructor(
 
     @Synchronized
     override fun dropAccount(id: String) {
-        val e = prefs.edit()
-        prefs.all.keys.filter { k ->
-            if (id == AccountStore.MAIN) k in SCOPED || (k.startsWith("cache_") && '@' !in k) else k.endsWith("@$id")
-        }.forEach { e.remove(it) }
-        e.apply()
+        synchronized(queueCache) {
+            val e = prefs.edit()
+            prefs.all.keys.filter { k ->
+                if (id == AccountStore.MAIN) k in SCOPED || (k.startsWith("cache_") && '@' !in k) else k.endsWith("@$id")
+            }.forEach { e.remove(it) }
+            e.apply()
+            queueCache.remove(scoped("queue", id))
+        }
     }
 
     /** light / dark / system */

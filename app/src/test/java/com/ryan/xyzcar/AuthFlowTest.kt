@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -23,6 +24,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -48,14 +50,17 @@ class AuthFlowTest {
     private var qrCreateResponses = ArrayDeque<MockResponse>()
 
     private val recordedBodies = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val recordedUrls = java.util.concurrent.ConcurrentHashMap<String, HttpUrl>()
 
     @Before fun setUp() {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                val encodedPath = request.requestUrl?.encodedPath ?: path
                 recordedBodies[path] = request.body.readUtf8()
-                return when (path) {
+                request.requestUrl?.let { recordedUrls[encodedPath] = it }
+                return when (encodedPath) {
                     "/v1/subscription/list" ->
                         if (request.getHeader("x-jike-access-token") == "new-access") MockResponse().setBody("""{"data":[]}""")
                         else MockResponse().setResponseCode(401).setBody("{}")
@@ -72,6 +77,19 @@ class AuthFlowTest {
                     "/v1/category/podcast/list-by-tab" -> MockResponse().setBody(
                         """{"data":[{"podcast":{"pid":"p1","title":"播客1"},"episode":{"eid":"e1","title":"单集1","duration":900}}],"loadMoreKey":10}""",
                     )
+                    "/v1/podcast/get" -> {
+                        val pid = request.requestUrl?.queryParameter("pid").orEmpty()
+                        MockResponse().setBody(buildJsonObject {
+                            put("data", buildJsonObject { put("pid", pid); put("title", "播客") })
+                        }.toString())
+                    }
+                    "/v1/episode/get" -> {
+                        val eid = request.requestUrl?.queryParameter("eid").orEmpty()
+                        MockResponse().setBody(buildJsonObject {
+                            put("data", buildJsonObject { put("eid", eid); put("title", "单集"); put("duration", 60) })
+                        }.toString())
+                    }
+                    "/v1/top-list/get" -> MockResponse().setBody("""{"data":{"title":"热播榜","items":[]}}""")
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -368,5 +386,41 @@ class AuthFlowTest {
             assertEquals(expected, body.jsonObject["data"])
             assertEquals("""{"eid":"${batch.last().eid}"}""", recordedBodies["/v1/episode-played/create"])
         }
+    }
+
+    @Test fun getEndpointsEncodeQueryParametersSafely() = runBlocking {
+        val a = api(MemTokens().apply { accessToken = "new-access" })
+
+        a.podcast("123&injected=TEST_MARKER")
+        val podcastUrl = recordedUrls.getValue("/v1/podcast/get")
+        assertEquals("pid=123%26injected%3DTEST_MARKER", podcastUrl.encodedQuery)
+        assertEquals("123&injected=TEST_MARKER", podcastUrl.queryParameter("pid"))
+        assertNull(podcastUrl.queryParameter("injected"))
+
+        a.episode("456&injected=TEST_MARKER")
+        val episodeUrl = recordedUrls.getValue("/v1/episode/get")
+        assertEquals("eid=456%26injected%3DTEST_MARKER", episodeUrl.encodedQuery)
+        assertEquals("456&injected=TEST_MARKER", episodeUrl.queryParameter("eid"))
+        assertNull(episodeUrl.queryParameter("injected"))
+
+        a.topList("HOT&injected=TEST_MARKER")
+        val topListUrl = recordedUrls.getValue("/v1/top-list/get")
+        assertEquals("category=HOT%26injected%3DTEST_MARKER", topListUrl.encodedQuery)
+        assertEquals("HOT&injected=TEST_MARKER", topListUrl.queryParameter("category"))
+        assertNull(topListUrl.queryParameter("injected"))
+
+        a.podcast("123#fragment&extra=1")
+        val fragmentUrl = recordedUrls.getValue("/v1/podcast/get")
+        assertEquals("123#fragment&extra=1", fragmentUrl.queryParameter("pid"))
+        assertNull(fragmentUrl.queryParameter("extra"))
+        assertNull(fragmentUrl.fragment)
+    }
+
+    @Test fun rawForProbePreservesExistingQueryParameters() = runBlocking {
+        val a = api(MemTokens().apply { accessToken = "new-access" })
+        a.rawForProbe("GET", "/v1/podcast/get?pid=abc", null)
+        val probeUrl = recordedUrls.getValue("/v1/podcast/get")
+        assertEquals("pid=abc", probeUrl.encodedQuery)
+        assertEquals("abc", probeUrl.queryParameter("pid"))
     }
 }

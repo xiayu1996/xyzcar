@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -54,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +98,9 @@ fun Tab.icon(selected: Boolean): ImageVector = when (this) {
 fun MainLayout(vm: AppViewModel) {
     // 进度只在播放控件内读取，避免每 500ms 使整个导航布局失效。
     val player = vm.player.state.collectAsState()
+    val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
+    val positionMsState = remember { derivedStateOf { player.value.positionMs } }
+    val positionMsProvider = remember { { positionMsState.value } }
     val currentEid by vm.player.currentEid.collectAsState()
     val queue = remember(currentEid, vm.queueVersion) { vm.repo.queue }
     val queueSize = queue.size
@@ -176,10 +181,11 @@ fun MainLayout(vm: AppViewModel) {
     }
 
     val playbackBar = @Composable { modifier: Modifier ->
-        val ps = player.value
-        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier)
-        MiniPlayer(ps, queueSize, actions, modifier)
+        val ps = discretePlayer.value
+        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier, positionMsProvider = positionMsProvider)
+        MiniPlayer(ps, queueSize, actions, modifier, positionMsProvider = positionMsProvider)
     }
+    val badgedTabs = if (vm.update.hasBadge) setOf(Tab.Me) else emptySet()
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
         val narrow = maxWidth < Dims.narrow
         val medium = maxWidth < 780.dp
@@ -187,11 +193,11 @@ fun MainLayout(vm: AppViewModel) {
             Column(Modifier.fillMaxSize()) {
                 contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
                 playbackBar(Modifier.padding(horizontal = 12.dp))
-                BottomNav(vm.currentTab, vm::selectTab)
+                BottomNav(vm.currentTab, badgedTabs = badgedTabs, onTab = vm::selectTab)
             }
         } else {
             Row(Modifier.fillMaxSize()) {
-                NavRail(vm.currentTab, compact = medium, onTab = vm::selectTab)
+                NavRail(vm.currentTab, compact = medium, badgedTabs = badgedTabs, onTab = vm::selectTab)
                 Column(Modifier.weight(1f).fillMaxHeight().padding(end = if (medium) 14.dp else 24.dp, bottom = 16.dp)) {
                     contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, top = 12.dp))
                     Spacer(Modifier.height(12.dp))
@@ -205,7 +211,7 @@ fun MainLayout(vm: AppViewModel) {
             exit = slideOutVertically(tween(220, easing = PlayerEase)) { it * 12 / 100 } + fadeOut(tween(180, easing = PlayerEase)),
         ) {
             Box(Modifier.fillMaxSize()) {
-                val ps = player.value
+                val ps = discretePlayer.value
                 val curEp = ps.episode
                 val trEid = curEp?.eid
                 // 补齐完整 shownotes 用于章节刻度与右侧简介面板（走 5 分钟缓存，不重复请求）
@@ -233,6 +239,7 @@ fun MainLayout(vm: AppViewModel) {
                     pane = vm.playerPane,
                     transcript = transcript,
                     transcriptSize = vm.transcriptSize,
+                    positionMs = positionMsState,
                 )
                 // 全屏顶部叠加列：AutoNextBanner 与 SyncNoticePill 纵向协同排布，互不遮挡且让开左上角「收起」按钮
                 Column(
@@ -245,6 +252,7 @@ fun MainLayout(vm: AppViewModel) {
                     AutoNextBanner(
                         ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
                         Modifier.fillMaxWidth(),
+                        positionMsProvider = positionMsProvider,
                     )
                     AnimatedVisibility(
                         visible = notice != null,
@@ -333,7 +341,16 @@ fun ContentScale(scale: Float, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp, showLabel: Boolean, iconSize: Dp = 34.dp, onClick: () -> Unit) {
+private fun NavItem(
+    tab: Tab,
+    selected: Boolean,
+    modifier: Modifier,
+    height: Dp,
+    showLabel: Boolean,
+    iconSize: Dp = 34.dp,
+    showBadge: Boolean = false,
+    onClick: () -> Unit,
+) {
     val x = Xyz
     val fg by animateColorAsState(if (selected) x.accent else x.sub, tween(250), label = "navFg")
     val bg by animateColorAsState(if (selected) x.accentFill else Color.Transparent, tween(250), label = "navBg")
@@ -348,6 +365,15 @@ private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp,
     ) {
         Box(Modifier.clip(RoundedCornerShape(14.dp)).background(bg).padding(horizontal = 12.dp, vertical = 6.dp)) {
             Icon(tab.icon(selected), contentDescription = tab.label, tint = fg, modifier = Modifier.size(iconSize))
+            if (showBadge) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error),
+                )
+            }
         }
         if (showLabel) {
             Spacer(Modifier.height(2.dp))
@@ -357,7 +383,7 @@ private fun NavItem(tab: Tab, selected: Boolean, modifier: Modifier, height: Dp,
 }
 
 @Composable
-fun NavRail(selected: Tab?, compact: Boolean = false, onTab: (Tab) -> Unit) {
+fun NavRail(selected: Tab?, compact: Boolean = false, badgedTabs: Set<Tab> = emptySet(), onTab: (Tab) -> Unit) {
     val railW = if (compact) 92.dp else Dims.railWidth
     BoxWithConstraints(Modifier.width(railW).fillMaxHeight().padding(vertical = 16.dp, horizontal = if (compact) 6.dp else 8.dp)) {
         val count = Tab.entries.size
@@ -369,19 +395,23 @@ fun NavRail(selected: Tab?, compact: Boolean = false, onTab: (Tab) -> Unit) {
             Modifier.fillMaxSize().then(if (fits) Modifier else Modifier.verticalScroll(rememberScrollState())),
             verticalArrangement = Arrangement.spacedBy(gap, Alignment.CenterVertically),
         ) {
-            Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.fillMaxWidth(), itemH, showLabel, iconSize = if (compact) 30.dp else 34.dp) { onTab(t) } }
+            Tab.entries.forEach { t ->
+                NavItem(t, selected == t, Modifier.fillMaxWidth(), itemH, showLabel, iconSize = if (compact) 30.dp else 34.dp, showBadge = t in badgedTabs) { onTab(t) }
+            }
         }
     }
 }
 
 @Composable
-fun BottomNav(selected: Tab?, onTab: (Tab) -> Unit) {
+fun BottomNav(selected: Tab?, badgedTabs: Set<Tab> = emptySet(), onTab: (Tab) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
         val tight = maxWidth < 400.dp
         val h = if (tight) 68.dp else 76.dp
         val icon = if (tight) 28.dp else 34.dp
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Tab.entries.forEach { t -> NavItem(t, selected == t, Modifier.weight(1f), h, true, iconSize = icon) { onTab(t) } }
+            Tab.entries.forEach { t ->
+                NavItem(t, selected == t, Modifier.weight(1f), h, true, iconSize = icon, showBadge = t in badgedTabs) { onTab(t) }
+            }
         }
     }
 }

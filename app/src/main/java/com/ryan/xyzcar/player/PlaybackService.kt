@@ -58,6 +58,23 @@ internal class EpisodeReader {
     }
 }
 
+/** 播放中每秒调用前的轻量守卫：先判时长、已规划和 90 秒窗，再读设置与队列，避免无谓主线程存储读取。 */
+internal inline fun shouldPlanAutoNext(
+    durationMs: Long,
+    positionMs: Long,
+    episodeId: String,
+    plannedFor: String?,
+    autoContinue: () -> Boolean,
+    hasQueue: () -> Boolean,
+): Boolean {
+    if (durationMs <= 0L) return false
+    if (plannedFor == episodeId) return false
+    if (durationMs - positionMs > AutoNext.PLAN_AHEAD_MS) return false
+    if (!autoContinue()) return false
+    if (hasQueue()) return false
+    return true
+}
+
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
@@ -509,9 +526,15 @@ class PlaybackService : MediaSessionService() {
     /** 播放中每秒调用 */
     private fun maybePlan(ep: Episode) {
         val app = App.instance
-        val dur = exo.duration.takeIf { it > 0 } ?: return
-        if (!app.local.autoContinue || app.local.queue.isNotEmpty() || plannedFor == ep.eid) return
-        if (dur - exo.currentPosition > AutoNext.PLAN_AHEAD_MS) return
+        if (!shouldPlanAutoNext(
+                durationMs = exo.duration,
+                positionMs = exo.currentPosition,
+                episodeId = ep.eid,
+                plannedFor = plannedFor,
+                autoContinue = { app.local.autoContinue },
+                hasQueue = { app.local.queue.isNotEmpty() },
+            )
+        ) return
         plannedFor = ep.eid
         val account = app.tokens.activeId
         val epoch = coordinator.currentEpoch()

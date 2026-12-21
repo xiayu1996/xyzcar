@@ -4,9 +4,9 @@ import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.components.SeekBar
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.withLiveProgress
+import com.ryan.xyzcar.player.PlayerUi
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
@@ -49,6 +50,7 @@ import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.theme.Dims
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -128,20 +130,44 @@ private fun NowPlayingSeek(vm: AppViewModel, eid: String) {
 
 @Composable
 fun Shownotes(vm: AppViewModel, ep: Episode) {
+    val onSeek = remember(vm, ep) { { ms: Long -> vm.player.playAt(ep, ms) } }
+    Shownotes(
+        ep = ep,
+        currentEidFlow = vm.player.currentEid,
+        playerStateFlow = vm.player.state,
+        onSeek = onSeek,
+        onOpenPodcast = vm::openPodcast,
+        onOpenEpisode = vm::openEpisodeById,
+    )
+}
+
+@Composable
+internal fun Shownotes(
+    ep: Episode,
+    currentEidFlow: StateFlow<String?>,
+    playerStateFlow: StateFlow<PlayerUi>,
+    onSeek: (Long) -> Unit,
+    onOpenPodcast: (String) -> Unit,
+    onOpenEpisode: (String) -> Unit,
+) {
     val chapters = remember(ep.eid, ep.shownotes, ep.description) {
         com.ryan.xyzcar.ui.ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
     }
-    val currentEid by vm.player.currentEid.collectAsState()
+    val currentEid by currentEidFlow.collectAsState()
     val isCurrent = currentEid == ep.eid
-    val livePlayer = if (isCurrent) vm.player.state.collectAsState().value else null
-    val posMs = livePlayer?.positionMs ?: (ep.progressSec * 1000L)
-    val isPlaying = livePlayer?.isPlaying == true
-    val durMs = (ep.durationSec * 1000L).coerceAtLeast(livePlayer?.durationMs ?: 0L)
+    val playerState = if (isCurrent) playerStateFlow.collectAsState() else null
+    val isPlaying by remember(playerState) { derivedStateOf { playerState?.value?.isPlaying == true } }
+    val durMs by remember(playerState, ep.durationSec) {
+        derivedStateOf { (ep.durationSec * 1000L).coerceAtLeast(playerState?.value?.durationMs ?: 0L) }
+    }
+    val positionMs = remember(playerState, ep.progressSec) {
+        derivedStateOf { playerState?.value?.positionMs ?: (ep.progressSec * 1000L) }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
         ShownotesView(
-            ep, chapters, rememberUpdatedState(posMs), durMs, isPlaying, MaterialTheme.colorScheme.primary, darkGlass = false,
-            onSeek = { vm.player.playAt(ep, it) }, onOpenPodcast = vm::openPodcast, onOpenEpisode = vm::openEpisodeById,
+            ep, chapters, positionMs, durMs, isPlaying, MaterialTheme.colorScheme.primary, darkGlass = false,
+            onSeek = onSeek, onOpenPodcast = onOpenPodcast, onOpenEpisode = onOpenEpisode,
         )
     }
 }

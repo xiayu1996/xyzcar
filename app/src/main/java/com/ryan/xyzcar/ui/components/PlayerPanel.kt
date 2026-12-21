@@ -318,15 +318,10 @@ private fun PlayFab(
     fg: Color,
     onClick: () -> Unit,
     resolving: Boolean = false,
-    progress: Float? = null,
-    instantProgress: Boolean = false,
+    progressProvider: (() -> Float)? = null,
+    instantProgressProvider: () -> Boolean = { false },
     minTouch: Dp = Dims.touch,
 ) {
-    val animatedProgress by animateFloatAsState(
-        targetValue = (progress ?: 0f).coerceIn(0f, 1f),
-        animationSpec = tween(if (instantProgress) 0 else 450),
-        label = "fabProgress",
-    )
     // 缓冲持续超过 600ms 才切转圈，避免拖动进度条或瞬时抖动时闪烁；主动起播同步等待（resolving）则立即反馈
     var showBuffering by remember { mutableStateOf(false) }
     LaunchedEffect(buffering, enabled) {
@@ -342,7 +337,7 @@ private fun PlayFab(
     val pulse = remember { Animatable(0f) }
     val bounce = remember { Animatable(1f) }
     val ringColor = remember(bg) { lerp(bg, Color.White, 0.30f) }
-    val hasRing = progress != null
+    val hasRing = progressProvider != null
     val breath = if (hasRing && playing && enabled) {
         rememberInfiniteTransition(label = "playBreath").animateFloat(
             initialValue = 0f,
@@ -351,7 +346,7 @@ private fun PlayFab(
             label = "breathVal",
         )
     } else null
-    val ringAlpha by animateFloatAsState(if (playing) 1f else 0.62f, tween(350), label = "ringAlpha")
+    val ringAlpha = animateFloatAsState(if (playing) 1f else 0.62f, tween(350), label = "ringAlpha")
     val strokeDp = (size * 0.042f).coerceIn(3.dp, 5.dp)
     val gapDp = (size * 0.055f).coerceIn(4.dp, 7.dp)
     val innerSize = if (hasRing) (size - (strokeDp + gapDp) * 2).coerceAtLeast(size * 0.72f) else size
@@ -362,7 +357,9 @@ private fun PlayFab(
             .clip(CircleShape)
             .semantics {
                 val base = if (playing) "暂停" else "播放"
-                contentDescription = if (hasRing) "$base，进度 ${(animatedProgress * 100).toInt()}%" else base
+                contentDescription = if (progressProvider != null) {
+                    "$base，进度 ${(progressProvider().coerceIn(0f, 1f) * 100).toInt()}%"
+                } else base
             }
             .pressable(enabled, pressedScale = 0.90f) {
                 scope.launch {
@@ -376,55 +373,18 @@ private fun PlayFab(
                 onClick()
             },
     ) {
-        if (hasRing) {
-            Canvas(Modifier.fillMaxSize()) {
-                val strokePx = strokeDp.toPx()
-                val inset = strokePx / 2f + 1.dp.toPx()
-                val arcSize = Size(this.size.width - inset * 2f, this.size.height - inset * 2f)
-                val topLeft = Offset(inset, inset)
-                // 点击扩散光波
-                if (pulse.value in 0.01f..0.99f) {
-                    val p = pulse.value
-                    val r = (this.size.minDimension * 0.38f) + (this.size.minDimension * 0.16f * p)
-                    drawCircle(
-                        color = ringColor.copy(alpha = (1f - p) * 0.38f),
-                        radius = r,
-                        style = Stroke(width = (3.5.dp.toPx() * (1f - p * 0.6f))),
-                    )
-                }
-                // 轨道底环
-                drawArc(
-                    color = Color.White.copy(alpha = 0.14f),
-                    startAngle = 0f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                )
-                val sweep = 360f * animatedProgress
-                if (enabled && sweep > 0.5f) {
-                    val glowAlpha = (0.18f + 0.14f * (breath?.value ?: 0f)) * ringAlpha
-                    drawArc(
-                        color = bg.copy(alpha = glowAlpha),
-                        startAngle = -90f,
-                        sweepAngle = sweep,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx * 2.4f, cap = StrokeCap.Round),
-                    )
-                    drawArc(
-                        color = ringColor.copy(alpha = ringAlpha),
-                        startAngle = -90f,
-                        sweepAngle = sweep,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
-                }
-            }
+        if (progressProvider != null) {
+            PlayFabRing(
+                progressProvider = progressProvider,
+                instantProgressProvider = instantProgressProvider,
+                enabled = enabled,
+                bg = bg,
+                ringColor = ringColor,
+                strokeDp = strokeDp,
+                pulse = pulse,
+                breath = breath,
+                ringAlpha = ringAlpha,
+            )
         }
         val discBrush = remember(bg, enabled) {
             val base = if (enabled) bg else bg.copy(alpha = 0.35f)
@@ -454,9 +414,82 @@ private fun PlayFab(
     }
 }
 
+@Composable
+private fun PlayFabRing(
+    progressProvider: () -> Float,
+    instantProgressProvider: () -> Boolean,
+    enabled: Boolean,
+    bg: Color,
+    ringColor: Color,
+    strokeDp: Dp,
+    pulse: Animatable<Float, *>,
+    breath: State<Float>?,
+    ringAlpha: State<Float>,
+) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = progressProvider().coerceIn(0f, 1f),
+        animationSpec = tween(if (instantProgressProvider()) 0 else 450),
+        label = "fabProgress",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        val strokePx = strokeDp.toPx()
+        val inset = strokePx / 2f + 1.dp.toPx()
+        val arcSize = Size(this.size.width - inset * 2f, this.size.height - inset * 2f)
+        val topLeft = Offset(inset, inset)
+        // 点击扩散光波
+        if (pulse.value in 0.01f..0.99f) {
+            val p = pulse.value
+            val r = (this.size.minDimension * 0.38f) + (this.size.minDimension * 0.16f * p)
+            drawCircle(
+                color = ringColor.copy(alpha = (1f - p) * 0.38f),
+                radius = r,
+                style = Stroke(width = (3.5.dp.toPx() * (1f - p * 0.6f))),
+            )
+        }
+        // 轨道底环
+        drawArc(
+            color = Color.White.copy(alpha = 0.14f),
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+        )
+        val sweep = 360f * animatedProgress
+        if (enabled && sweep > 0.5f) {
+            val glowAlpha = (0.18f + 0.14f * (breath?.value ?: 0f)) * ringAlpha.value
+            drawArc(
+                color = bg.copy(alpha = glowAlpha),
+                startAngle = -90f,
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokePx * 2.4f, cap = StrokeCap.Round),
+            )
+            drawArc(
+                color = ringColor.copy(alpha = ringAlpha.value),
+                startAngle = -90f,
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+        }
+    }
+}
+
 /** 控制组放最左：左舵车驾驶员离屏幕左侧最近 */
 @Composable
-fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modifier = Modifier) {
+fun MiniPlayer(
+    state: PlayerUi,
+    queueSize: Int,
+    a: PlayerActions,
+    modifier: Modifier = Modifier,
+    positionMsProvider: () -> Long = { state.positionMs },
+) {
     val x = Xyz
     val ep = state.episode
     val accent = MaterialTheme.colorScheme.primary
@@ -535,14 +568,11 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                                             )
                                         }
                                     } else {
-                                        Text(
-                                            when {
-                                                ep == null -> "选择单集开始收听"
-                                                state.durationMs > 0 -> "${Fmt.clock(state.positionMs)} / ${Fmt.clock(state.durationMs)} · ${ep.podcastTitle}"
-                                                else -> ep.podcastTitle
-                                            },
-                                            style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium), color = x.sub,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        MiniPlayerSubtitle(
+                                            hasEpisode = ep != null,
+                                            podcastTitle = ep?.podcastTitle.orEmpty(),
+                                            durationMs = state.durationMs,
+                                            positionMsProvider = positionMsProvider,
                                         )
                                     }
                                 }
@@ -561,15 +591,50 @@ fun MiniPlayer(state: PlayerUi, queueSize: Int, a: PlayerActions, modifier: Modi
                 }
             }
             if (!showSkeleton && ep != null && state.durationMs > 0) {
-                val p by animateFloatAsState((state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f), tween(450), label = "miniProgress")
-                val track = accent.copy(alpha = 0.28f)
-                Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 24.dp, vertical = 5.dp).height(3.dp)) {
-                    val r = CornerRadius(size.height / 2)
-                    drawRoundRect(track, cornerRadius = r)
-                    drawRoundRect(accent, size = Size(size.width * p, size.height), cornerRadius = r)
-                }
+                MiniPlayerProgressBar(
+                    durationMs = state.durationMs,
+                    accent = accent,
+                    positionMsProvider = positionMsProvider,
+                    modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 24.dp, vertical = 5.dp).height(3.dp),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun MiniPlayerSubtitle(
+    hasEpisode: Boolean,
+    podcastTitle: String,
+    durationMs: Long,
+    positionMsProvider: () -> Long,
+) {
+    Text(
+        when {
+            !hasEpisode -> "选择单集开始收听"
+            durationMs > 0 -> "${Fmt.clock(positionMsProvider())} / ${Fmt.clock(durationMs)} · $podcastTitle"
+            else -> podcastTitle
+        },
+        style = MaterialTheme.typography.bodyMedium.merge(NumberStyle).copy(fontWeight = FontWeight.Medium),
+        color = Xyz.sub,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    durationMs: Long,
+    accent: Color,
+    positionMsProvider: () -> Long,
+    modifier: Modifier = Modifier,
+) {
+    val p by animateFloatAsState((positionMsProvider().toFloat() / durationMs).coerceIn(0f, 1f), tween(450), label = "miniProgress")
+    val track = accent.copy(alpha = 0.28f)
+    Canvas(modifier) {
+        val r = CornerRadius(size.height / 2)
+        drawRoundRect(track, cornerRadius = r)
+        drawRoundRect(accent, size = Size(size.width * p, size.height), cornerRadius = r)
     }
 }
 
@@ -659,10 +724,12 @@ fun SeekBar(
     chapters: List<ShownotesParser.Chapter> = emptyList(),
     hitHeight: Dp = Dims.progressHit,
     onDraggingMs: ((Long?) -> Unit)? = null,
+    positionMsProvider: () -> Long = { state.positionMs },
 ) {
     var dragging by remember { mutableStateOf<Float?>(null) }
     val dur = state.durationMs.coerceAtLeast(1)
-    val live = (state.positionMs.toFloat() / dur).coerceIn(0f, 1f)
+    val posMs = positionMsProvider()
+    val live = (posMs.toFloat() / dur).coerceIn(0f, 1f)
     val shown by animateFloatAsState(dragging ?: live, tween(if (dragging != null) 0 else 450), label = "seek")
     val enabled = state.episode != null && state.durationMs > 0
     val progressBrush = remember(accent) {
@@ -675,7 +742,7 @@ fun SeekBar(
         modifier
             .fillMaxWidth()
             .height(hitHeight)
-            .semantics { contentDescription = "播放进度 ${Fmt.clock(state.positionMs)}" }
+            .semantics { contentDescription = "播放进度 ${Fmt.clock(posMs)}" }
             .pointerInput(enabled, dur) {
                 if (!enabled) return@pointerInput
                 detectTapGestures { o -> onSeek(((o.x / size.width).coerceIn(0f, 1f) * dur).toLong()) }
@@ -827,13 +894,13 @@ fun FullPlayer(
     pane: PlayerPane = PlayerPane.Transcript,
     transcript: TranscriptUi? = null,
     transcriptSize: Int = 1,
+    positionMs: State<Long> = rememberUpdatedState(state.positionMs),
 ) {
     val ep = state.episode
     val accent by animateColorAsState(playerAccent(ep?.color), tween(600), label = "playerAccent")
     val chapters = remember(ep?.eid, ep?.shownotes, ep?.description) {
         if (ep == null) emptyList() else ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
     }
-    val notesPosition = rememberUpdatedState(state.positionMs)
     BoxWithConstraints(
         modifier
             .fillMaxSize()
@@ -905,7 +972,7 @@ fun FullPlayer(
                     )
                     PlayerPane.Transcript -> TranscriptCard(
                         t = transcript ?: TranscriptUi.Loading,
-                        positionMs = state.positionMs,
+                        positionMs = positionMs,
                         accent = accent,
                         sizeLevel = transcriptSize,
                         onSeek = a.seekTo,
@@ -916,7 +983,7 @@ fun FullPlayer(
                     PlayerPane.Notes -> if (ep != null) NotesCard(
                         ep = ep,
                         chapters = chapters,
-                        positionMs = notesPosition,
+                        positionMs = positionMs,
                         durationMs = state.durationMs,
                         playing = state.isPlaying,
                         accent = accent,
@@ -955,6 +1022,7 @@ fun FullPlayer(
                                 canTranscript = canTranscript,
                                 compactHeight = shortWin,
                                 availHeight = winHeight,
+                                positionMs = positionMs,
                             )
                         }
                     }
@@ -985,6 +1053,7 @@ fun FullPlayer(
                         canTranscript = canTranscript,
                         compactHeight = shortWin,
                         availHeight = winHeight,
+                        positionMs = positionMs,
                     )
                 }
             }
@@ -993,7 +1062,7 @@ fun FullPlayer(
 }
 
 @Composable
-private fun PlayerControls(
+internal fun PlayerControls(
     state: PlayerUi,
     accent: Color,
     chapters: List<ShownotesParser.Chapter>,
@@ -1006,14 +1075,24 @@ private fun PlayerControls(
     canTranscript: Boolean = true,
     compactHeight: Boolean = false,
     availHeight: Dp = 600.dp,
+    positionMs: State<Long> = rememberUpdatedState(state.positionMs),
 ) {
     val ep = state.episode
-    var draggingMs by remember(ep?.eid) { mutableStateOf<Long?>(null) }
-    val activeChapterIdx = ShownotesParser.currentChapter(chapters, state.positionMs)
+    val draggingMs = remember(ep?.eid) { mutableStateOf<Long?>(null) }
 
     val tight = inlineCover != null
-    val shownPos = draggingMs ?: state.positionMs
-    val ringProgress = if (ep != null && state.durationMs > 0) (shownPos.toFloat() / state.durationMs).coerceIn(0f, 1f) else null
+    val positionMsProvider = remember(positionMs) { { positionMs.value } }
+    val onDraggingMs = remember(draggingMs) { { ms: Long? -> draggingMs.value = ms } }
+    val hasRing = ep != null && state.durationMs > 0
+    val ringProgressProvider = remember(hasRing, state.durationMs, positionMs, draggingMs) {
+        if (hasRing) {
+            {
+                val shownPos = draggingMs.value ?: positionMs.value
+                (shownPos.toFloat() / state.durationMs).coerceIn(0f, 1f)
+            }
+        } else null
+    }
+    val instantProgressProvider = remember(draggingMs) { { draggingMs.value != null } }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compactHeight) 6.dp else if (tight) 8.dp else 10.dp)) {
         val titleBlock = @Composable {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1112,22 +1191,14 @@ private fun PlayerControls(
         }
 
         // 有章节时间戳时展示当前所在章节（窄/矮分屏省出高度给播放控制），点击可切到右侧简介目录
-        if (state.errorMessage == null && !tight && !compactHeight && chapters.isNotEmpty() && activeChapterIdx >= 0) {
-            val ch = chapters[activeChapterIdx]
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .pressable(landscape, pressedScale = 0.98f) { a.selectPane(PlayerPane.Notes) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(Fmt.clock(ch.seconds * 1000L), color = accent, style = MaterialTheme.typography.bodySmall.merge(NumberStyle))
-                AnimatedContent(ch.label, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) }, label = "chapter") { l ->
-                    Text(l, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+        if (state.errorMessage == null && !tight && !compactHeight && chapters.isNotEmpty()) {
+            ActiveChapterPill(
+                chapters = chapters,
+                positionMs = positionMs,
+                accent = accent,
+                landscape = landscape,
+                onOpenNotes = { a.selectPane(PlayerPane.Notes) },
+            )
         }
 
         Column {
@@ -1136,19 +1207,22 @@ private fun PlayerControls(
                 compactHeight -> 52.dp
                 else -> Dims.progressHit
             }
-            SeekBar(state, accent, Color.White.copy(alpha = 0.18f), a.seekTo, chapters = chapters, hitHeight = seekH) { draggingMs = it }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                val num = MaterialTheme.typography.bodyLarge.merge(NumberStyle)
-                Text(
-                    if (draggingMs != null) "跳至 ${Fmt.clock(shownPos)}" else Fmt.clock(shownPos),
-                    style = num,
-                    color = if (draggingMs != null) accent else Color.White.copy(alpha = 0.85f),
-                )
-                Spacer(Modifier.weight(1f))
-                if (state.durationMs > 0) {
-                    Text("-" + Fmt.clock((state.durationMs - shownPos).coerceAtLeast(0)), style = num, color = Color.White.copy(alpha = 0.85f))
-                }
-            }
+            SeekBar(
+                state = state,
+                accent = accent,
+                track = Color.White.copy(alpha = 0.18f),
+                onSeek = a.seekTo,
+                chapters = chapters,
+                hitHeight = seekH,
+                onDraggingMs = onDraggingMs,
+                positionMsProvider = positionMsProvider,
+            )
+            SeekTimeLabels(
+                durationMs = state.durationMs,
+                accent = accent,
+                positionMs = positionMs,
+                draggingMs = draggingMs,
+            )
         }
 
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -1185,8 +1259,8 @@ private fun PlayerControls(
                         fg = Color(0xFF111217),
                         onClick = a.toggle,
                         resolving = state.resolving,
-                        progress = ringProgress,
-                        instantProgress = draggingMs != null,
+                        progressProvider = ringProgressProvider,
+                        instantProgressProvider = instantProgressProvider,
                     )
                     SkipButton(true, Color.White, 66.dp * k, ep != null, a.forward)
                 }
@@ -1241,6 +1315,58 @@ private fun PlayerControls(
     }
 }
 
+@Composable
+private fun ActiveChapterPill(
+    chapters: List<ShownotesParser.Chapter>,
+    positionMs: State<Long>,
+    accent: Color,
+    landscape: Boolean,
+    onOpenNotes: () -> Unit,
+) {
+    val activeChapterIdx by remember(chapters, positionMs) {
+        derivedStateOf { ShownotesParser.currentChapter(chapters, positionMs.value) }
+    }
+    if (activeChapterIdx < 0) return
+    val ch = chapters[activeChapterIdx]
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.08f))
+            .pressable(landscape, pressedScale = 0.98f) { onOpenNotes() }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(Fmt.clock(ch.seconds * 1000L), color = accent, style = MaterialTheme.typography.bodySmall.merge(NumberStyle))
+        AnimatedContent(ch.label, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) }, label = "chapter") { l ->
+            Text(l, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun SeekTimeLabels(
+    durationMs: Long,
+    accent: Color,
+    positionMs: State<Long>,
+    draggingMs: State<Long?>,
+) {
+    val drag = draggingMs.value
+    val shownPos = drag ?: positionMs.value
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val num = MaterialTheme.typography.bodyLarge.merge(NumberStyle)
+        Text(
+            if (drag != null) "跳至 ${Fmt.clock(shownPos)}" else Fmt.clock(shownPos),
+            style = num,
+            color = if (drag != null) accent else Color.White.copy(alpha = 0.85f),
+        )
+        Spacer(Modifier.weight(1f))
+        if (durationMs > 0) {
+            Text("-" + Fmt.clock((durationMs - shownPos).coerceAtLeast(0)), style = num, color = Color.White.copy(alpha = 0.85f))
+        }
+    }
+}
+
 /** 正在说的那一句：最后一个开始时间不晚于 [positionMs] 的句子；还没开始时是 -1 */
 fun currentLine(lines: List<TranscriptLine>, positionMs: Long): Int =
     lines.activeIndex(positionMs) { it.startMs }
@@ -1260,7 +1386,7 @@ private fun GlassPane(modifier: Modifier = Modifier, content: @Composable () -> 
 @Composable
 private fun TranscriptCard(
     t: TranscriptUi,
-    positionMs: Long,
+    positionMs: State<Long>,
     accent: Color,
     sizeLevel: Int,
     onSeek: (Long) -> Unit,
@@ -1310,18 +1436,18 @@ private fun TranscriptCard(
 }
 
 @Composable
-private fun TranscriptLines(
+internal fun TranscriptLines(
     lines: List<TranscriptLine>,
-    positionMs: Long,
+    positionMs: State<Long>,
     accent: Color,
     sizeLevel: Int,
     onSeek: (Long) -> Unit,
     onCycleSize: () -> Unit,
 ) {
-    val pos by rememberUpdatedState(positionMs)
     // 进度每 0.5 秒变一次而句子几秒才换，只在换句时重组
-    val current by remember(lines) { derivedStateOf { currentLine(lines, pos) } }
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = (currentLine(lines, positionMs) - 1).coerceAtLeast(0))
+    val current by remember(lines, positionMs) { derivedStateOf { currentLine(lines, positionMs.value) } }
+    val initialIndex = remember(lines) { (current - 1).coerceAtLeast(0) }
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val dragged by list.interactionSource.collectIsDraggedAsState()
     var manualBrowse by remember { mutableStateOf(false) }
     var touchedAt by remember { mutableStateOf(0L) }
@@ -1417,7 +1543,7 @@ private fun TranscriptLines(
             modifier = Modifier.weight(1f).fillMaxWidth()
                 .verticalEdgeFade(42.dp, 1f / 5f),
         ) {
-            items(lines.size) { i ->
+            items(lines.size, key = { i -> "${lines[i].startMs}_$i" }) { i ->
                 val line = lines[i]
                 val on = i == current
                 val past = current >= 0 && i < current

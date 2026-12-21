@@ -31,6 +31,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -146,13 +147,17 @@ class XyzApi(
         val method: String,
         val path: String,
         val body: JsonElement? = null,
+        val query: Map<String, String> = emptyMap(),
         val abtest: String? = "{\"old_user_discovery_feed\":\"enable\"}",
         val acceptLanguage: String = "zh-Hant-HK;q=1.0, zh-Hans-CN;q=0.9",
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
     private fun build(call: Call): Request {
-        val b = Request.Builder().url(base + call.path).iosHeaders(call.abtest, call.acceptLanguage)
+        val url = (base + call.path).toHttpUrl().newBuilder().apply {
+            call.query.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        val b = Request.Builder().url(url).iosHeaders(call.abtest, call.acceptLanguage)
         call.extraHeaders.forEach { (k, v) -> b.header(k, v) }
         if (call.method == "GET") {
             b.get()
@@ -432,7 +437,7 @@ class XyzApi(
     }
 
     suspend fun podcast(pid: String): Podcast =
-        parsePodcast(exec(Call("GET", "/v1/podcast/get?pid=$pid")).obj("data") ?: throw ApiException(0, "节目不存在"))
+        parsePodcast(exec(Call("GET", "/v1/podcast/get", query = mapOf("pid" to pid))).obj("data") ?: throw ApiException(0, "节目不存在"))
 
     suspend fun episodes(pid: String, loadMoreKey: JsonElement? = null, order: String = "desc"): Page<Episode> {
         val body = buildJsonObject {
@@ -444,7 +449,7 @@ class XyzApi(
     }
 
     suspend fun episode(eid: String, fast: Boolean = false): Episode {
-        val ep = parseEpisode(exec(Call("GET", "/v1/episode/get?eid=$eid"), fast = fast).obj("data") ?: throw ApiException(0, "单集不存在"))
+        val ep = parseEpisode(exec(Call("GET", "/v1/episode/get", query = mapOf("eid" to eid)), fast = fast).obj("data") ?: throw ApiException(0, "单集不存在"))
         if (ep.eid != eid) throw ResponseFormatException("单集详情 eid 与请求不一致")
         return ep
     }
@@ -565,7 +570,7 @@ class XyzApi(
     }
 
     suspend fun topList(category: String): TopList {
-        val d = exec(Call("GET", "/v1/top-list/get?category=$category")).obj("data")
+        val d = exec(Call("GET", "/v1/top-list/get", query = mapOf("category" to category))).obj("data")
         return TopList(
             title = d.str("title"),
             category = category,
