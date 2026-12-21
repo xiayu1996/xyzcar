@@ -42,8 +42,7 @@ class Repository(
 
     fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
         if (eid.isEmpty() || progressSec < 0) return
-        val cutoff = if (durationSec > 30) durationSec - 30 else durationSec
-        val done = finished || (durationSec > 0 && progressSec >= cutoff)
+        val done = isEpisodeCompleted(durationSec, progressSec, finished)
         val cur = _progressFlow.value
         val prev = cur[eid]
         if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
@@ -55,10 +54,7 @@ class Repository(
         val byEid = eps.associateBy { it.eid }
         val next = _progressFlow.value.toMutableMap()
         entries.forEach { (eid, sec) ->
-            val ep = byEid[eid]
-            val cutoff = if (ep != null && ep.durationSec > 30) ep.durationSec - 30 else (ep?.durationSec ?: 0)
-            val done = ep != null && (ep.finished || (ep.durationSec > 0 && sec >= cutoff))
-            next[eid] = EpisodeProgress(sec, done)
+            next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
         }
         _progressFlow.value = next
     }
@@ -103,21 +99,23 @@ class Repository(
     val accountId: String? get() = tokens.activeId
     fun accounts(): List<Account> = tokens.accounts()
 
+    private fun resetAccountCaches(profile: User? = null) {
+        synchronized(memCache) { memCache.clear() }
+        _progressFlow.value = emptyMap()
+        profileCache = profile
+    }
+
     /** null 用于添加账号的登录页；加锁让切换前发出的上报和 token 刷新落在旧账号上；不刷新 token */
     suspend fun switchAccount(id: String?) {
         progressLock.withLock { api.withAuthLock { tokens.activate(id) } }
-        synchronized(memCache) { memCache.clear() }
-        _progressFlow.value = emptyMap()
-        profileCache = null
+        resetAccountCaches()
     }
 
     suspend fun removeAccount(id: String) {
         progressLock.withLock { api.withAuthLock { tokens.remove(id) } }
         synchronized(lastHistoryEid) { lastHistoryEid.remove(id) }
         local.dropAccount(id)
-        synchronized(memCache) { memCache.clear() }
-        _progressFlow.value = emptyMap()
-        profileCache = null
+        resetAccountCaches()
     }
 
     /** 成功返回 null，失败返回原因 */
@@ -130,18 +128,14 @@ class Repository(
                 tokens.mergeDuplicate(id)
             }
         }
-        synchronized(memCache) { memCache.clear() }
-        _progressFlow.value = emptyMap()
-        profileCache = user
+        resetAccountCaches(user)
         return null
     }
 
     fun logout() {
         tokens.clear()
         synchronized(lastHistoryEid) { lastHistoryEid.clear() }
-        synchronized(memCache) { memCache.clear() }
-        _progressFlow.value = emptyMap()
-        profileCache = null
+        resetAccountCaches()
     }
 
     data class SubscriptionPage(val items: List<Podcast>, val loadMoreKey: JsonElement?, val fromDisk: Boolean = false)
@@ -224,6 +218,36 @@ class Repository(
         val held: List<PendingProgress> = emptyList(),
     )
 
+    private suspend fun fetchRemoteProgressChunked(
+        eids: List<String>,
+        account: String,
+    ): Map<String, Pair<Int, String>> {
+        if (eids.isEmpty()) return emptyMap()
+        return eids.chunked(50).flatMap { chunk ->
+            withSyncRetry(guard = { tokens.activeId == account }) {
+                api.progressWithTime(chunk, fast = true)
+            }.entries
+        }.associate { it.key to it.value }
+    }
+
+    private fun acknowledgeUploadedProgress(account: String, uploaded: List<PendingProgress>) {
+        val byEid = uploaded.associate { it.eid to ((PlaybackSync.parseIsoMs(it.playedAt) ?: 0L) to it.progressSec) }
+        local.updatePending(account) { q ->
+            PlaybackSync.acknowledge(q, uploaded).map { cur ->
+                val adv = byEid[cur.eid]
+                if (adv != null && adv.first > cur.baseRemotePlayedAtMs) {
+                    cur.copy(
+                        baseRemotePlayedAtMs = adv.first,
+                        baseRemoteProgressSec = adv.second,
+                        baseConfirmedEmpty = false,
+                    )
+                } else cur
+            }
+        }
+        invalidate("listening")
+        invalidate("history")
+    }
+
     /**
      * 高优先级只读同步快照（短超时 + 自动重试）：
      * - 并发拉取当前集 130 B 进度与历史首页，并补齐历史与本地 pending 的全部进度时间戳
@@ -259,13 +283,7 @@ class Repository(
         val (fastQueried, fastCurMap) = fastCurResult
         val allEids = (history.map { it.eid } + pendingEids + listOfNotNull(currentEid)).distinct()
         val missingEids = allEids.filter { it !in fastQueried }
-        val batchMap = if (missingEids.isEmpty()) emptyMap() else {
-            missingEids.chunked(50).flatMap { chunk ->
-                withSyncRetry(guard = { tokens.activeId == account }) {
-                    api.progressWithTime(chunk, fast = true)
-                }.entries
-            }.associate { it.key to it.value }
-        }
+        val batchMap = fetchRemoteProgressChunked(missingEids, account)
         if (tokens.activeId != account) throw AccountSwitchedException()
         val progMap = fastCurMap + batchMap
         publishProgress(progMap.mapValues { it.value.first }, history)
@@ -386,20 +404,7 @@ class Repository(
         if (!PlaybackSync.sameRecord(latestInQueue, item)) return@withLock false
         try {
             api.updateProgress(listOf(latestInQueue))
-            val uploadedTs = PlaybackSync.parseIsoMs(latestInQueue.playedAt) ?: 0L
-            local.updatePending(account) { q ->
-                PlaybackSync.acknowledge(q, listOf(latestInQueue)).map { cur ->
-                    if (cur.eid == latestInQueue.eid && uploadedTs > cur.baseRemotePlayedAtMs) {
-                        cur.copy(
-                            baseRemotePlayedAtMs = uploadedTs,
-                            baseRemoteProgressSec = latestInQueue.progressSec,
-                            baseConfirmedEmpty = false,
-                        )
-                    } else cur
-                }
-            }
-            invalidate("listening")
-            invalidate("history")
+            acknowledgeUploadedProgress(account, listOf(latestInQueue))
             DebugLog.kv("sync", "push_ok", "eid" to latestInQueue.eid.take(8), "sec" to latestInQueue.progressSec)
             true
         } catch (e: Exception) {
@@ -428,13 +433,7 @@ class Repository(
             } else {
                 pending.map { it.eid }.distinct()
             }
-            val fetched = if (missing.isEmpty()) emptyMap() else {
-                missing.chunked(50).flatMap { chunk ->
-                    withSyncRetry(guard = { tokens.activeId == account }) {
-                        api.progressWithTime(chunk, fast = true)
-                    }.entries
-                }.associate { it.key to it.value }
-            }
+            val fetched = fetchRemoteProgressChunked(missing, account)
             if (tokens.activeId != account) return@withLock FlushOutcome()
             val remoteMap = if (knownRemoteMap != null) knownRemoteMap + fetched else fetched
             val res = PlaybackSync.resolvePending(pending, remoteMap)
@@ -451,21 +450,7 @@ class Repository(
             if (res.safeToUpload.isNotEmpty()) {
                 api.updateProgress(res.safeToUpload)
                 uploaded = res.safeToUpload
-                val byEid = uploaded.associate { it.eid to ((PlaybackSync.parseIsoMs(it.playedAt) ?: 0L) to it.progressSec) }
-                local.updatePending(account) { q ->
-                    PlaybackSync.acknowledge(q, uploaded).map { cur ->
-                        val adv = byEid[cur.eid]
-                        if (adv != null && adv.first > cur.baseRemotePlayedAtMs) {
-                            cur.copy(
-                                baseRemotePlayedAtMs = adv.first,
-                                baseRemoteProgressSec = adv.second,
-                                baseConfirmedEmpty = false,
-                            )
-                        } else cur
-                    }
-                }
-                invalidate("listening")
-                invalidate("history")
+                acknowledgeUploadedProgress(account, uploaded)
                 DebugLog.kv("sync", "flush_ok", "count" to uploaded.size)
             }
             FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold)
