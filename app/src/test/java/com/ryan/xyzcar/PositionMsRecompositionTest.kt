@@ -1,9 +1,15 @@
 package com.ryan.xyzcar
 
+import android.text.Spanned
+import android.text.style.ClickableSpan
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -14,11 +20,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -45,6 +53,7 @@ import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptLines
 import com.ryan.xyzcar.ui.components.TranscriptUi
 import com.ryan.xyzcar.ui.components.currentLine
+import com.ryan.xyzcar.ui.screens.EpisodeShownotesSection
 import com.ryan.xyzcar.ui.screens.RetainedEpisodeProgress
 import com.ryan.xyzcar.ui.screens.RetainedProgress
 import com.ryan.xyzcar.ui.screens.Shownotes
@@ -56,6 +65,8 @@ import java.lang.reflect.Proxy
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -570,6 +581,196 @@ class PositionMsRecompositionTest {
         assertEquals(Repository.EpisodeProgress(120, false), observedAfterChange)
         assertEquals(Repository.EpisodeProgress(360, false), observed)
     }
+
+    // Shared ComposeView/Paparazzi harness in -PpureUnitTests avoids cross-class AndroidUiDispatcher/Choreographer drift.
+    @Test fun shownotesPaidTransitionWithSameRichTextBlockBlocksStaleTimestampSpan() {
+        val currentEidFlow = MutableStateFlow<String?>(null)
+        val playerFlow = MutableStateFlow(PlayerUi())
+        val seekCalls = mutableListOf<Long>()
+        val richTextEpisode = sampleEpisode.copy(
+            shownotes = "<p>本期节目介绍<br>精彩回顾见 01:30 讨论</p>",
+            paid = false,
+        )
+
+        var initialSpanCount = -1
+        var paidSpanCount = -1
+        var seekCallsBeforePaid = emptyList<Long>()
+        var seekCallsAfterPaid = emptyList<Long>()
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            var ep by remember { mutableStateOf(richTextEpisode) }
+
+            LaunchedEffect(Unit) {
+                repeat(3) { withFrameNanos { } }
+
+                val tv = view.findFirstTextView()
+                assertNotNull("Expected TextView for rich-text shownotes block", tv)
+                val initialSpanned = tv!!.text as? Spanned
+                assertNotNull("Expected Spanned text in rich-text block", initialSpanned)
+                val initialSpans = initialSpanned!!.getSpans(0, initialSpanned.length, ClickableSpan::class.java)
+                initialSpanCount = initialSpans.size
+                initialSpans.first().onClick(tv)
+                seekCallsBeforePaid = seekCalls.toList()
+
+                // Same eid and identical shownotes text; only paid changes false -> true.
+                ep = ep.copy(paid = true)
+                repeat(4) { withFrameNanos { } }
+
+                // Invoking the stale ClickableSpan captured before paid=true must still be blocked.
+                initialSpans.first().onClick(tv)
+
+                val updatedSpanned = tv.text as? Spanned
+                paidSpanCount = updatedSpanned?.getSpans(0, updatedSpanned.length, ClickableSpan::class.java)?.size ?: 0
+                seekCallsAfterPaid = seekCalls.toList()
+            }
+
+            XyzCarTheme(ThemeMode.Light) {
+                Shownotes(
+                    ep = ep,
+                    currentEidFlow = currentEidFlow,
+                    playerStateFlow = playerFlow,
+                    onSeek = { seekCalls += it },
+                    onOpenPodcast = {},
+                    onOpenEpisode = {},
+                )
+            }
+        }
+
+        paparazzi.gif(view, "shownotes_paid_same_block", 0, 1200, 20)
+
+        assertEquals("Unpaid rich-text block should have 1 timestamp ClickableSpan", 1, initialSpanCount)
+        assertEquals("Unpaid timestamp tap should trigger seek", listOf(90_000L), seekCallsBeforePaid)
+        assertEquals("Paid transition must block stale timestamp span", seekCallsBeforePaid, seekCallsAfterPaid)
+        assertEquals("Paid rich-text block should remove timestamp ClickableSpans", 0, paidSpanCount)
+    }
+
+    @Test fun shownotesPaidTransitionDisablesChapterRowClickAndPressFeedback() {
+        val currentEidFlow = MutableStateFlow<String?>(null)
+        val playerFlow = MutableStateFlow(PlayerUi())
+        val seekCalls = mutableListOf<Long>()
+
+        var unpaidChapterDisabled: Unit? = Unit
+        var paidChapterDisabled: Unit? = null
+        var seekCallsBeforePaid = emptyList<Long>()
+        var seekCallsAfterPaid = emptyList<Long>()
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            var ep by remember { mutableStateOf(sampleEpisode.copy(paid = false)) }
+
+            LaunchedEffect(Unit) {
+                repeat(3) { withFrameNanos { } }
+
+                val unpaidChapter = view.findClickableNodeContainingText("Intro")
+                assertNotNull("Expected chapter row node when unpaid", unpaidChapter)
+                unpaidChapterDisabled = unpaidChapter!!.config.getOrNull(SemanticsProperties.Disabled)
+                unpaidChapter.config.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+                seekCallsBeforePaid = seekCalls.toList()
+
+                ep = ep.copy(paid = true)
+                repeat(4) { withFrameNanos { } }
+
+                val paidChapter = view.findClickableNodeContainingText("Intro")
+                assertNotNull("Expected chapter row node when paid", paidChapter)
+                paidChapterDisabled = paidChapter!!.config.getOrNull(SemanticsProperties.Disabled)
+                seekCallsAfterPaid = seekCalls.toList()
+            }
+
+            XyzCarTheme(ThemeMode.Light) {
+                Shownotes(
+                    ep = ep,
+                    currentEidFlow = currentEidFlow,
+                    playerStateFlow = playerFlow,
+                    onSeek = { seekCalls += it },
+                    onOpenPodcast = {},
+                    onOpenEpisode = {},
+                )
+            }
+        }
+
+        paparazzi.gif(view, "shownotes_paid_chapter_row", 0, 1200, 20)
+
+        assertNull("Unpaid chapter row should be enabled", unpaidChapterDisabled)
+        assertEquals("Unpaid chapter tap should trigger seek", listOf(0L), seekCallsBeforePaid)
+        assertNotNull("Paid chapter row should disable click/press feedback", paidChapterDisabled)
+        assertEquals("Paid chapter transition should not trigger extra seek", seekCallsBeforePaid, seekCallsAfterPaid)
+    }
+
+    @Test fun episodeShownotesInlineRetryBannerAppearsForTruncatedErrorAndTriggersRetry() {
+        var retryCount = 0
+        var textsDuringError = emptySet<String>()
+        var textsAfterClear = emptySet<String>()
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            var loading by remember { mutableStateOf(false) }
+            var error by remember { mutableStateOf<String?>("网络超时") }
+
+            LaunchedEffect(Unit) {
+                repeat(3) { withFrameNanos { } }
+                textsDuringError = view.collectSemanticsTexts()
+
+                val retryNode = view.findClickableNodeContainingText("重试")
+                assertNotNull("Expected inline retry button when truncated text has error", retryNode)
+                retryNode!!.config.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+
+                loading = true
+                error = null
+                repeat(12) { withFrameNanos { } }
+                textsAfterClear = view.collectSemanticsTexts()
+            }
+
+            XyzCarTheme(ThemeMode.Light) {
+                EpisodeShownotesSection(
+                    hasText = true,
+                    loading = loading,
+                    error = error,
+                    onRetry = { retryCount++ },
+                ) {
+                    Text("截断简介预览")
+                }
+            }
+        }
+
+        paparazzi.gif(view, "episode_inline_retry_banner", 0, 1400, 20)
+
+        assertTrue("Truncated shownotes should remain visible: $textsDuringError", "截断简介预览" in textsDuringError)
+        assertTrue("Inline error message should be shown: $textsDuringError", "完整详情加载失败：网络超时" in textsDuringError)
+        assertTrue("Inline retry button should be shown: $textsDuringError", "重试" in textsDuringError)
+        assertEquals("Clicking inline retry button should invoke onRetry", 1, retryCount)
+        assertTrue("Truncated shownotes should stay visible after retry starts: $textsAfterClear", "截断简介预览" in textsAfterClear)
+        assertFalse("Inline retry button should hide once error clears: $textsAfterClear", "重试" in textsAfterClear)
+    }
+}
+
+private fun View.findFirstTextView(): TextView? {
+    if (this is TextView) return this
+    if (this is ViewGroup) {
+        for (i in 0 until childCount) {
+            getChildAt(i).findFirstTextView()?.let { return it }
+        }
+    }
+    return null
+}
+
+private fun ComposeView.findClickableNodeContainingText(target: String): SemanticsNode? {
+    val root = (0 until childCount)
+        .map { getChildAt(it) }
+        .filterIsInstance<RootForTest>()
+        .firstOrNull()?.semanticsOwner?.unmergedRootSemanticsNode ?: return null
+    fun containsText(node: SemanticsNode): Boolean {
+        if (node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == target } == true) return true
+        return node.children.any(::containsText)
+    }
+    fun find(node: SemanticsNode): SemanticsNode? {
+        for (child in node.children) {
+            find(child)?.let { return it }
+        }
+        val hasClick = node.config.getOrNull(SemanticsActions.OnClick) != null
+        return if (hasClick && containsText(node)) node else null
+    }
+    return find(root)
 }
 
 private fun ComposeView.collectSemanticsTexts(): Set<String> {

@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,11 +26,12 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.player.AutoNext
 import com.ryan.xyzcar.player.PlayerUi
+import com.ryan.xyzcar.ui.theme.DarkColors
+import com.ryan.xyzcar.ui.theme.LocalOnDarkBackdrop
 import com.ryan.xyzcar.ui.theme.Xyz
 import kotlinx.coroutines.delay
 
@@ -79,19 +79,30 @@ fun AutoNextBanner(
 /** 按钮在左（驾驶位一侧）；无状态，截图测试直接用 */
 @Composable
 fun AutoNextBar(n: AutoNextNotice, onAction: () -> Unit) {
-    val x = Xyz
+    val palette = if (LocalOnDarkBackdrop.current) DarkColors else Xyz
+    val shape = RoundedCornerShape(20.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(20.dp)).background(x.accentFill).padding(horizontal = 14.dp, vertical = 10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .card(shape, palette.overlayCard, palette.shadow, palette.overlayBorder, elevation = 8.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         AnimatedContent(n.action, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) }, label = "autoNextAction") { a ->
-            BigButton(a, tinted = true, onClick = onAction)
+            BigButton(
+                text = a,
+                containerColor = palette.accentSurface,
+                contentColor = palette.accentText,
+                borderColor = palette.overlayBorder,
+                onClick = onAction,
+            )
         }
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(n.label, style = MaterialTheme.typography.bodySmall, color = x.accentText, maxLines = 1)
+            Text(n.label, style = MaterialTheme.typography.bodySmall, color = palette.accentText, maxLines = 1, overflow = TextOverflow.Ellipsis)
             AnimatedContent(n.title, transitionSpec = { fadeIn(tween(250)) togetherWith fadeOut(tween(150)) }, label = "autoNextTitle") { t ->
-                Text(t, style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(t, style = MaterialTheme.typography.titleMedium, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

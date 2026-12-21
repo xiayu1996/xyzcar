@@ -22,7 +22,9 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CountDownLatch
 import okhttp3.mockwebserver.Dispatcher
@@ -468,7 +470,7 @@ class SyncRetryAndErrorTest {
                 ): PendingProgress? = null
                 override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean) = false
                 override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) = Unit
-                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) = Unit
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) = Unit
                 override fun resetHistoryMark(account: String?) = Unit
                 override fun invalidateProgressCaches() = Unit
             }
@@ -494,59 +496,789 @@ class SyncRetryAndErrorTest {
                 store = store,
                 ioScope = scope,
                 mainScope = scope,
-                retryDelaysMs = longArrayOf(30L, 30L, 30L, 30L),
+                retryDelaysMs = longArrayOf(120L, 120L, 120L, 120L),
             )
-            coord.onForeground()
-            coord.attachEngine(engine)
+            withContext(mainDispatcher) {
+                coord.onForeground()
+                coord.attachEngine(engine)
+            }
 
             // 1. 冲突提示弹出后启动重试循环；关闭提示后应立刻升级 UserOverride 并停止重试轮询
-            kotlinx.coroutines.withTimeout(2_000L) {
-                while (coord.notice.value == null) delay(5)
+            val notice1 = kotlinx.coroutines.withTimeout(2_000L) {
+                coord.notice.first { it != null }!!
             }
-            val notice1 = coord.notice.value!!
-            coord.dismissNotice(notice1.id)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.UserOverride, coord.activeSession?.authority)
-            val callsAfterDismiss = snapshotCalls.get()
-            delay(150)
+            val callsAfterDismiss = withContext(mainDispatcher) {
+                coord.dismissNotice(notice1.id)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.UserOverride, coord.activeSession?.authority)
+                snapshotCalls.get()
+            }
+            delay(300)
             assertEquals(callsAfterDismiss, snapshotCalls.get())
 
             // 2. 再次遇到冲突提示并通过 applyNoticeAction 采纳后，同样应立即停止重试轮询
-            coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
-            snapshotProvider = {
-                Repository.RemoteSyncSnapshot(
-                    latest = PlaybackSync.RemotePlayed(epA, 600, t3),
-                    queriedEids = setOf("eA"),
-                    rawProgressMap = mapOf("eA" to (600 to "2026-12-17T10:00:00.000Z")),
-                )
+            withContext(mainDispatcher) {
+                coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
+                snapshotProvider = {
+                    Repository.RemoteSyncSnapshot(
+                        latest = PlaybackSync.RemotePlayed(epA, 600, t3),
+                        queriedEids = setOf("eA"),
+                        rawProgressMap = mapOf("eA" to (600 to "2026-12-17T10:00:00.000Z")),
+                    )
+                }
+                coord.onNetworkAvailable()
             }
-            coord.onNetworkAvailable()
-            kotlinx.coroutines.withTimeout(2_000L) {
-                while (coord.notice.value == null) delay(5)
+            val notice2 = kotlinx.coroutines.withTimeout(2_000L) {
+                coord.notice.first { it != null }!!
             }
-            coord.applyNoticeAction(coord.notice.value!!.id)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.Verified, coord.activeSession?.authority)
-            val callsAfterApply = snapshotCalls.get()
-            delay(150)
+            val callsAfterApply = withContext(mainDispatcher) {
+                coord.applyNoticeAction(notice2.id)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.Verified, coord.activeSession?.authority)
+                snapshotCalls.get()
+            }
+            delay(300)
             assertEquals(callsAfterApply, snapshotCalls.get())
 
             // 3. StayUnverified（缺服务端时间戳）不弹冲突提示，继续保持 Unverified 并按退避重试
-            coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
-            snapshotProvider = {
-                Repository.RemoteSyncSnapshot(
-                    latest = PlaybackSync.RemotePlayed(epA, 600, 0L),
-                    queriedEids = setOf("eA"),
-                    rawProgressMap = mapOf("eA" to (600 to "")),
-                )
+            val callsBeforeStay = withContext(mainDispatcher) {
+                coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
+                snapshotProvider = {
+                    Repository.RemoteSyncSnapshot(
+                        latest = PlaybackSync.RemotePlayed(epA, 600, 0L),
+                        queriedEids = setOf("eA"),
+                        rawProgressMap = mapOf("eA" to (600 to "")),
+                    )
+                }
+                val before = snapshotCalls.get()
+                coord.onNetworkAvailable()
+                before
             }
-            val callsBeforeStay = snapshotCalls.get()
-            coord.onNetworkAvailable()
-            delay(130)
-            assertNull(coord.notice.value)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.Unverified, coord.activeSession?.authority)
-            assertTrue("expected retry loop to keep polling on StayUnverified", snapshotCalls.get() >= callsBeforeStay + 2)
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (snapshotCalls.get() < callsBeforeStay + 2) delay(10)
+            }
+            withContext(mainDispatcher) {
+                assertNull(coord.notice.value)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.Unverified, coord.activeSession?.authority)
+                assertTrue("expected retry loop to keep polling on StayUnverified", snapshotCalls.get() >= callsBeforeStay + 2)
+            }
         } finally {
             scope.cancel()
             mainExecutor.shutdownNow()
+        }
+    }
+
+    private fun newMultiAccountFixture(vararg accountIds: String): Pair<AccountStore, RepoLocalStore> {
+        val memKv = object : KeyValue {
+            private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+            override fun get(key: String): String? = map[key]
+            override fun put(vararg pairs: Pair<String, String?>) {
+                pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            }
+        }
+        memKv.put(
+            "accounts" to accountIds.joinToString(","),
+            "active" to accountIds.firstOrNull(),
+        )
+        accountIds.forEach { id ->
+            memKv.put(
+                "a.$id.access" to "tok-$id",
+                "a.$id.refresh" to "ref-$id",
+                "a.$id.uid" to "uid-$id",
+            )
+        }
+        val accounts = AccountStore(memKv)
+        val local = object : RepoLocalStore {
+            private val queues = HashMap<String, List<PendingProgress>>()
+            @Synchronized
+            override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+                queues[id] = change(queues[id].orEmpty())
+            }
+            override val pendingProgress: List<PendingProgress>
+                @Synchronized get() = queues[accounts.activeId].orEmpty()
+            override var recentSearches: List<String> = emptyList()
+            override var autoRejected: List<String> = emptyList()
+            override var autoFresh: Boolean = false
+            override var queue: List<Episode> = emptyList()
+            @Synchronized
+            override fun dropAccount(id: String) { queues.remove(id) }
+            override fun putCache(key: String, value: String) = Unit
+            override fun getCache(key: String): Pair<String, Long>? = null
+        }
+        return accounts to local
+    }
+
+    @Test
+    fun switchAccountDoesNotBlockOnStalledAccountAUploadAndAllowsAccountBFlush() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val acctAInFlight = CountDownLatch(1)
+        val releaseAcctA = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val tok = request.getHeader("x-jike-access-token")
+                return when (request.path) {
+                    "/v1/playback-progress/update" -> {
+                        if (tok == "tok-acct_a") {
+                            acctAInFlight.countDown()
+                            releaseAcctA.await(10, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody("{}")
+                    }
+                    "/v1/playback-progress/list" -> MockResponse().setBody("""{"data":[]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val epA = Episode("eA", "pA", "单集A", durationSec = 3600)
+            val epB = Episode("eB", "pB", "单集B", durationSec = 3600)
+
+            val itemA = repo.stagePendingProgress(epA, 320, "acct_a", 0L, -1)!!
+            repo.stagePendingProgress(epB, 640, "acct_b", 0L, -1)!!
+
+            val acctAJob = async(Dispatchers.IO) {
+                runCatching { repo.uploadVerifiedProgress(itemA, "acct_a") }
+            }
+            assertTrue("Account A upload should reach MockWebServer", acctAInFlight.await(3, TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            repo.switchAccount("acct_b")
+            val switchMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("switchAccount took ${switchMs}ms, expected < 1000ms", switchMs < 1_000L)
+            assertEquals("acct_b", repo.accountId)
+
+            // Account B must complete reconcileAndFlushPending while Account A's HTTP call is still stalled on server
+            val bOutcome = repo.reconcileAndFlushPending("acct_b")
+            assertEquals(listOf("eB"), bOutcome.uploaded.map { it.eid })
+            assertEquals("Account A upload should still be stalled on server", 1L, releaseAcctA.count)
+
+            // Account A's in-flight coroutine must have been cancelled by switchAccount without waiting for releaseAcctA
+            val acctAResult = withTimeoutOrNull(1_500L) { acctAJob.await() }
+            assertTrue("Account A upload should cancel promptly on switchAccount", acctAResult?.exceptionOrNull() is CancellationException)
+        } finally {
+            releaseAcctA.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun stalledMarkPlayedDoesNotBlockReconcileAndFlushPendingOnSameAccount() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val markInFlight = CountDownLatch(1)
+        val releaseMark = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode-played/create" -> {
+                    markInFlight.countDown()
+                    releaseMark.await(10, TimeUnit.SECONDS)
+                    MockResponse().setBody("{}")
+                }
+                "/v1/playback-progress/list" -> MockResponse().setBody("""{"data":[]}""")
+                "/v1/playback-progress/update" -> MockResponse().setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val epHist = Episode("eHist", "pHist", "历史单集", durationSec = 1800)
+            val epPending = Episode("ePend", "pPend", "待补发单集", durationSec = 3600)
+            repo.stagePendingProgress(epPending, 420, "acct_a", 0L, -1)!!
+
+            val markJob = scope.async { repo.markPlayed(epHist, "acct_a") }
+            assertTrue("markPlayed should reach MockWebServer", markInFlight.await(3, TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            val outcome = repo.reconcileAndFlushPending("acct_a")
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertEquals(listOf("ePend"), outcome.uploaded.map { it.eid })
+            assertEquals("markPlayed should still be stalled on server", 1L, releaseMark.count)
+            assertTrue("reconcileAndFlushPending took ${elapsedMs}ms while markPlayed stalled, expected < 1500ms", elapsedMs < 1_500L)
+            markJob.cancel()
+        } finally {
+            releaseMark.countDown()
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun overlappingUploadVerifiedProgressForSameAccountSerializeOnUploadLock() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val firstInFlight = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val observedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var secondHitWhileFirstInFlight = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/playback-progress/update") return MockResponse().setResponseCode(404)
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"eid\":\"e1\"") -> {
+                        observedOrder += "e1"
+                        firstInFlight.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"e2\"") -> {
+                        if (releaseFirst.count > 0) secondHitWhileFirstInFlight = true
+                        observedOrder += "e2"
+                        MockResponse().setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val p1 = repo.stagePendingProgress(Episode("e1", "p1", "单集1", durationSec = 3600), 120, "acct_a", 0L, -1)!!
+            val p2 = repo.stagePendingProgress(Episode("e2", "p2", "单集2", durationSec = 3600), 240, "acct_a", 0L, -1)!!
+
+            val job1 = async(Dispatchers.IO) { repo.uploadVerifiedProgress(p1, "acct_a") }
+            assertTrue("first upload should reach MockWebServer", firstInFlight.await(3, TimeUnit.SECONDS))
+
+            val job2 = async(Dispatchers.IO) { repo.uploadVerifiedProgress(p2, "acct_a") }
+            delay(80)
+            assertEquals("second upload must wait on same-account uploadLock", listOf("e1"), observedOrder.toList())
+
+            releaseFirst.countDown()
+            assertTrue(job1.await())
+            assertTrue(job2.await())
+            assertFalse("second upload must never overtake first upload", secondHitWhileFirstInFlight)
+            assertEquals(listOf("e1", "e2"), observedOrder.toList())
+            assertTrue(local.pendingProgress.isEmpty())
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun chunkedSyncRetryInReconcileCancelsImmediatelyOnSwitchAccount() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val listInFlight = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    listInFlight.countDown()
+                    releaseList.await(10, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"data":[]}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            repo.stagePendingProgress(Episode("eA", "pA", "单集A", durationSec = 3600), 180, "acct_a", 0L, -1)!!
+
+            val flushJob = async(Dispatchers.IO) {
+                runCatching { repo.reconcileAndFlushPending("acct_a") }
+            }
+            assertTrue("progressWithTime should reach MockWebServer", listInFlight.await(3, TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            repo.switchAccount("acct_b")
+            val result = withTimeoutOrNull(1_500L) { flushJob.await() }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertTrue("reconcileAndFlushPending should cancel promptly on switchAccount", result?.exceptionOrNull() is CancellationException)
+            assertEquals("list request should still be stalled on server", 1L, releaseList.count)
+            assertTrue("cancellation took ${elapsedMs}ms, expected < 1500ms", elapsedMs < 1_500L)
+        } finally {
+            releaseList.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun callerTimeoutCancelsInFlightUploadAndUploadLockWaitPromptly() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val firstInFlight = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondRunInFlight = CountDownLatch(1)
+        val releaseSecondRun = CountDownLatch(1)
+        val updateCalls = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/playback-progress/update") return MockResponse().setResponseCode(404)
+                val n = updateCalls.incrementAndGet()
+                if (n == 1) {
+                    firstInFlight.countDown()
+                    releaseFirst.await(10, TimeUnit.SECONDS)
+                } else {
+                    secondRunInFlight.countDown()
+                    releaseSecondRun.await(10, TimeUnit.SECONDS)
+                }
+                return MockResponse().setBody("{}")
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val p1 = repo.stagePendingProgress(Episode("e1", "p1", "单集1", durationSec = 3600), 120, "acct_a", 0L, -1)!!
+            val p2 = repo.stagePendingProgress(Episode("e2", "p2", "单集2", durationSec = 3600), 240, "acct_a", 0L, -1)!!
+
+            // 1) Caller timeout while HTTP call is in-flight must abort promptly
+            val t0 = System.nanoTime()
+            val timedOutHttp = withTimeoutOrNull(250L) {
+                repo.uploadVerifiedProgress(p1, "acct_a")
+            }
+            val httpCancelMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("first upload should have reached server", firstInFlight.await(1, TimeUnit.SECONDS))
+            assertEquals("caller timeout should abort in-flight HTTP", null, timedOutHttp)
+            assertEquals("server handler should still be stalled", 1L, releaseFirst.count)
+            assertTrue("caller timeout took ${httpCancelMs}ms, expected < 1500ms", httpCancelMs < 1_500L)
+
+            // 2) Caller timeout while waiting on same-account uploadLock must abort promptly without cancelling the holder
+            val holderJob = async(Dispatchers.IO) { repo.uploadVerifiedProgress(p1, "acct_a") }
+            assertTrue("holder upload should reach server", secondRunInFlight.await(3, TimeUnit.SECONDS))
+
+            val t1 = System.nanoTime()
+            val timedOutLock = withTimeoutOrNull(200L) {
+                repo.uploadVerifiedProgress(p2, "acct_a")
+            }
+            val lockCancelMs = (System.nanoTime() - t1) / 1_000_000L
+            assertEquals("caller timeout should abort uploadLock wait", null, timedOutLock)
+            assertTrue("lock wait timeout took ${lockCancelMs}ms, expected < 1500ms", lockCancelMs < 1_500L)
+
+            releaseSecondRun.countDown()
+            assertTrue("holder upload should complete normally after waiter timed out", holderJob.await())
+        } finally {
+            releaseFirst.countDown()
+            releaseSecondRun.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun expectedAccountBindingPreventsCrossAccountProgressUpload() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val seenTokensForAcctA = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/v1/playback-progress/update") {
+                    val body = request.body.readUtf8()
+                    if (body.contains("\"eid\":\"eA\"")) {
+                        seenTokensForAcctA += request.getHeader("x-jike-access-token").orEmpty()
+                    }
+                    return MockResponse().setBody("{}")
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, local, accounts)
+            val itemA = repo.stagePendingProgress(Episode("eA", "pA", "单集A", durationSec = 3600), 300, "acct_a", 0L, -1)!!
+
+            // Once switched to acct_b, an API call bound to acct_a must fail with AccountSwitchedException and send 0 HTTP requests
+            repo.switchAccount("acct_b")
+            val result = runCatching { api.updateProgress(listOf(itemA), expectedAccount = "acct_a") }
+            assertTrue("expected AccountSwitchedException, got $result", result.exceptionOrNull() is AccountSwitchedException)
+            assertEquals("no request for eA should be sent after switchAccount", 0, server.requestCount)
+            assertTrue("eA must never be uploaded with Account B's token", seenTokensForAcctA.none { it == "tok-acct_b" })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun concurrentUploadVerifiedProgressCannotRaceAheadOfReconcileConflictRevocation() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val listInFlight = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val updateCalls = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    listInFlight.countDown()
+                    releaseList.await(10, TimeUnit.SECONDS)
+                    // Phone progressed further than local base -> conflict!
+                    MockResponse().setBody("""{"data":[{"eid":"e1","progress":900,"playedAt":"2026-12-20T12:00:00.000Z"}]}""")
+                }
+                "/v1/playback-progress/update" -> {
+                    updateCalls.incrementAndGet()
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val p1 = repo.stagePendingProgress(
+                ep = Episode("e1", "p1", "单集1", durationSec = 3600),
+                progressSec = 300,
+                account = "acct_a",
+                baseRemotePlayedAtMs = 1_700_000_000_000L,
+                baseRemoteProgressSec = 100,
+            )!!
+
+            val conflicts = java.util.Collections.synchronizedSet(HashSet<String>())
+            val flushJob = async(Dispatchers.IO) {
+                repo.reconcileAndFlushPending("acct_a", onConflicts = { conflicts += it })
+            }
+            assertTrue("reconcileAndFlushPending should start remote list query", listInFlight.await(3, TimeUnit.SECONDS))
+
+            val realtimeJob = async(Dispatchers.IO) {
+                repo.uploadVerifiedProgress(p1, "acct_a")
+            }
+            delay(80)
+            assertEquals("real-time upload must wait behind reconcileAndFlushPending", 0, updateCalls.get())
+
+            releaseList.countDown()
+            val outcome = flushJob.await()
+            val realtimeUploaded = realtimeJob.await()
+
+            assertEquals("conflict on e1 must be reported via onConflicts", setOf("e1"), conflicts.toSet())
+            assertEquals(listOf("e1"), outcome.dropped.map { it.eid })
+            assertTrue("conflicted record must not be uploaded by reconcile", outcome.uploaded.isEmpty())
+            assertFalse("real-time upload must see record dropped and return false", realtimeUploaded)
+            assertEquals("no update request should be sent for conflicted record", 0, updateCalls.get())
+            assertTrue(local.pendingProgress.isEmpty())
+        } finally {
+            releaseList.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun concurrentMarkPlayedForSameAccountSerializesInOrderAndRechecksGuard() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val firstInFlight = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val observedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var secondHitWhileFirstInFlight = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/episode-played/create") return MockResponse().setResponseCode(404)
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"eid\":\"e1\"") -> {
+                        observedOrder += "e1"
+                        firstInFlight.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"e2\"") -> {
+                        if (releaseFirst.count > 0) secondHitWhileFirstInFlight = true
+                        observedOrder += "e2"
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"e3\"") -> {
+                        observedOrder += "e3"
+                        MockResponse().setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val ep1 = Episode("e1", "p1", "单集1", durationSec = 1800)
+            val ep2 = Episode("e2", "p2", "单集2", durationSec = 1800)
+            val ep3 = Episode("e3", "p3", "单集3", durationSec = 1800)
+            val allowThird = java.util.concurrent.atomic.AtomicBoolean(true)
+
+            val job1 = async(Dispatchers.IO) { repo.markPlayed(ep1, "acct_a") }
+            assertTrue("first markPlayed should reach server", firstInFlight.await(3, TimeUnit.SECONDS))
+
+            val job2 = async(Dispatchers.IO) { repo.markPlayed(ep2, "acct_a") }
+            val job3 = async(Dispatchers.IO) { repo.markPlayed(ep3, "acct_a") { allowThird.get() } }
+            delay(80)
+            assertEquals("second markPlayed must wait on per-account historyLock", listOf("e1"), observedOrder.toList())
+
+            // Invalidate guard for ep3 while it is queued on historyLock
+            allowThird.set(false)
+            releaseFirst.countDown()
+
+            job1.await()
+            job2.await()
+            job3.await()
+
+            assertFalse("second markPlayed must not overtake first", secondHitWhileFirstInFlight)
+            assertEquals("e1 then e2 in order, e3 skipped by re-checked guard", listOf("e1", "e2"), observedOrder.toList())
+
+            // Dedupe marker must reflect e2 (last completed markPlayed), so repeating ep2 sends no request
+            repo.markPlayed(ep2, "acct_a")
+            assertEquals("duplicate ep2 should be deduped", listOf("e1", "e2"), observedOrder.toList())
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun syncReadPathsBindExpectedAccountDuringBuildWindow() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val seenTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seenTokens += "${request.path}:${request.getHeader("x-jike-access-token").orEmpty()}"
+                return MockResponse().setBody("""{"data":[]}""")
+            }
+        }
+        server.start()
+        val lockHeld = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, local, accounts)
+            val ep = Episode("e1", "p1", "单集1", durationSec = 1800)
+
+            // Hold refreshLock so sync read calls pass outer guard() and suspend inside XyzApi.buildBound()
+            val switchJob = async(Dispatchers.IO) {
+                api.withAuthLock {
+                    lockHeld.countDown()
+                    releaseLock.await(5, TimeUnit.SECONDS)
+                    accounts.activate("acct_b")
+                }
+            }
+            assertTrue("authLock should be acquired", lockHeld.await(3, TimeUnit.SECONDS))
+
+            val fastJob = async(Dispatchers.IO) { runCatching { repo.episodeRemoteProgressFast(ep, "acct_a") } }
+            val snapJob = async(Dispatchers.IO) { runCatching { repo.remoteSyncSnapshot("e1", "acct_a") } }
+            delay(80)
+
+            releaseLock.countDown()
+            switchJob.await()
+
+            val fastRes = fastJob.await()
+            val snapRes = snapJob.await()
+            assertTrue("episodeRemoteProgressFast must fail with AccountSwitchedException, got $fastRes", fastRes.exceptionOrNull() is AccountSwitchedException)
+            assertTrue("remoteSyncSnapshot must fail with AccountSwitchedException, got $snapRes", snapRes.exceptionOrNull() is AccountSwitchedException)
+            assertEquals("no sync read request should be sent with acct_b credentials", emptyList<String>(), seenTokens.toList())
+        } finally {
+            releaseLock.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun syncReadPathsAbortOnAccountSwitchDuring401RetryWindow() = runBlocking {
+        // 1) episodeRemoteProgressFast: 401 -> refresh in flight -> account switched to acct_b before retry buildBound
+        run {
+            val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+            val progressTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/playback-progress/list" -> {
+                        progressTokens += request.getHeader("x-jike-access-token").orEmpty()
+                        if (progressTokens.size == 1) MockResponse().setResponseCode(401)
+                        else MockResponse().setBody("""{"data":[]}""")
+                    }
+                    "/app_auth_tokens.refresh" -> {
+                        accounts.activate("acct_b")
+                        MockResponse()
+                            .addHeader("x-jike-access-token", "tok-acct_a-new")
+                            .addHeader("x-jike-refresh-token", "ref-acct_a-new")
+                            .setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            try {
+                val base = server.url("").toString().trimEnd('/')
+                val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+                val ep = Episode("e1", "p1", "单集1", durationSec = 1800)
+
+                val res = runCatching { repo.episodeRemoteProgressFast(ep, "acct_a") }
+                assertTrue("expected AccountSwitchedException on 401 retry, got $res", res.exceptionOrNull() is AccountSwitchedException)
+                assertEquals("only initial acct_a attempt should be sent", listOf("tok-acct_a"), progressTokens.toList())
+            } finally {
+                server.shutdown()
+            }
+        }
+
+        // 2) remoteSyncSnapshot (history): 401 -> refresh in flight -> account switched to acct_b before retry buildBound
+        run {
+            val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+            val historyTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/episode-played/list-history" -> {
+                        historyTokens += request.getHeader("x-jike-access-token").orEmpty()
+                        if (historyTokens.size == 1) MockResponse().setResponseCode(401)
+                        else MockResponse().setBody("""{"data":[]}""")
+                    }
+                    "/app_auth_tokens.refresh" -> {
+                        accounts.activate("acct_b")
+                        MockResponse()
+                            .addHeader("x-jike-access-token", "tok-acct_a-new")
+                            .addHeader("x-jike-refresh-token", "ref-acct_a-new")
+                            .setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            try {
+                val base = server.url("").toString().trimEnd('/')
+                val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+
+                val res = runCatching { repo.remoteSyncSnapshot(currentEid = null, account = "acct_a") }
+                assertTrue("expected AccountSwitchedException on history 401 retry, got $res", res.exceptionOrNull() is AccountSwitchedException)
+                assertEquals("only initial acct_a history attempt should be sent", listOf("tok-acct_a"), historyTokens.toList())
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun rapidSwitchABAMarkPlayedDoesNotFalseDedupeSecondA() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val bInFlight = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        val observedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/episode-played/create") return MockResponse().setResponseCode(404)
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"eid\":\"eA\"") -> {
+                        observedOrder += "eA"
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"eB\"") -> {
+                        observedOrder += "eB"
+                        bInFlight.countDown()
+                        releaseB.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val epA = Episode("eA", "pA", "单集A", durationSec = 1800)
+            val epB = Episode("eB", "pB", "单集B", durationSec = 1800)
+            val activeEid = java.util.concurrent.atomic.AtomicReference("eA")
+
+            // 1. Report A -> lastHistoryEid = eA
+            repo.markPlayed(epA, "acct_a") { activeEid.get() == "eA" }
+            assertEquals(listOf("eA"), observedOrder.toList())
+
+            // 2. Switch to B; B reaches server and stalls before response returns
+            activeEid.set("eB")
+            val jobB = async(Dispatchers.IO) { repo.markPlayed(epB, "acct_a") { activeEid.get() == "eB" } }
+            assertTrue("B markPlayed should reach server", bInFlight.await(3, TimeUnit.SECONDS))
+
+            // 3. Rapidly switch back to A while B's response is still in flight (B's guard is now false)
+            activeEid.set("eA")
+            val jobA2 = async(Dispatchers.IO) { repo.markPlayed(epA, "acct_a") { activeEid.get() == "eA" } }
+            delay(50)
+
+            // 4. B returns 200 and must update lastHistoryEid to eB even though B's session guard is false,
+            //    so queued A2 is not falsely deduped and reports eA again
+            releaseB.countDown()
+            jobB.await()
+            jobA2.await()
+
+            assertEquals("server history must receive A -> B -> A without false dedupe", listOf("eA", "eB", "eA"), observedOrder.toList())
+        } finally {
+            releaseB.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun reconcileAndFlushPendingDoesNotReportConcurrentlyStagedUnqueriedPendingAsHeld() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val listInFlight = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val errListInFlight = CountDownLatch(1)
+        val errReleaseList = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    listInFlight.countDown()
+                    releaseList.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"data":[{"eid":"eOld","progress":80,"playedAt":"2026-12-17T08:00:00.000Z"}]}""")
+                }
+                "/v1/playback-progress/update" -> MockResponse().setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            repo.stagePendingProgress(Episode("eOld", "pOld", "旧集", durationSec = 1800), 100, "acct_a", t1, 80)
+
+            val conflicts = mutableSetOf<String>()
+            val flushJob = async(Dispatchers.IO) {
+                repo.reconcileAndFlushPending("acct_a", onConflicts = { conflicts += it })
+            }
+            assertTrue("eOld backfill should reach server", listInFlight.await(3, TimeUnit.SECONDS))
+
+            // Stage an unqueried newly verified episode eB while eOld backfill is in flight
+            repo.stagePendingProgress(Episode("eB", "pB", "新集B", durationSec = 1800), 360, "acct_a", t1, 300)
+            releaseList.countDown()
+
+            val outcome = flushJob.await()
+            assertEquals(listOf("eOld"), outcome.uploaded.map { it.eid })
+            assertTrue("unqueried eB must not be included in FlushOutcome.held", outcome.held.isEmpty())
+            assertTrue("unqueried eB must not be reported in onConflicts", conflicts.isEmpty())
+            assertEquals("unqueried eB must remain in local pending queue", listOf("eB"), local.pendingProgress.map { it.eid })
+
+            // Error path: backfill fails for eOld2 while eC is staged concurrently -> eC must still not be in held
+            local.updatePending("acct_a") { emptyList() }
+            repo.stagePendingProgress(Episode("eOld2", "pOld2", "旧集2", durationSec = 1800), 100, "acct_a", t1, 80)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    errListInFlight.countDown()
+                    errReleaseList.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(500)
+                }
+            }
+            val errFlushJob = async(Dispatchers.IO) { repo.reconcileAndFlushPending("acct_a") }
+            assertTrue("eOld2 backfill should reach server", errListInFlight.await(3, TimeUnit.SECONDS))
+            repo.stagePendingProgress(Episode("eC", "pC", "新集C", durationSec = 1800), 200, "acct_a", t1, 150)
+            errReleaseList.countDown()
+
+            val errOutcome = errFlushJob.await()
+            assertEquals(listOf("eOld2"), errOutcome.held.map { it.eid })
+            assertTrue("concurrently staged eC must not be in error FlushOutcome.held", errOutcome.held.none { it.eid == "eC" })
+            assertTrue("eC must remain in local pending queue", local.pendingProgress.any { it.eid == "eC" })
+        } finally {
+            releaseList.countDown()
+            errReleaseList.countDown()
+            server.shutdown()
         }
     }
 }

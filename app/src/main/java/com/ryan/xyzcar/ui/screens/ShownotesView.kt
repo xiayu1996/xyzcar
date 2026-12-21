@@ -1,5 +1,8 @@
 package com.ryan.xyzcar.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -45,6 +48,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +79,7 @@ import com.ryan.xyzcar.ui.components.LocalCoverOverride
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 internal fun ShownotesView(
@@ -96,10 +101,11 @@ internal fun ShownotesView(
     val heading = if (darkGlass) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge
     val titleColor = if (darkGlass) Color.White.copy(alpha = 0.90f) else Color.Unspecified
     val weight = if (darkGlass) FontWeight.Bold else null
+    val seekEnabled = !ep.paid
     if (blocks.isNotEmpty() || chapters.isEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(if (darkGlass) 12.dp else 10.dp)) {
             Text("节目简介", color = titleColor, style = heading, fontWeight = weight)
-            RichShownotesContent(ep.eid, blocks, darkGlass, accent, onSeek, onOpenPodcast, onOpenEpisode)
+            RichShownotesContent(ep.eid, blocks, darkGlass, accent, seekEnabled, onSeek, onOpenPodcast, onOpenEpisode)
         }
     }
     if (chapters.isNotEmpty()) {
@@ -111,7 +117,7 @@ internal fun ShownotesView(
                     style = (if (darkGlass) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge).merge(NumberStyle),
                 )
             }
-            ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, onSeek)
+            ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, seekEnabled, onSeek)
         }
     }
 }
@@ -122,10 +128,14 @@ private fun RichShownotesContent(
     blocks: List<ShownotesParser.ContentBlock>,
     darkGlass: Boolean,
     linkColor: Color,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
 ) {
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    val latestOnOpenPodcast by rememberUpdatedState(onOpenPodcast)
+    val latestOnOpenEpisode by rememberUpdatedState(onOpenEpisode)
     val textColor = if (darkGlass) Color.White.copy(alpha = 0.84f) else MaterialTheme.colorScheme.onSurface
     val imagePlaceholder = if (darkGlass) Color.White.copy(alpha = 0.08f) else Xyz.fill
     val imageBorder = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.border
@@ -143,8 +153,14 @@ private fun RichShownotesContent(
         blocks.forEachIndexed { idx, block ->
             when (block) {
                 is ShownotesParser.ContentBlock.RichText -> {
-                    val spanned = remember(eid, idx, block.html) {
-                        buildSpannedBlock(block.html, onSeek, onOpenPodcast, onOpenEpisode)
+                    val spanned = remember(eid, idx, block.html, seekEnabled) {
+                        buildSpannedBlock(
+                            html = block.html,
+                            seekEnabled = seekEnabled,
+                            onSeek = { latestOnSeek(it) },
+                            onOpenPodcast = { latestOnOpenPodcast(it) },
+                            onOpenEpisode = { latestOnOpenEpisode(it) },
+                        )
                     }
                     AndroidView(
                         modifier = Modifier.fillMaxWidth(),
@@ -229,8 +245,36 @@ internal val XYZ_LINK = Regex(
     """^(?i:(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*xiaoyuzhoufm\.com)/(podcast|episode)/([0-9a-zA-Z]+)(?=[/?#]|$)""",
 )
 
+internal fun normalizeSafeExternalUrl(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val authorityStart = when {
+        trimmed.startsWith("http://", ignoreCase = true) -> 7
+        trimmed.startsWith("https://", ignoreCase = true) -> 8
+        else -> return null
+    }
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    // 拦截 OkHttp 静默折叠多余斜杠/反斜杠导致把路径首段解析成 host 的畸形 URL
+    val firstAuthorityChar = trimmed.getOrNull(authorityStart) ?: return null
+    if (firstAuthorityChar in "/\\?#@:") return null
+    val parsed = trimmed.toHttpUrlOrNull() ?: return null
+    if ((parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.isEmpty()) return null
+    return parsed.toString()
+}
+
+internal fun launchExternalActivitySafely(launch: () -> Unit): Boolean = try {
+    launch()
+    true
+} catch (_: ActivityNotFoundException) {
+    // 车机多半没有浏览器，静默忽略避免崩溃
+    false
+} catch (_: SecurityException) {
+    // 车机系统限制外部 Activity 启动时静默忽略避免崩溃
+    false
+}
+
 private fun buildSpannedBlock(
     html: String,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
@@ -238,31 +282,48 @@ private fun buildSpannedBlock(
     val spanned = SpannableStringBuilder(HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT))
     while (spanned.isNotEmpty() && spanned.first().isWhitespace()) spanned.delete(0, 1)
     while (spanned.isNotEmpty() && spanned.last().isWhitespace()) spanned.delete(spanned.length - 1, spanned.length)
-    // 小宇宙节目 / 单集链接在应用内打开：车机多半没有浏览器
+    // 小宇宙节目 / 单集链接在应用内打开；外部链接仅放行 http(s) 且限制可浏览目标，其余协议移除点击行为
     spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
-        val m = XYZ_LINK.find(span.url) ?: return@forEach
-        val (kind, id) = m.destructured
         val start = spanned.getSpanStart(span)
         val end = spanned.getSpanEnd(span)
         spanned.removeSpan(span)
-        spanned.setSpan(object : ClickableSpan() {
-            override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
-            override fun updateDrawState(ds: TextPaint) {
-                super.updateDrawState(ds)
-                ds.isUnderlineText = false
-                ds.isFakeBoldText = true
+        if (start < 0 || end < start) return@forEach
+        val rawUrl = span.url?.trim().orEmpty()
+        val m = XYZ_LINK.find(rawUrl)
+        if (m != null) {
+            val (kind, id) = m.destructured
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
+                override fun updateDrawState(ds: TextPaint) {
+                    super.updateDrawState(ds)
+                    ds.isUnderlineText = false
+                    ds.isFakeBoldText = true
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else {
+            val safeUrl = normalizeSafeExternalUrl(rawUrl)
+            if (safeUrl != null) {
+                spanned.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                        launchExternalActivitySafely { widget.context.startActivity(intent) }
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-        }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
-    ShownotesParser.timestamps(spanned.toString()).forEach { st ->
-        spanned.setSpan(object : ClickableSpan() {
-            override fun onClick(widget: View) = onSeek(st.seconds * 1000L)
-            override fun updateDrawState(ds: TextPaint) {
-                super.updateDrawState(ds)
-                ds.isUnderlineText = false
-                ds.isFakeBoldText = true
-            }
-        }, st.start, st.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    if (seekEnabled) {
+        ShownotesParser.timestamps(spanned.toString()).forEach { st ->
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) = onSeek(st.seconds * 1000L)
+                override fun updateDrawState(ds: TextPaint) {
+                    super.updateDrawState(ds)
+                    ds.isUnderlineText = false
+                    ds.isFakeBoldText = true
+                }
+            }, st.start, st.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
     return spanned
 }
@@ -278,6 +339,7 @@ private fun ChapterList(
     playing: Boolean,
     accent: Color,
     darkGlass: Boolean,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -293,7 +355,8 @@ private fun ChapterList(
                 playing = playing && i == activeIdx,
                 accent = accent,
                 darkGlass = darkGlass,
-                onClick = { onSeek(ch.seconds * 1000L) },
+                enabled = seekEnabled,
+                onClick = { if (seekEnabled) onSeek(ch.seconds * 1000L) },
             )
         }
     }
@@ -308,6 +371,7 @@ private fun SpotifyChapterRow(
     playing: Boolean,
     accent: Color,
     darkGlass: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val x = Xyz
@@ -350,7 +414,7 @@ private fun SpotifyChapterRow(
             .clip(RoundedCornerShape(16.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(16.dp))
-            .pressable(pressedScale = 0.985f) { onClick() }
+            .pressable(enabled = enabled, pressedScale = 0.985f) { onClick() }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

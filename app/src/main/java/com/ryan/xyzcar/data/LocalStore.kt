@@ -24,6 +24,12 @@ data class LastPlayed(
 )
 
 @Serializable
+data class AuthExpiryNotice(
+    val accountNickname: String,
+    val expiredAtMs: Long,
+)
+
+@Serializable
 data class PendingProgress(
     val eid: String,
     val pid: String,
@@ -68,15 +74,19 @@ private val OLD_SIZE_SCALES = listOf(0.8f, 0.9f, 1.0f, 1.15f, 1.3f)
 /** [SCOPED] 和列表缓存按账号存（键名加 @槽位，[AccountStore.MAIN] 沿用原键名），其余设置整台车机共用 */
 class LocalStore internal constructor(
     private val prefs: SharedPreferences,
+    private val playbackPrefs: SharedPreferences = prefs,
     private val account: () -> String? = { AccountStore.MAIN },
 ) : RepoLocalStore {
     constructor(context: Context, account: () -> String? = { AccountStore.MAIN }) : this(
-        context.getSharedPreferences("local_state", Context.MODE_PRIVATE),
-        account,
+        prefs = context.getSharedPreferences("local_state", Context.MODE_PRIVATE),
+        playbackPrefs = context.getSharedPreferences("playback_state", Context.MODE_PRIVATE),
+        account = account,
     )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val queueCache = HashMap<String, List<Episode>>()
+    private val lastPlayedCache = HashMap<String, LastPlayed?>()
+    private val playbackLock = Any()
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
     private fun scoped(key: String, id: String? = account()): String = when (id) {
@@ -94,8 +104,49 @@ class LocalStore internal constructor(
     }
 
     var lastPlayed: LastPlayed?
-        get() = getScopedJson("last_played")
-        set(v) = putScopedJson("last_played", v)
+        get() = synchronized(playbackLock) {
+            val key = scoped("last_played")
+            if (lastPlayedCache.containsKey(key)) return@synchronized lastPlayedCache[key]
+            val raw = playbackPrefs.getString(key, null)
+            if (raw != null) {
+                val decoded = runCatching { json.decodeFromString<LastPlayed>(raw) }.getOrNull()
+                lastPlayedCache[key] = decoded
+                return@synchronized decoded
+            }
+            if (playbackPrefs !== prefs) {
+                val legacy = prefs.getString(key, null)
+                if (legacy != null) {
+                    val decoded = runCatching { json.decodeFromString<LastPlayed>(legacy) }.getOrNull()
+                    if (decoded != null) {
+                        if (playbackPrefs.edit().putString(key, legacy).commit()) {
+                            prefs.edit().remove(key).apply()
+                            lastPlayedCache[key] = decoded
+                        }
+                        return@synchronized decoded
+                    }
+                    // 损坏旧数据不盲删，仅缓存为 null 避免重复反序列化
+                    lastPlayedCache[key] = null
+                    return@synchronized null
+                }
+            }
+            lastPlayedCache[key] = null
+            null
+        }
+        set(v) = synchronized(playbackLock) {
+            val key = scoped("last_played")
+            lastPlayedCache[key] = v
+            val encoded = v?.let { json.encodeToString(it) }
+            if (playbackPrefs !== prefs && prefs.contains(key)) {
+                if (v == null) {
+                    playbackPrefs.edit().putString(key, null).apply()
+                    prefs.edit().remove(key).apply()
+                } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
+                    prefs.edit().remove(key).apply()
+                }
+            } else {
+                playbackPrefs.edit().putString(key, encoded).apply()
+            }
+        }
 
     override var queue: List<Episode>
         get() = synchronized(queueCache) {
@@ -143,15 +194,35 @@ class LocalStore internal constructor(
         get() = prefs.getBoolean("auto_fresh", false)
         set(v) = prefs.edit().putBoolean("auto_fresh", v).apply()
 
+    /** 跳过静音片段；默认关，整台车机共用 */
+    var skipSilence: Boolean
+        get() = prefs.getBoolean("skip_silence", false)
+        set(v) = prefs.edit().putBoolean("skip_silence", v).apply()
+
+    /** 人声增强（LoudnessEnhancer）；默认关，整台车机共用 */
+    var voiceBoost: Boolean
+        get() = prefs.getBoolean("voice_boost", false)
+        set(v) = prefs.edit().putBoolean("voice_boost", v).apply()
+
     @Synchronized
     override fun dropAccount(id: String) {
         synchronized(queueCache) {
-            val e = prefs.edit()
-            prefs.all.keys.filter { k ->
-                if (id == AccountStore.MAIN) k in SCOPED || (k.startsWith("cache_") && '@' !in k) else k.endsWith("@$id")
-            }.forEach { e.remove(it) }
-            e.apply()
-            queueCache.remove(scoped("queue", id))
+            synchronized(playbackLock) {
+                val e = prefs.edit()
+                prefs.all.keys.filter { k ->
+                    if (id == AccountStore.MAIN) k in SCOPED || (k.startsWith("cache_") && '@' !in k) else k.endsWith("@$id")
+                }.forEach { e.remove(it) }
+                e.apply()
+                if (playbackPrefs !== prefs) {
+                    val pe = playbackPrefs.edit()
+                    playbackPrefs.all.keys.filter { k ->
+                        if (id == AccountStore.MAIN) k in SCOPED else k.endsWith("@$id")
+                    }.forEach { pe.remove(it) }
+                    pe.apply()
+                }
+                queueCache.remove(scoped("queue", id))
+                lastPlayedCache.remove(scoped("last_played", id))
+            }
         }
     }
 
@@ -223,6 +294,16 @@ class LocalStore internal constructor(
     var speed: Float
         get() = prefs.getFloat("speed", 1f)
         set(v) = prefs.edit().putFloat("speed", v).apply()
+
+    /** 单账号登录过期提示：整机持久化，直至重新登录成功或进演示模式后清除 */
+    var authExpiryNotice: AuthExpiryNotice?
+        get() = prefs.getString("auth_expiry_notice", null)?.let { runCatching { json.decodeFromString<AuthExpiryNotice>(it) }.getOrNull() }
+        set(v) = prefs.edit().putString("auth_expiry_notice", v?.let { json.encodeToString(it) }).apply()
+
+    /** 是否已向系统申请过通知权限（API 33+ 首次起播时最多申请一次） */
+    var notificationPermissionRequested: Boolean
+        get() = prefs.getBoolean("notification_permission_requested", false)
+        set(v) = prefs.edit().putBoolean("notification_permission_requested", v).apply()
 
     override fun putCache(key: String, value: String) = prefs.edit().putString(scoped("cache_$key"), value).putLong(scoped("cache_ts_$key"), System.currentTimeMillis()).apply()
     override fun getCache(key: String): Pair<String, Long>? {

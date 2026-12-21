@@ -2,6 +2,7 @@ package com.ryan.xyzcar
 
 import android.content.SharedPreferences
 import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.AuthExpiryNotice
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.LocalStore
@@ -21,13 +22,31 @@ class LocalStoreTest {
         private val data = LinkedHashMap<String, Any>()
         private val listeners = LinkedHashSet<SharedPreferences.OnSharedPreferenceChangeListener>()
         val putStringLog = mutableListOf<Pair<String, String?>>()
+        var writeCount = 0
+            private set
+        var readCount = 0
+            private set
+        var failCommits = false
+
+        @Synchronized
+        fun resetWriteStats() {
+            putStringLog.clear()
+            writeCount = 0
+        }
+
+        @Synchronized
+        fun resetReadStats() {
+            readCount = 0
+        }
 
         @Synchronized
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
 
         @Synchronized
-        override fun getString(key: String, defValue: String?): String? =
-            data[key] as? String ?: defValue
+        override fun getString(key: String, defValue: String?): String? {
+            readCount++
+            return data[key] as? String ?: defValue
+        }
 
         @Synchronized
         @Suppress("UNCHECKED_CAST")
@@ -117,12 +136,16 @@ class LocalStoreTest {
             }
 
             override fun commit(): Boolean {
+                if (failCommits) return false
                 apply()
                 return true
             }
 
             override fun apply() {
                 synchronized(this@InMemorySharedPreferences) {
+                    if (clearRequested || updates.isNotEmpty()) {
+                        writeCount++
+                    }
                     if (clearRequested) data.clear()
                     for ((k, v) in updates) {
                         if (v == null) data.remove(k) else data[k] = v
@@ -357,5 +380,353 @@ class LocalStoreTest {
         val rejected = (1..120).map { "ep-$it" }
         store.autoRejected = rejected
         assertEquals((21..120).map { "ep-$it" }, store.autoRejected)
+    }
+
+    @Test
+    fun lastPlayedMigratesOnceFromLocalStateToPlaybackStateAcrossAllScopes() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+
+        // Seed legacy entries in local_state only
+        val legacyStore = LocalStore(localPrefs) { activeAccount }
+        val mainPlayed = LastPlayed(sampleEpisode("main"), 11_000L, savedAt = 100L)
+        val nonePlayed = LastPlayed(sampleEpisode("none"), 22_000L, savedAt = 200L)
+        val slot2Played = LastPlayed(sampleEpisode("slot2"), 33_000L, savedAt = 300L)
+        activeAccount = AccountStore.MAIN
+        legacyStore.lastPlayed = mainPlayed
+        legacyStore.putCache("subs", """[{"pid":"p1"}]""")
+        activeAccount = null
+        legacyStore.lastPlayed = nonePlayed
+        activeAccount = "slot2"
+        legacyStore.lastPlayed = slot2Played
+
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+
+        // MAIN migrates on first read
+        activeAccount = AccountStore.MAIN
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played"))
+        assertFalse(localPrefs.contains("last_played"))
+        localPrefs.resetWriteStats()
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // @none migrates on first read
+        activeAccount = null
+        assertEquals(nonePlayed, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played@none"))
+        assertFalse(localPrefs.contains("last_played@none"))
+        localPrefs.resetWriteStats()
+        assertEquals(nonePlayed, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // @slot2 migrates on first read
+        activeAccount = "slot2"
+        assertEquals(slot2Played, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played@slot2"))
+        assertFalse(localPrefs.contains("last_played@slot2"))
+        localPrefs.resetWriteStats()
+        assertEquals(slot2Played, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // Cached subscriptions in local_state remain intact
+        activeAccount = AccountStore.MAIN
+        assertEquals("""[{"pid":"p1"}]""", store.getCache("subs")?.first)
+    }
+
+    @Test
+    fun lastPlayedWritesOnlyToPlaybackStateWithoutTouchingLocalState() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+
+        store.putCache("subs", """[{"pid":"p1","title":"Podcast"}]""")
+        localPrefs.resetWriteStats()
+        playbackPrefs.resetWriteStats()
+
+        val ep = sampleEpisode("e1")
+        repeat(5) { i ->
+            store.lastPlayed = LastPlayed(ep, positionMs = (i + 1) * 5_000L, savedAt = 1000L + i)
+        }
+        assertEquals(0, localPrefs.writeCount)
+        assertTrue(localPrefs.putStringLog.isEmpty())
+        assertEquals(5, playbackPrefs.writeCount)
+        assertEquals(25_000L, store.lastPlayed?.positionMs)
+        assertEquals("""[{"pid":"p1","title":"Podcast"}]""", store.getCache("subs")?.first)
+
+        store.lastPlayed = null
+        assertEquals(0, localPrefs.writeCount)
+        assertNull(store.lastPlayed)
+        assertFalse(playbackPrefs.contains("last_played"))
+    }
+
+    @Test
+    fun writingNullLastPlayedClearsUnmigratedLegacyKeySoItCannotResurrect() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        LocalStore(localPrefs) { AccountStore.MAIN }.lastPlayed =
+            LastPlayed(sampleEpisode("legacy"), 5_000L, savedAt = 10L)
+        assertTrue(localPrefs.contains("last_played"))
+
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+        store.lastPlayed = null
+
+        assertFalse(localPrefs.contains("last_played"))
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertNull(store.lastPlayed)
+    }
+
+    @Test
+    fun dropAccountClearsBothLocalStateAndPlaybackStateWithoutAffectingOtherAccounts() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+
+        activeAccount = AccountStore.MAIN
+        store.lastPlayed = LastPlayed(sampleEpisode("main"), 1_000L, savedAt = 1L)
+        store.queue = listOf(sampleEpisode("main-q"))
+        store.putCache("subs", "main-subs")
+
+        activeAccount = "slot2"
+        store.lastPlayed = LastPlayed(sampleEpisode("slot2"), 2_000L, savedAt = 2L)
+        store.queue = listOf(sampleEpisode("slot2-q"))
+        store.putCache("subs", "slot2-subs")
+
+        // Unmigrated legacy entry for slot3 in local_state
+        localPrefs.edit().putString("last_played@slot3", """{"episode":{"eid":"s3"},"positionMs":3000}""").apply()
+
+        store.dropAccount("slot2")
+        assertFalse(playbackPrefs.contains("last_played@slot2"))
+        assertFalse(localPrefs.contains("queue@slot2"))
+        assertFalse(localPrefs.contains("cache_subs@slot2"))
+        assertTrue(playbackPrefs.contains("last_played"))
+        assertTrue(localPrefs.contains("queue"))
+        assertTrue(localPrefs.contains("cache_subs"))
+
+        store.dropAccount("slot3")
+        assertFalse(localPrefs.contains("last_played@slot3"))
+
+        store.dropAccount(AccountStore.MAIN)
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertFalse(localPrefs.contains("queue"))
+        assertFalse(localPrefs.contains("cache_subs"))
+    }
+
+    @Test
+    fun lastPlayedMigrationFailureKeepsLegacyEntryAndRetriesLater() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        val mainPlayed = LastPlayed(sampleEpisode("main"), 15_000L, savedAt = 100L)
+        LocalStore(localPrefs) { AccountStore.MAIN }.lastPlayed = mainPlayed
+
+        playbackPrefs.failCommits = true
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+
+        // First read decodes legacy entry, fails to commit to playback_state, and keeps legacy key intact
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertTrue(localPrefs.contains("last_played"))
+
+        // Simulated restart with fresh playback_state still recovers the legacy resume point
+        val freshPlaybackPrefs = InMemorySharedPreferences()
+        val restartedStore = LocalStore(localPrefs, freshPlaybackPrefs) { AccountStore.MAIN }
+        assertEquals(mainPlayed, restartedStore.lastPlayed)
+        assertTrue(freshPlaybackPrefs.contains("last_played"))
+        assertFalse(localPrefs.contains("last_played"))
+
+        // Also verify transient commit failure on the same store recovers once commits succeed
+        val retryLocalPrefs = InMemorySharedPreferences()
+        val retryPlaybackPrefs = InMemorySharedPreferences()
+        LocalStore(retryLocalPrefs) { AccountStore.MAIN }.lastPlayed = mainPlayed
+        retryPlaybackPrefs.failCommits = true
+        val retryStore = LocalStore(retryLocalPrefs, retryPlaybackPrefs) { AccountStore.MAIN }
+
+        assertEquals(mainPlayed, retryStore.lastPlayed)
+        assertTrue(retryLocalPrefs.contains("last_played"))
+
+        retryPlaybackPrefs.failCommits = false
+        assertEquals(mainPlayed, retryStore.lastPlayed)
+        assertTrue(retryPlaybackPrefs.contains("last_played"))
+        assertFalse(retryLocalPrefs.contains("last_played"))
+    }
+
+    @Test
+    fun lastPlayedWriteFailureWithUnmigratedLegacyKeepsLegacyEntry() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        val legacyPlayed = LastPlayed(sampleEpisode("legacy"), 10_000L, savedAt = 100L)
+        LocalStore(localPrefs) { AccountStore.MAIN }.lastPlayed = legacyPlayed
+
+        playbackPrefs.failCommits = true
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+        store.lastPlayed = LastPlayed(sampleEpisode("new"), 20_000L, savedAt = 200L)
+
+        // Commit to playback_state failed, so legacy key must remain intact rather than being deleted
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertTrue(localPrefs.contains("last_played"))
+    }
+
+    @Test
+    fun corruptLegacyLastPlayedIsNotDeletedOnReadAndClearedOnExplicitClearOrDrop() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        localPrefs.edit()
+            .putString("last_played", "{corrupt-json-main")
+            .putString("last_played@slot2", "{corrupt-json-slot2")
+            .apply()
+
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+
+        // Reading corrupt legacy JSON returns null without deleting the legacy key
+        assertNull(store.lastPlayed)
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertTrue(localPrefs.contains("last_played"))
+
+        // Subsequent reads hit the null memory cache without re-reading SharedPreferences
+        localPrefs.resetReadStats()
+        playbackPrefs.resetReadStats()
+        assertNull(store.lastPlayed)
+        assertEquals(0, localPrefs.readCount)
+        assertEquals(0, playbackPrefs.readCount)
+
+        // Explicit clear removes legacy key to prevent resurrection
+        store.lastPlayed = null
+        assertFalse(localPrefs.contains("last_played"))
+
+        // dropAccount removes corrupt legacy key for that account
+        store.dropAccount("slot2")
+        assertFalse(localPrefs.contains("last_played@slot2"))
+    }
+
+    @Test
+    fun lastPlayedMemoryCacheEliminatesRepeatedReadsAndIsolatesAccounts() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+
+        val mainPlayed = LastPlayed(sampleEpisode("main"), 11_000L, savedAt = 100L)
+        val slot2Played = LastPlayed(sampleEpisode("slot2"), 22_000L, savedAt = 200L)
+
+        // Seed playback_state directly via a separate writer instance
+        val writer = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+        activeAccount = AccountStore.MAIN
+        writer.lastPlayed = mainPlayed
+        activeAccount = "slot2"
+        writer.lastPlayed = slot2Played
+
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+        playbackPrefs.resetReadStats()
+        localPrefs.resetReadStats()
+
+        // First read for MAIN hydrates memory cache from playback_state
+        activeAccount = AccountStore.MAIN
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertEquals(1, playbackPrefs.readCount)
+        assertEquals(0, localPrefs.readCount)
+
+        // Repeated reads for MAIN hit memory cache (0 SharedPreferences reads)
+        playbackPrefs.resetReadStats()
+        repeat(5) {
+            assertEquals(mainPlayed, store.lastPlayed)
+        }
+        assertEquals(0, playbackPrefs.readCount)
+        assertEquals(0, localPrefs.readCount)
+
+        // Switching to slot2 hydrates slot2 independently without affecting MAIN cache
+        activeAccount = "slot2"
+        assertEquals(slot2Played, store.lastPlayed)
+        assertEquals(1, playbackPrefs.readCount)
+        playbackPrefs.resetReadStats()
+        assertEquals(slot2Played, store.lastPlayed)
+        assertEquals(0, playbackPrefs.readCount)
+
+        activeAccount = AccountStore.MAIN
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertEquals(0, playbackPrefs.readCount)
+
+        // Writing updates the memory cache immediately (0 reads on subsequent get)
+        val updatedMain = mainPlayed.copy(positionMs = 99_000L, savedAt = 300L)
+        store.lastPlayed = updatedMain
+        playbackPrefs.resetReadStats()
+        assertEquals(updatedMain, store.lastPlayed)
+        assertEquals(0, playbackPrefs.readCount)
+
+        // Explicit clear updates the memory cache to null (0 reads on subsequent get)
+        store.lastPlayed = null
+        playbackPrefs.resetReadStats()
+        assertNull(store.lastPlayed)
+        assertEquals(0, playbackPrefs.readCount)
+
+        // dropAccount evicts slot2 from memory cache and disk without disturbing MAIN
+        store.lastPlayed = updatedMain
+        store.dropAccount("slot2")
+        activeAccount = "slot2"
+        assertNull(store.lastPlayed)
+        activeAccount = AccountStore.MAIN
+        playbackPrefs.resetReadStats()
+        assertEquals(updatedMain, store.lastPlayed)
+        assertEquals(0, playbackPrefs.readCount)
+    }
+
+    @Test
+    fun audioEnhancementDefaultsAndGlobalPersistence() {
+        val prefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(prefs) { activeAccount }
+
+        assertFalse(store.skipSilence)
+        assertFalse(store.voiceBoost)
+
+        store.skipSilence = true
+        store.voiceBoost = true
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        // Device-wide settings remain shared across account switches and dropAccount
+        activeAccount = "slot2"
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        store.dropAccount(AccountStore.MAIN)
+        store.dropAccount("slot2")
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        store.skipSilence = false
+        store.voiceBoost = false
+        assertFalse(store.skipSilence)
+        assertFalse(store.voiceBoost)
+    }
+
+    @Test
+    fun authExpiryNoticeAndNotificationFlagPersistAcrossAccountsAndRestarts() {
+        val prefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(prefs) { activeAccount }
+
+        assertNull(store.authExpiryNotice)
+        assertFalse(store.notificationPermissionRequested)
+
+        val notice = AuthExpiryNotice(accountNickname = "小明", expiredAtMs = 1_700_000_000_000L)
+        store.authExpiryNotice = notice
+        store.notificationPermissionRequested = true
+
+        // Survives switching to null account (logged-out LoginScreen) and new LocalStore instance (activity/process restart)
+        activeAccount = null
+        val recreated = LocalStore(prefs) { activeAccount }
+        assertEquals(notice, recreated.authExpiryNotice)
+        assertTrue(recreated.notificationPermissionRequested)
+
+        // Clearing notice removes preference entry
+        recreated.authExpiryNotice = null
+        assertNull(recreated.authExpiryNotice)
+        assertFalse(prefs.contains("auth_expiry_notice"))
+
+        // Corrupt JSON falls back to null
+        prefs.edit().putString("auth_expiry_notice", "{broken-json").apply()
+        assertNull(recreated.authExpiryNotice)
     }
 }

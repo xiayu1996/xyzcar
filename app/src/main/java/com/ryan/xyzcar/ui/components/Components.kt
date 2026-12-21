@@ -1,5 +1,6 @@
 package com.ryan.xyzcar.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -11,15 +12,21 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,9 +57,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,7 +72,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -93,6 +106,7 @@ import coil.compose.AsyncImage
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.ThemeColor
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.theme.Dims
@@ -197,8 +211,9 @@ fun PlayButton(
     enabled: Boolean = true,
     description: String = if (playing) "暂停" else "播放",
 ) {
-    val x = Xyz
-    val accent = MaterialTheme.colorScheme.primary
+    val cs = MaterialTheme.colorScheme
+    val accent = cs.primary
+    val container = cs.primaryContainer
     val p by animateFloatAsState(progress ?: 0f, tween(600), label = "ring")
     Box(
         contentAlignment = Alignment.Center,
@@ -208,7 +223,7 @@ fun PlayButton(
             .alpha(if (enabled) 1f else 0.4f)
             .pressable(enabled, pressedScale = 0.88f, onClick = onClick),
     ) {
-        Box(Modifier.size(size).clip(CircleShape).background(x.accentFill))
+        Box(Modifier.size(size).clip(CircleShape).background(container))
         if (progress != null && progress > 0f) {
             Canvas(Modifier.size(size - 6.dp).rotate(-90f)) {
                 val w = 3.5.dp.toPx()
@@ -233,19 +248,24 @@ fun BigButton(
     secondary: Boolean = false,
     tinted: Boolean = false,
     icon: ImageVector? = null,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    borderColor: Color? = null,
     onClick: () -> Unit,
 ) {
     val x = Xyz
     val cs = MaterialTheme.colorScheme
-    val bg = when { tinted -> x.accentFill; secondary -> x.fill; else -> cs.primary }
-    val fg = when { tinted -> x.accentText; secondary -> x.text; else -> cs.onPrimary }
+    val bg = containerColor ?: when { tinted -> x.accentFill; secondary -> x.fill; else -> cs.primary }
+    val fg = contentColor ?: when { tinted -> x.accentText; secondary -> x.text; else -> cs.onPrimary }
+    val shape = RoundedCornerShape(18.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
             .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(shape)
             .background(bg)
+            .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
             .pressable(enabled) { onClick() }
             .alpha(if (enabled) 1f else 0.45f)
             .padding(horizontal = 28.dp),
@@ -400,6 +420,79 @@ fun SectionTitle(text: String, action: String? = null, onAction: (() -> Unit)? =
     }
 }
 
+/** 响应式分段标题栏：未选态用语义 token tabInactive 保证 ≥4.5:1 对比度；窄分屏下操作按钮自动换行且标签横向可滚不裁切 */
+@Composable
+fun SectionTabHeader(
+    tabs: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    action: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val x = Xyz
+    val hasAction = action != null && onAction != null
+    val tabRow: @Composable (Modifier) -> Unit = { rowModifier ->
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = rowModifier.horizontalScroll(rememberScrollState()),
+        ) {
+            tabs.forEachIndexed { i, label ->
+                val on = i == selected
+                val color by animateColorAsState(if (on) x.accent else x.tabInactive, tween(250), label = "sectionTabColor")
+                val scale by animateFloatAsState(if (on) 1f else 0.86f, tween(250), label = "sectionTabScale")
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .heightIn(min = Dims.touch)
+                        .clip(RoundedCornerShape(14.dp))
+                        .pressable(!on, pressedScale = 0.94f) { onSelect(i) }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = color,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.graphicsLayer { scaleX = scale; scaleY = scale },
+                    )
+                }
+            }
+        }
+    }
+    val actionButton: @Composable () -> Unit = {
+        if (action != null && onAction != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = Dims.touch)
+                    .clip(RoundedCornerShape(50))
+                    .pressable { onAction() }
+                    .padding(horizontal = 20.dp),
+            ) {
+                Text(action, style = MaterialTheme.typography.labelLarge, color = x.sub, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+    BoxWithConstraints(modifier.fillMaxWidth().padding(top = 20.dp, bottom = 6.dp)) {
+        val narrow = maxWidth < 520.dp
+        if (narrow && hasAction) {
+            Column(Modifier.fillMaxWidth()) {
+                tabRow(Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    actionButton()
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                tabRow(Modifier.weight(1f))
+                if (hasAction) actionButton()
+            }
+        }
+    }
+}
+
 /** [phase] 只用来区分状态，内容照常读最新数据 */
 @Composable
 fun Swap(phase: Int, modifier: Modifier = Modifier, content: @Composable (Int) -> Unit) {
@@ -419,16 +512,47 @@ fun loadPhase(loading: Boolean, error: Boolean, empty: Boolean): Int = when {
     else -> 3
 }
 
-fun highlight(text: String, words: List<String>, color: Color): AnnotatedString = buildAnnotatedString {
-    if (words.isEmpty()) { append(text); return@buildAnnotatedString }
-    val re = Regex(words.filter { it.isNotBlank() }.joinToString("|") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
-    var last = 0
-    re.findAll(text).forEach { m ->
-        append(text.substring(last, m.range.first))
-        withStyle(SpanStyle(color = color, fontWeight = FontWeight.Bold)) { append(m.value) }
-        last = m.range.last + 1
+private const val HIGHLIGHT_REGEX_CACHE_MAX_SIZE = 16
+private val highlightRegexCacheLock = Any()
+private val highlightRegexCache =
+    object : LinkedHashMap<List<String>, Regex>(HIGHLIGHT_REGEX_CACHE_MAX_SIZE + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<String>, Regex>?): Boolean =
+            size > HIGHLIGHT_REGEX_CACHE_MAX_SIZE
     }
-    append(text.substring(last))
+
+internal var highlightRegexCompileCountForTest: Int = 0
+    private set
+
+internal fun cachedHighlightRegex(words: List<String>): Regex? {
+    if (words.isEmpty()) return null
+    val nonBlank = words.filter { it.isNotBlank() }
+    if (nonBlank.isEmpty()) return null
+    synchronized(highlightRegexCacheLock) {
+        return highlightRegexCache.getOrPut(nonBlank) {
+            highlightRegexCompileCountForTest++
+            Regex(nonBlank.joinToString("|") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
+        }
+    }
+}
+
+internal fun clearHighlightRegexCacheForTest() {
+    synchronized(highlightRegexCacheLock) {
+        highlightRegexCache.clear()
+        highlightRegexCompileCountForTest = 0
+    }
+}
+
+fun highlight(text: String, words: List<String>, color: Color): AnnotatedString {
+    val re = cachedHighlightRegex(words) ?: return AnnotatedString(text)
+    return buildAnnotatedString {
+        var last = 0
+        re.findAll(text).forEach { m ->
+            append(text.substring(last, m.range.first))
+            withStyle(SpanStyle(color = color, fontWeight = FontWeight.Bold)) { append(m.value) }
+            last = m.range.last + 1
+        }
+        append(text.substring(last))
+    }
 }
 
 /** second 为 true 时用强调色（在听） */
@@ -451,6 +575,7 @@ fun EpisodeRow(
     onOpen: () -> Unit,
     onPlay: () -> Unit,
     onEnqueue: (() -> Unit)? = null,
+    onTogglePlayed: (() -> Unit)? = null,
     showPodcast: Boolean = true,
     playing: Boolean = false,
     highlightWords: List<String> = emptyList(),
@@ -462,7 +587,7 @@ fun EpisodeRow(
             val compact = maxWidth < 460.dp
             val effectiveCover = if (compact) Dims.cover.coerceAtMost(72.dp) else Dims.cover
             val playSize = if (compact) 56.dp else 68.dp
-            val touch = if (compact) 58.dp else Dims.touch
+            val touch = if (compact) 64.dp else Dims.touch
             val gapAfterPlay = if (compact) 6.dp else 10.dp
             val gapAfterCover = if (compact) 10.dp else Dims.gap
             Row(
@@ -481,8 +606,11 @@ fun EpisodeRow(
                 Cover(ep.coverUrl, effectiveCover, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
                 Spacer(Modifier.width(gapAfterCover))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val titleText = remember(ep.title, highlightWords, x.accentText) {
+                        highlight(ep.title, highlightWords, x.accentText)
+                    }
                     Text(
-                        highlight(ep.title, highlightWords, x.accentText),
+                        titleText,
                         style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -498,6 +626,35 @@ fun EpisodeRow(
                             color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                }
+                if (onTogglePlayed != null && !ep.paid) {
+                    val completed = !ep.isTodo()
+                    val toggleTint by animateColorAsState(if (completed) x.accent else x.sub, tween(200), label = "playedTint")
+                    val toggleTouch = touch.coerceAtLeast(64.dp)
+                    Spacer(Modifier.width(4.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(toggleTouch)
+                            .clip(CircleShape)
+                            .pressable(pressedScale = 0.9f, onClick = onTogglePlayed),
+                    ) {
+                        AnimatedContent(
+                            targetState = completed,
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.85f)) togetherWith
+                                    (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.85f))
+                            },
+                            label = "playedIcon",
+                        ) { isDone ->
+                            Icon(
+                                if (isDone) Icons.Filled.CheckCircle else Icons.Outlined.CheckCircle,
+                                contentDescription = if (isDone) "标记为未听" else "标记为已听完",
+                                tint = toggleTint,
+                                modifier = Modifier.size(touch * 0.6f),
+                            )
+                        }
                     }
                 }
                 if (onEnqueue != null && !ep.paid) {
@@ -523,7 +680,10 @@ fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), onOpen: (
         Cover(p.coverUrl, Dims.cover, title = p.title, color = p.color)
         Spacer(Modifier.width(Dims.gap))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(highlight(p.title, highlightWords, x.accentText), style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val titleText = remember(p.title, highlightWords, x.accentText) {
+                highlight(p.title, highlightWords, x.accentText)
+            }
+            Text(titleText, style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val sub = listOfNotNull(
                 p.author.takeIf { it.isNotEmpty() && it != p.title },
                 p.subscriptionCount.takeIf { it > 0 }?.let { "${Fmt.count(it)} 人订阅" },
@@ -541,6 +701,71 @@ fun ErrorBox(message: String, onRetry: () -> Unit) {
         Text(message, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
         Spacer(Modifier.height(Dims.gap))
         BigButton("重试", tinted = true, onClick = onRetry)
+    }
+}
+
+/** 缓存页手动刷新失败时的内联提示条：保留已有内容，提供 ≥64dp 大触控「重试」按钮，下次刷新成功自动消失 */
+@Composable
+fun RefreshErrorBanner(
+    message: String?,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    retrying: Boolean = false,
+) {
+    val x = Xyz
+    val errColor = MaterialTheme.colorScheme.error
+    var lastMessage by remember { mutableStateOf("") }
+    if (!message.isNullOrBlank()) lastMessage = message
+    AnimatedVisibility(
+        visible = !message.isNullOrBlank(),
+        enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+        exit = fadeOut(tween(160)) + shrinkVertically(tween(160)),
+        modifier = modifier,
+    ) {
+        val shape = RoundedCornerShape(18.dp)
+        val bg = errColor.copy(alpha = if (x.dark) 0.16f else 0.08f)
+        val border = errColor.copy(alpha = if (x.dark) 0.42f else 0.28f)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
+                .clip(shape)
+                .background(bg)
+                .border(1.dp, border, shape)
+                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Icon(
+                Icons.Outlined.ErrorOutline,
+                contentDescription = null,
+                tint = errColor,
+                modifier = Modifier.size(26.dp),
+            )
+            Text(
+                lastMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = x.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .heightIn(min = 64.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(errColor.copy(alpha = if (x.dark) 0.24f else 0.14f))
+                    .pressable(enabled = !retrying) { onRetry() }
+                    .alpha(if (retrying) 0.45f else 1f)
+                    .padding(horizontal = 20.dp),
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, tint = errColor, modifier = Modifier.size(24.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("重试", style = MaterialTheme.typography.labelLarge, color = errColor, maxLines = 1)
+            }
+        }
     }
 }
 
@@ -608,6 +833,7 @@ fun AutoLoadList(
     end: Boolean,
     onLoadMore: () -> Unit,
     modifier: Modifier = Modifier,
+    blocked: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(bottom = 24.dp),
     content: LazyListScope.() -> Unit,
 ) {
@@ -615,6 +841,7 @@ fun AutoLoadList(
         key = state,
         loading = loading,
         end = end,
+        blocked = blocked,
         prefetchThreshold = 3,
         lastVisibleIndex = { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
         totalItemsCount = { state.layoutInfo.totalItemsCount },
@@ -628,6 +855,10 @@ fun AutoLoadList(
     }
 }
 
+internal fun <T> retryPagedFooter(h: PagedHolder<T>, onRefreshRetry: (() -> Unit)? = null) {
+    if (h.lastErrorWasRefresh && onRefreshRetry != null) onRefreshRetry() else h.retry()
+}
+
 @Composable
 fun <T> AutoLoadGrid(
     h: PagedHolder<T>,
@@ -635,6 +866,7 @@ fun <T> AutoLoadGrid(
     minCell: Dp,
     horizontalGap: Dp = 28.dp,
     verticalGap: Dp = 0.dp,
+    onRetry: (() -> Unit)? = null,
     content: LazyGridScope.() -> Unit,
 ) {
     AutoLoadTrigger(
@@ -657,7 +889,9 @@ fun <T> AutoLoadGrid(
     ) {
         content()
         if (h.loading && h.loadedOnce) item(span = { GridItemSpan(maxLineSpan) }) { LoadingFooter() }
-        if (h.error != null && h.items.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { h.retry() } }
+        if (h.error != null && h.items.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
+        }
     }
 }
 
@@ -693,7 +927,7 @@ fun <T> PagedBody(
     PagedPhaseSwap(h, empty, modifier, onRetry) {
         AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
             content()
-            if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
+            if (h.error != null) item { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
         }
     }
 }
@@ -710,7 +944,13 @@ fun <T> PagedGridBody(
     content: LazyGridScope.() -> Unit,
 ) {
     PagedPhaseSwap(h, empty, modifier, onRetry) {
-        AutoLoadGrid(h, h.gridState, minCell, horizontalGap = horizontalGap, verticalGap = verticalGap, content = content)
+        AutoLoadGrid(
+            h, h.gridState, minCell,
+            horizontalGap = horizontalGap,
+            verticalGap = verticalGap,
+            onRetry = onRetry,
+            content = content,
+        )
     }
 }
 

@@ -1,8 +1,13 @@
 package com.ryan.xyzcar.ui
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptUi
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
@@ -77,6 +82,7 @@ import com.ryan.xyzcar.ui.components.PlayerActions
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.screens.ContentArea
 import com.ryan.xyzcar.ui.theme.Dims
+import com.ryan.xyzcar.ui.theme.LocalOnDarkBackdrop
 import com.ryan.xyzcar.ui.theme.Xyz
 
 internal val MotionEase = CubicBezierEasing(0.35f, 0f, 0.35f, 1f)
@@ -122,6 +128,18 @@ fun MainLayout(vm: AppViewModel) {
         val apk = vm.pendingAutoInstall ?: return@LaunchedEffect
         vm.consumePendingAutoInstall()
         vm.launchDirectInstall(ctx, apk)
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        DebugLog.kv("perm", "post_notifications", "granted" to granted)
+    }
+    LaunchedEffect(vm.pendingNotificationPermission) {
+        if (!vm.pendingNotificationPermission) return@LaunchedEffect
+        vm.consumePendingNotificationPermission()
+        if (Build.VERSION.SDK_INT >= 33) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     val actions = remember {
@@ -193,7 +211,8 @@ fun MainLayout(vm: AppViewModel) {
             enter = slideInVertically(tween(300, easing = PlayerEase)) { it * 12 / 100 } + fadeIn(tween(220, easing = PlayerEase)),
             exit = slideOutVertically(tween(220, easing = PlayerEase)) { it * 12 / 100 } + fadeOut(tween(180, easing = PlayerEase)),
         ) {
-            Box(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalOnDarkBackdrop provides true) {
+                Box(Modifier.fillMaxSize()) {
                 val ps = discretePlayer.value
                 val curEp = ps.episode
                 val trEid = curEp?.eid
@@ -250,6 +269,7 @@ fun MainLayout(vm: AppViewModel) {
                             )
                         }
                     }
+                }
                 }
             }
         }
