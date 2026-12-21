@@ -6,13 +6,16 @@ import com.ryan.xyzcar.data.KeyValue
 import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.RepoLocalStore
 import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.ApiException
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -23,16 +26,19 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class RecommendParallelTest {
 
-    private fun newRepo(server: MockWebServer): Repository {
+    private fun newRepoWithAccounts(server: MockWebServer): Pair<Repository, AccountStore> {
         val memKv = object : KeyValue {
             private val map = HashMap<String, String>()
-            override fun get(key: String): String? = map[key]
-            override fun put(vararg pairs: Pair<String, String?>) {
+            override fun get(key: String): String? = synchronized(map) { map[key] }
+            override fun put(vararg pairs: Pair<String, String?>) = synchronized(map) {
                 pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
             }
         }
@@ -49,8 +55,10 @@ class RecommendParallelTest {
             override fun getCache(key: String): Pair<String, Long>? = null
         }
         val base = server.url("").toString().trimEnd('/')
-        return Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+        return Repository(XyzApi(accounts, base = base, webBase = base), local, accounts) to accounts
     }
+
+    private fun newRepo(server: MockWebServer): Repository = newRepoWithAccounts(server).first
 
     private fun epJson(eid: String, pid: String = "p1"): String =
         """{"type":"EPISODE","eid":"$eid","pid":"$pid","title":"单集$eid","duration":600,""" +
@@ -94,17 +102,26 @@ class RecommendParallelTest {
     }
 
     @Test
-    fun benchmarkColdRecommendAndRefreshBatchAt100msRtt() = runBlocking {
+    fun recommendAndRefreshBatchExecuteConcurrently() = runBlocking {
         val recorded = Collections.synchronizedList(mutableListOf<String>())
         val refreshCount = AtomicInteger()
+        val recommendBarrier = CountDownLatch(3)
+        val batchBarrier = CountDownLatch(2)
+        val activeBarrier = AtomicReference<CountDownLatch>(recommendBarrier)
+        val allJoinedConcurrently = AtomicBoolean(true)
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
                 val method = request.method.orEmpty()
                 recorded += "$method $path"
+                val barrier = activeBarrier.get()
+                barrier.countDown()
+                if (!barrier.await(5, TimeUnit.SECONDS)) {
+                    allJoinedConcurrently.set(false)
+                }
                 val body = request.body.readUtf8()
-                val resp = when {
+                return when {
                     path == "/v1/discovery-feed/list" -> when {
                         body.contains("page2") -> MockResponse().setBody(
                             discoveryPageJson(topListCategory = "HOT_EPISODES_IN_24_HOURS", topListTitle = "最热榜", loadMoreKey = "page3"),
@@ -134,25 +151,19 @@ class RecommendParallelTest {
                     path == "/v1/editor-pick/list-history" -> MockResponse().setBody(editorPicksFullJson())
                     else -> MockResponse().setResponseCode(404)
                 }
-                return resp.setHeadersDelay(100, TimeUnit.MILLISECONDS)
             }
         }
         server.start()
         try {
             val repo = newRepo(server)
-            // Warm up OkHttp / kotlinx.serialization classloading before measuring RTT stages
-            repo.refreshRecommendBatch()
-            recorded.clear()
-            refreshCount.set(0)
 
-            // 1. Cold recommend(force = true)
-            val t0 = System.nanoTime()
+            // 1. Cold recommend(force = true): all 3 requests must arrive at the barrier concurrently
             val episodes = repo.recommend(force = true)
-            val recommendMs = (System.nanoTime() - t0) / 1_000_000L
             val recommendReqs = recorded.toList()
             val recommendBreakdown = recommendReqs.groupingBy { it }.eachCount()
-            println("BENCH recommend(force=true): requests=${recommendReqs.size} latency=${recommendMs}ms breakdown=$recommendBreakdown")
 
+            assertTrue("all 3 initial recommend requests must execute concurrently", allJoinedConcurrently.get())
+            assertEquals(0L, recommendBarrier.count)
             assertEquals(9, episodes.size)
             assertEquals(9, episodes.map { it.eid }.toSet().size)
             // Page-1 "为你推荐" episodes must appear first in original order
@@ -163,23 +174,21 @@ class RecommendParallelTest {
             assertEquals(2, recommendBreakdown["POST /v1/discovery-collection/refresh-episode-recommend"])
             assertTrue(recommendReqs.none { it.contains("/v1/top-list/get") })
             assertTrue(recommendReqs.none { it.contains("/v1/editor-pick/list-history") })
-            // 1 concurrent RTT stage at 100ms delay (well below 300ms sequential / 700ms baseline)
-            assertTrue("expected 1-stage concurrent latency < 250ms, got ${recommendMs}ms", recommendMs < 250L)
 
-            // 2. refreshRecommendBatch()
+            // 2. refreshRecommendBatch(): both requests must arrive at the barrier concurrently
             recorded.clear()
-            val t1 = System.nanoTime()
+            allJoinedConcurrently.set(true)
+            activeBarrier.set(batchBarrier)
             val batch = repo.refreshRecommendBatch()
-            val batchMs = (System.nanoTime() - t1) / 1_000_000L
             val batchReqs = recorded.toList()
             val batchBreakdown = batchReqs.groupingBy { it }.eachCount()
-            println("BENCH refreshRecommendBatch(): requests=${batchReqs.size} latency=${batchMs}ms breakdown=$batchBreakdown")
 
+            assertTrue("both refreshRecommendBatch requests must execute concurrently", allJoinedConcurrently.get())
+            assertEquals(0L, batchBarrier.count)
             assertEquals(6, batch.size)
             assertEquals(6, batch.map { it.eid }.toSet().size)
             assertEquals(2, batchReqs.size)
             assertEquals(2, batchBreakdown["POST /v1/discovery-collection/refresh-episode-recommend"])
-            assertTrue("expected 1-stage concurrent latency < 190ms, got ${batchMs}ms", batchMs < 190L)
         } finally {
             server.shutdown()
         }
@@ -407,6 +416,184 @@ class RecommendParallelTest {
             assertEquals(1, recorded.count { it == "/v1/editor-pick/list-history" })
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun accountSwitchDuringInFlightRecommendThrowsAndDoesNotPolluteCache() = runBlocking {
+        val arrived = CountDownLatch(3)
+        val release = CountDownLatch(1)
+        val requestsByToken = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        val refreshBCount = AtomicInteger()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val tok = request.getHeader("x-jike-access-token").orEmpty()
+                val path = request.path.orEmpty()
+                requestsByToken += tok to path
+                if (tok == "tokA") {
+                    arrived.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    // Return overlapping episodes (< 9) so a buggy implementation would also fire a fallback under tokB
+                    return when (path) {
+                        "/v1/discovery-feed/list" -> MockResponse().setBody(discoveryPageJson(forYouEids = listOf("a1", "a2")))
+                        "/v1/discovery-collection/refresh-episode-recommend" -> MockResponse().setBody(refreshJson("a2", "a3"))
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                return when (path) {
+                    "/v1/discovery-feed/list" -> MockResponse().setBody(discoveryPageJson(forYouEids = listOf("b1", "b2", "b3")))
+                    "/v1/discovery-collection/refresh-episode-recommend" -> {
+                        val n = refreshBCount.incrementAndGet()
+                        MockResponse().setBody(refreshJson("b-r${n}-1", "b-r${n}-2", "b-r${n}-3"))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val (repo, accounts) = newRepoWithAccounts(server)
+            accounts.clear()
+            accounts.save("tokA", "refA")
+            val accountA = accounts.activeId!!
+            accounts.activate(null)
+            accounts.save("tokB", "refB")
+            val accountB = accounts.activeId!!
+            accounts.activate(accountA)
+
+            val err = supervisorScope {
+                val inFlight = async(Dispatchers.IO) { repo.recommend(force = true) }
+                assertTrue("all 3 account-A requests should reach server", arrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(accountB)
+                release.countDown()
+                runCatching { inFlight.await() }.exceptionOrNull()
+            }
+            assertTrue("expected AccountSwitchedException, got $err", err is AccountSwitchedException)
+            // No fallback request should have been fired under account B
+            assertTrue(
+                "fallback must not run under new account B, got $requestsByToken",
+                requestsByToken.none { it.first == "tokB" },
+            )
+
+            // Cache must not be polluted with account A episodes; non-forced load must fetch account B data
+            val bEpisodes = repo.recommend(force = false)
+            assertEquals(listOf("b1", "b2", "b3"), bEpisodes.take(3).map { it.eid })
+            assertTrue(bEpisodes.none { it.eid.startsWith("a") })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun accountSwitchDuringInFlightRefreshBatchThrows() = runBlocking {
+        val arrived = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                arrived.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse().setBody(refreshJson("a1", "a2", "a3"))
+            }
+        }
+        server.start()
+        try {
+            val (repo, accounts) = newRepoWithAccounts(server)
+            accounts.clear()
+            accounts.save("tokA", "refA")
+            val accountA = accounts.activeId!!
+            accounts.activate(null)
+            accounts.save("tokB", "refB")
+            val accountB = accounts.activeId!!
+            accounts.activate(accountA)
+
+            val err = supervisorScope {
+                val inFlight = async(Dispatchers.IO) { repo.refreshRecommendBatch() }
+                assertTrue("both refresh requests should reach server", arrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(accountB)
+                release.countDown()
+                runCatching { inFlight.await() }.exceptionOrNull()
+            }
+            assertTrue("expected AccountSwitchedException, got $err", err is AccountSwitchedException)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun authExpiredIsNeverMaskedByPartialSuccessOrCooldown429() = runBlocking {
+        // Case 1: Partial success (200 OK) alongside 401 AuthExpiredException in recommend()
+        val partialRefreshHits = AtomicInteger()
+        val partial401Server = MockWebServer()
+        partial401Server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/discovery-feed/list" -> MockResponse().setBody(discoveryPageJson(forYouEids = listOf("d1", "d2", "d3")))
+                "/v1/discovery-collection/refresh-episode-recommend" -> {
+                    if (partialRefreshHits.incrementAndGet() == 1) {
+                        MockResponse().setBody(refreshJson("r1", "r2", "r3"))
+                    } else {
+                        MockResponse().setResponseCode(401).setBody("{}")
+                    }
+                }
+                "/app_auth_tokens.refresh" -> MockResponse().setResponseCode(401).setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        partial401Server.start()
+        try {
+            val repo = newRepo(partial401Server)
+            val err = runCatching { repo.recommend(force = true) }.exceptionOrNull()
+            assertTrue("expected AuthExpiredException despite partial success, got $err", err is AuthExpiredException)
+        } finally {
+            partial401Server.shutdown()
+        }
+
+        // Case 2: All concurrent requests hit 401 -> one throws AuthExpiredException while siblings hit 429 cooldown
+        val all401Server = MockWebServer()
+        all401Server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/app_auth_tokens.refresh" -> MockResponse().setResponseCode(401).setBody("{}")
+                else -> MockResponse().setResponseCode(401).setBody("{}")
+            }
+        }
+        all401Server.start()
+        try {
+            val repo1 = newRepo(all401Server)
+            val recErr = runCatching { repo1.recommend(force = true) }.exceptionOrNull()
+            assertTrue("expected AuthExpiredException over 429 cooldown in recommend, got $recErr", recErr is AuthExpiredException)
+
+            val repo2 = newRepo(all401Server)
+            val batchErr = runCatching { repo2.refreshRecommendBatch() }.exceptionOrNull()
+            assertTrue("expected AuthExpiredException over 429 cooldown in refreshRecommendBatch, got $batchErr", batchErr is AuthExpiredException)
+        } finally {
+            all401Server.shutdown()
+        }
+
+        // Case 3: Initial requests return < 9 unique episodes, then fallback hits 401 AuthExpiredException
+        val fallbackRefreshHits = AtomicInteger()
+        val fallback401Server = MockWebServer()
+        fallback401Server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/discovery-feed/list" -> MockResponse().setBody(discoveryPageJson(forYouEids = listOf("e1", "e2")))
+                "/v1/discovery-collection/refresh-episode-recommend" -> {
+                    when (fallbackRefreshHits.incrementAndGet()) {
+                        1 -> MockResponse().setBody(refreshJson("e2", "e3"))
+                        2 -> MockResponse().setBody(refreshJson("e3", "e4"))
+                        else -> MockResponse().setResponseCode(401).setBody("{}")
+                    }
+                }
+                "/app_auth_tokens.refresh" -> MockResponse().setResponseCode(401).setBody("{}")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        fallback401Server.start()
+        try {
+            val repo = newRepo(fallback401Server)
+            val err = runCatching { repo.recommend(force = true) }.exceptionOrNull()
+            assertTrue("expected AuthExpiredException from fallback, got $err", err is AuthExpiredException)
+        } finally {
+            fallback401Server.shutdown()
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.ryan.xyzcar.data
 
 import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
@@ -71,11 +72,13 @@ class Repository(
 
     @Suppress("UNCHECKED_CAST")
     private suspend fun <T : Any> cached(key: String, force: Boolean, load: suspend () -> T): T {
+        val account = tokens.activeId
         val hit = synchronized(memCache) { memCache[key] }
         if (!force && hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) return hit.second as T
         val v = load()
         val now = System.currentTimeMillis()
         synchronized(memCache) {
+            if (tokens.activeId != account) throw AccountSwitchedException()
             memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
             memCache[key] = now to v
         }
@@ -546,14 +549,19 @@ class Repository(
         Result.success(block())
     } catch (e: CancellationException) {
         throw e
+    } catch (e: AccountSwitchedException) {
+        throw e
+    } catch (e: AuthExpiredException) {
+        throw e
     } catch (e: Throwable) {
         Result.failure(e)
     }
 
     /** 推荐页「为你推荐」：首屏并发拉发现流首屏 3 集 + 2 批换一批，去重不足 9 集时最多补拉 1 批，走 5 分钟缓存 */
-    suspend fun recommend(force: Boolean): List<Episode> =
-        if (demo) DemoData.allEpisodes().take(12)
-        else cached("recommend:all", force) {
+    suspend fun recommend(force: Boolean): List<Episode> {
+        if (demo) return DemoData.allEpisodes().take(12)
+        val account = tokens.activeId
+        return cached("recommend:all", force) {
             val (page1, batch1, batch2) = coroutineScope {
                 val d = async {
                     catchNonCancel {
@@ -566,6 +574,7 @@ class Repository(
                 val r2 = async { catchNonCancel { api.refreshRecommend() } }
                 Triple(d.await(), r1.await(), r2.await())
             }
+            if (tokens.activeId != account) throw AccountSwitchedException()
             val results = listOf(page1, batch1, batch2)
             if (results.all { it.isFailure }) {
                 throw results.firstNotNullOf { it.exceptionOrNull() }
@@ -575,23 +584,29 @@ class Repository(
                 res.getOrNull()?.forEach { out.putIfAbsent(it.eid, it) }
             }
             if (out.size < RECOMMEND_TARGET) {
+                if (tokens.activeId != account) throw AccountSwitchedException()
                 val fallback = catchNonCancel { api.refreshRecommend() }
+                if (tokens.activeId != account) throw AccountSwitchedException()
                 fallback.getOrNull()?.forEach { out.putIfAbsent(it.eid, it) }
             }
             if (out.isEmpty()) {
                 results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
             }
+            if (tokens.activeId != account) throw AccountSwitchedException()
             out.values.toList()
         }
+    }
 
     /** 「换一批 / 加载更多」：并发补拉 2 批（最多 6 集），避免只多出 3 张卡留下半行空白 */
     suspend fun refreshRecommendBatch(): List<Episode> {
         if (demo) return DemoData.allEpisodes().shuffled().take(6)
+        val account = tokens.activeId
         val results = coroutineScope {
             val r1 = async { catchNonCancel { api.refreshRecommend() } }
             val r2 = async { catchNonCancel { api.refreshRecommend() } }
             listOf(r1.await(), r2.await())
         }
+        if (tokens.activeId != account) throw AccountSwitchedException()
         if (results.all { it.isFailure }) {
             throw results.firstNotNullOf { it.exceptionOrNull() }
         }
@@ -602,6 +617,7 @@ class Repository(
         if (out.isEmpty()) {
             results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
         }
+        if (tokens.activeId != account) throw AccountSwitchedException()
         return out.values.toList()
     }
 
