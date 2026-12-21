@@ -85,6 +85,7 @@ class LocalStore internal constructor(
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val queueCache = HashMap<String, List<Episode>>()
+    private val lastPlayedCache = HashMap<String, LastPlayed?>()
     private val playbackLock = Any()
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
@@ -105,28 +106,45 @@ class LocalStore internal constructor(
     var lastPlayed: LastPlayed?
         get() = synchronized(playbackLock) {
             val key = scoped("last_played")
-            playbackPrefs.getString(key, null)?.let { raw ->
-                return@synchronized runCatching { json.decodeFromString<LastPlayed>(raw) }.getOrNull()
+            if (lastPlayedCache.containsKey(key)) return@synchronized lastPlayedCache[key]
+            val raw = playbackPrefs.getString(key, null)
+            if (raw != null) {
+                val decoded = runCatching { json.decodeFromString<LastPlayed>(raw) }.getOrNull()
+                lastPlayedCache[key] = decoded
+                return@synchronized decoded
             }
             if (playbackPrefs !== prefs) {
                 val legacy = prefs.getString(key, null)
                 if (legacy != null) {
                     val decoded = runCatching { json.decodeFromString<LastPlayed>(legacy) }.getOrNull()
                     if (decoded != null) {
-                        playbackPrefs.edit().putString(key, legacy).apply()
+                        if (playbackPrefs.edit().putString(key, legacy).commit()) {
+                            prefs.edit().remove(key).apply()
+                            lastPlayedCache[key] = decoded
+                        }
+                        return@synchronized decoded
                     }
-                    prefs.edit().remove(key).apply()
-                    return@synchronized decoded
+                    // 损坏旧数据不盲删，仅缓存为 null 避免重复反序列化
+                    lastPlayedCache[key] = null
+                    return@synchronized null
                 }
             }
+            lastPlayedCache[key] = null
             null
         }
         set(v) = synchronized(playbackLock) {
             val key = scoped("last_played")
+            lastPlayedCache[key] = v
             val encoded = v?.let { json.encodeToString(it) }
-            playbackPrefs.edit().putString(key, encoded).apply()
             if (playbackPrefs !== prefs && prefs.contains(key)) {
-                prefs.edit().remove(key).apply()
+                if (v == null) {
+                    playbackPrefs.edit().putString(key, null).apply()
+                    prefs.edit().remove(key).apply()
+                } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
+                    prefs.edit().remove(key).apply()
+                }
+            } else {
+                playbackPrefs.edit().putString(key, encoded).apply()
             }
         }
 
@@ -193,6 +211,7 @@ class LocalStore internal constructor(
                     pe.apply()
                 }
                 queueCache.remove(scoped("queue", id))
+                lastPlayedCache.remove(scoped("last_played", id))
             }
         }
     }
