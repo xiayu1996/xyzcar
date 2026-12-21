@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import com.ryan.xyzcar.data.DebugLog
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.After
@@ -365,6 +366,192 @@ class CrashLogTest {
         assertTrue("Crash file should preserve Host after 32KB JSON cookie:\n$crashContent", crashContent.contains("\"Host\": \"long-json.example.com\""))
         assertTrue("DebugLog should preserve trailing diagnostic field:\n$debugLogContent", debugLogContent.contains("Cookie: *** | stack=ok"))
         assertTrue("DebugLog.kv should preserve Host after 32KB JSON cookie:\n$debugLogContent", debugLogContent.contains("'Host': 'kv-long.example.com'"))
+    }
+
+    @Test
+    fun redactsEscapedQuoteJsonArrayAndSpacedPipeCookiesInBothOutputs() {
+        val internalDir = tempFolder.newFolder("internal-cookie-r4")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val error = RuntimeException(
+            "{\"message\":\"Cookie: sid=\\\"ESC_VAL_A\\\"; auth=ESC_VAL_B\",\"host\":\"esc.example.com\"}\n" +
+                "Set-Cookie: sid=\\\"ESC_SET_A\\\"; Path=/; HttpOnly\n" +
+                "{\"Set-Cookie\":[\"sid=ARR_VAL_A; Path=/\",\"sid=ARR_VAL_B; Path=/\"],\"host\":\"arr.example.com\"}\n" +
+                "\"Set-Cookie\":\n  [\"sid=\\\"MARR_VAL_A\\\"; Path=/\", \"sid=MARR_VAL_B; Path=/\"], \"host\": \"marr.example.com\"\n" +
+                "Cookie: sid=PIPE_SP_A | PIPE_SP_B; auth=PIPE_SP_C | stack=ok\n" +
+                "Cookie: sid=PIPE_ONLY_A | PIPE_ONLY_B\n" +
+                "Cookie: [bracket]=BRACKET_A; auth=BRACKET_B",
+        )
+
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread("cookie-r4-worker"), error)
+
+        DebugLog.kv(
+            "net",
+            "cookie_r4",
+            "esc" to "{\"message\":\"Cookie: sid=\\\"KV_ESC_A\\\"; auth=KV_ESC_B\",\"host\":\"kv-esc.example.com\"}",
+            "arr" to "{\"Set-Cookie\":[\"sid=KV_ARR_A; Path=/\",\"sid=KV_ARR_B; Path=/\"]}",
+            "pipe" to "Cookie: sid=KV_PIPE_A | KV_PIPE_B; auth=KV_PIPE_C | stack=ok",
+        )
+        assertTrue(DebugLog.flush())
+
+        val crashFile = File(internalDir, "crash").listFiles().orEmpty().single()
+        val crashContent = crashFile.readText()
+        val debugLogContent = DebugLog.read()
+
+        val crashSecrets = listOf(
+            "ESC_VAL_A",
+            "ESC_VAL_B",
+            "ESC_SET_A",
+            "ARR_VAL_A",
+            "ARR_VAL_B",
+            "MARR_VAL_A",
+            "MARR_VAL_B",
+            "PIPE_SP_A",
+            "PIPE_SP_B",
+            "PIPE_SP_C",
+            "PIPE_ONLY_A",
+            "PIPE_ONLY_B",
+            "BRACKET_A",
+            "BRACKET_B",
+        )
+        for (secret in crashSecrets) {
+            assertFalse("Crash file leaked $secret:\n$crashContent", crashContent.contains(secret))
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+
+        val kvSecrets = listOf(
+            "KV_ESC_A",
+            "KV_ESC_B",
+            "KV_ARR_A",
+            "KV_ARR_B",
+            "KV_PIPE_A",
+            "KV_PIPE_B",
+            "KV_PIPE_C",
+        )
+        for (secret in kvSecrets) {
+            assertFalse("DebugLog.kv leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+
+        assertTrue("Crash file should preserve host after escaped-quote cookie:\n$crashContent", crashContent.contains("\"host\":\"esc.example.com\""))
+        assertTrue("Crash file should preserve host after JSON array Set-Cookie:\n$crashContent", crashContent.contains("\"host\":\"arr.example.com\""))
+        assertTrue("Crash file should preserve trailing stack=ok:\n$crashContent", crashContent.contains("Cookie: *** | stack=ok"))
+        assertTrue("DebugLog.kv should preserve host after escaped-quote cookie:\n$debugLogContent", debugLogContent.contains("'host':'kv-esc.example.com'"))
+
+        // Direct DebugLog.redact exact-shape checks
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A\\\"; auth=B\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "Set-Cookie: ***",
+            DebugLog.redact("Set-Cookie: sid=\\\"A\\\"; Path=/"),
+        )
+        assertEquals(
+            "{\"Set-Cookie\":[\"***\",\"***\"]}",
+            DebugLog.redact("{\"Set-Cookie\":[\"sid=A; Path=/\",\"sid=B; Path=/\"]}"),
+        )
+        assertEquals(
+            "{\"Set-Cookie\":[]}",
+            DebugLog.redact("{\"Set-Cookie\":[]}"),
+        )
+        assertEquals(
+            "{\"Set-Cookie\":[\"***\",\"***",
+            DebugLog.redact("{\"Set-Cookie\":[\"sid=A; Path=/\",\"sid=B"),
+        )
+        assertEquals(
+            "Cookie: *** | stack=ok",
+            DebugLog.redact("Cookie: sid=A | B; auth=C | stack=ok"),
+        )
+        assertEquals(
+            "Cookie: ***",
+            DebugLog.redact("Cookie: sid=A | B; auth=C"),
+        )
+        assertEquals(
+            "Cookie: ***",
+            DebugLog.redact("Cookie: sid=A | B"),
+        )
+        assertEquals(
+            "Cookie: *** | at com.ryan.xyzcar.Main.run(Main.kt:10)",
+            DebugLog.redact("Cookie: sid=A | at com.ryan.xyzcar.Main.run(Main.kt:10)"),
+        )
+        assertEquals(
+            "Cookie: ***",
+            DebugLog.redact("Cookie: [a]=1; auth=B"),
+        )
+    }
+
+    @Test
+    fun kvDefersRedactionOffCallingThreadAndHandlesLargePayloadsFast() {
+        val logFile = File(tempFolder.root, "kv-async-redact.log")
+        DebugLog.initForTest(logFile)
+
+        val writerBlocked = CountDownLatch(1)
+        val releaseWriter = CountDownLatch(1)
+        assertTrue(
+            DebugLog.enqueueForTest {
+                writerBlocked.countDown()
+                releaseWriter.await(5, TimeUnit.SECONDS)
+            },
+        )
+        assertTrue("Writer thread did not start blocking task", writerBlocked.await(2, TimeUnit.SECONDS))
+
+        val redactThreads = CopyOnWriteArrayList<String>()
+        DebugLog.onRedactForTest = { redactThreads.add(Thread.currentThread().name) }
+
+        val callerThreadName = Thread.currentThread().name
+        val largeContinuousPayload = "A".repeat(16_384)
+        try {
+            DebugLog.kv(
+                "perf",
+                "large_kv",
+                "blob" to largeContinuousPayload,
+                "payload" to "{\"Set-Cookie\":[\"sid=ASYNC_KV_SECRET_A; Path=/\",\"sid=ASYNC_KV_SECRET_B; Path=/\"]}",
+            )
+            // Deterministic proof: while writer is blocked, redact() has NOT executed on the calling thread.
+            assertTrue(
+                "DebugLog.kv() must not call redact() synchronously on caller thread, saw: $redactThreads",
+                redactThreads.isEmpty(),
+            )
+            assertEquals("kv() must return before writer is released", 1L, releaseWriter.count)
+
+            // Sync fallback path of kvAndFlush() when writer is stalled must still redact before writing.
+            assertFalse(
+                DebugLog.kvAndFlush(
+                    "crash",
+                    "fallback_kv",
+                    "payload" to "{\"message\":\"Cookie: sid=\\\"FALLBACK_SECRET_A\\\"; auth=FALLBACK_SECRET_B\",\"host\":\"ok\"}",
+                    timeoutMs = 50L,
+                ),
+            )
+        } finally {
+            releaseWriter.countDown()
+            assertTrue(DebugLog.flush())
+            DebugLog.onRedactForTest = null
+        }
+
+        val content = DebugLog.read()
+        assertFalse("DebugLog.kv leaked ASYNC_KV_SECRET_A:\n$content", content.contains("ASYNC_KV_SECRET_A"))
+        assertFalse("DebugLog.kv leaked ASYNC_KV_SECRET_B:\n$content", content.contains("ASYNC_KV_SECRET_B"))
+        assertFalse("DebugLog.kvAndFlush fallback leaked FALLBACK_SECRET_A:\n$content", content.contains("FALLBACK_SECRET_A"))
+        assertFalse("DebugLog.kvAndFlush fallback leaked FALLBACK_SECRET_B:\n$content", content.contains("FALLBACK_SECRET_B"))
+        assertTrue("DebugLog.kv should have executed redact() on DebugLog-Writer", redactThreads.contains("DebugLog-Writer"))
+
+        // Verify kv() alone never invokes redact() on the caller thread.
+        redactThreads.clear()
+        DebugLog.onRedactForTest = { redactThreads.add(Thread.currentThread().name) }
+        try {
+            DebugLog.kv("perf", "second_kv", "blob" to largeContinuousPayload, "hdr" to "Cookie: sid=SECOND_SECRET")
+            assertTrue(DebugLog.flush())
+        } finally {
+            DebugLog.onRedactForTest = null
+        }
+        assertFalse("kv() must never run redact() on caller thread ($callerThreadName)", redactThreads.contains(callerThreadName))
+        assertTrue("kv() must run redact() on DebugLog-Writer", redactThreads.all { it == "DebugLog-Writer" } && redactThreads.isNotEmpty())
+        assertFalse("Second kv leaked SECOND_SECRET", DebugLog.read().contains("SECOND_SECRET"))
     }
 
     @Test

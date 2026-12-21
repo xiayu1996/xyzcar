@@ -27,6 +27,9 @@ object DebugLog {
     @Volatile
     internal var onLogAndFlushStartForTest: (() -> Unit)? = null
 
+    @Volatile
+    internal var onRedactForTest: (() -> Unit)? = null
+
     private val fileLock = ReentrantLock()
 
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
@@ -47,6 +50,7 @@ object DebugLog {
 
     internal fun initForTest(logFile: File?) {
         onLogAndFlushStartForTest = null
+        onRedactForTest = null
         flush()
         file = logFile
     }
@@ -73,8 +77,14 @@ object DebugLog {
         }
     }
 
-    private fun writeEntry(timestampMs: Long, tag: String, msg: String, lockTimeoutMs: Long? = null): Boolean {
-        val redacted = redact(msg)
+    private fun writeEntry(
+        timestampMs: Long,
+        tag: String,
+        msg: String,
+        lockTimeoutMs: Long? = null,
+        alreadyRedacted: Boolean = false,
+    ): Boolean {
+        val redacted = if (alreadyRedacted) msg else redact(msg)
         runCatching { Log.i("XyzDebug", "$tag | $redacted") }
         val f = file ?: return true
         val acquired = if (lockTimeoutMs == null) {
@@ -113,8 +123,20 @@ object DebugLog {
         }
     }
 
-    private fun formatKv(event: String, pairs: Array<out Pair<String, Any?>>): String =
-        (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v?.let { redact(it.toString()) }) }).joinToString(" ")
+    private fun snapshotPairs(pairs: Array<out Pair<String, Any?>>): Array<Pair<String, String?>> =
+        Array(pairs.size) { idx -> pairs[idx].first to pairs[idx].second?.toString() }
+
+    private fun formatKv(event: String, pairs: Array<Pair<String, String?>>): String =
+        (
+            listOf(redact(event)) + pairs.map { (k, v) ->
+                val formatted = when {
+                    v == null -> fmtValue(null)
+                    SENSITIVE_KEY.matches(k) -> "***"
+                    else -> fmtValue(redact(v))
+                }
+                "$k=$formatted"
+            }
+            ).joinToString(" ")
 
     fun log(tag: String, msg: String) {
         val timestampMs = System.currentTimeMillis()
@@ -125,18 +147,22 @@ object DebugLog {
         }
     }
 
-    fun kv(tag: String, event: String, vararg pairs: Pair<String, Any?>) =
-        log(tag, formatKv(event, pairs))
+    fun kv(tag: String, event: String, vararg pairs: Pair<String, Any?>) {
+        val timestampMs = System.currentTimeMillis()
+        val snapshot = snapshotPairs(pairs)
+        try {
+            writer.execute { writeEntry(timestampMs, tag, formatKv(event, snapshot), alreadyRedacted = true) }
+        } catch (_: RejectedExecutionException) {
+            // Bounded drop under queue saturation without blocking or throwing on caller.
+        }
+    }
 
-    /**
-     * Enqueues a critical log entry and waits up to [timeoutMs] for it to flush through the writer.
-     * If the queue is saturated or the wait times out before execution starts, falls back to writing
-     * directly under [fileLock] using a bounded `tryLock` so the entry is written at most once and
-     * callers such as [com.ryan.xyzcar.CrashLog] never block indefinitely on slow disk I/O.
-     * Returns `true` if flushed through the writer queue within [timeoutMs], `false` if fallback ran
-     * or the wait timed out.
-     */
-    fun logAndFlush(tag: String, msg: String, timeoutMs: Long = 500L): Boolean {
+    private fun logAndFlushInternal(
+        tag: String,
+        timeoutMs: Long,
+        alreadyRedacted: Boolean = false,
+        messageSupplier: () -> String,
+    ): Boolean {
         val timestampMs = System.currentTimeMillis()
         val boundedTimeoutMs = timeoutMs.coerceAtLeast(0L)
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs)
@@ -145,12 +171,18 @@ object DebugLog {
             writer.submit {
                 if (claimed.compareAndSet(false, true)) {
                     onLogAndFlushStartForTest?.invoke()
-                    writeEntry(timestampMs, tag, msg)
+                    writeEntry(timestampMs, tag, messageSupplier(), alreadyRedacted = alreadyRedacted)
                 }
             }
         } catch (_: RejectedExecutionException) {
             if (claimed.compareAndSet(false, true)) {
-                writeEntry(timestampMs, tag, msg, lockTimeoutMs = remainingMs(deadlineNs))
+                writeEntry(
+                    timestampMs,
+                    tag,
+                    messageSupplier(),
+                    lockTimeoutMs = remainingMs(deadlineNs),
+                    alreadyRedacted = alreadyRedacted,
+                )
             }
             return false
         }
@@ -161,38 +193,61 @@ object DebugLog {
             Thread.currentThread().interrupt()
             future.cancel(false)
             if (claimed.compareAndSet(false, true)) {
-                writeEntry(timestampMs, tag, msg, lockTimeoutMs = 0L)
+                writeEntry(timestampMs, tag, messageSupplier(), lockTimeoutMs = 0L, alreadyRedacted = alreadyRedacted)
             }
             false
         } catch (_: Exception) {
             future.cancel(false)
             if (claimed.compareAndSet(false, true)) {
-                writeEntry(timestampMs, tag, msg, lockTimeoutMs = remainingMs(deadlineNs))
+                writeEntry(
+                    timestampMs,
+                    tag,
+                    messageSupplier(),
+                    lockTimeoutMs = remainingMs(deadlineNs),
+                    alreadyRedacted = alreadyRedacted,
+                )
             }
             false
         }
     }
+
+    /**
+     * Enqueues a critical log entry and waits up to [timeoutMs] for it to flush through the writer.
+     * If the queue is saturated or the wait times out before execution starts, falls back to writing
+     * directly under [fileLock] using a bounded `tryLock` so the entry is written at most once and
+     * callers such as [com.ryan.xyzcar.CrashLog] never block indefinitely on slow disk I/O.
+     * Returns `true` if flushed through the writer queue within [timeoutMs], `false` if fallback ran
+     * or the wait timed out.
+     */
+    fun logAndFlush(tag: String, msg: String, timeoutMs: Long = 500L): Boolean =
+        logAndFlushInternal(tag, timeoutMs, alreadyRedacted = false) { msg }
 
     fun kvAndFlush(
         tag: String,
         event: String,
         vararg pairs: Pair<String, Any?>,
         timeoutMs: Long = 500L,
-    ): Boolean = logAndFlush(tag, formatKv(event, pairs), timeoutMs)
+    ): Boolean {
+        val snapshot = snapshotPairs(pairs)
+        return logAndFlushInternal(tag, timeoutMs, alreadyRedacted = true) { formatKv(event, snapshot) }
+    }
 
     fun fmtValue(v: Any?): String {
         val s = v.toString().replace('\n', ' ').replace('\r', ' ').take(600)
         return if (s.isEmpty() || s.any { it == ' ' || it == '"' }) "\"" + s.replace("\"", "'") + "\"" else s
     }
 
+    private val SENSITIVE_KEY = Regex(
+        "(?i)^(?:(?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|(?:set-)?cookie|imei|iccid|serial|vin|mobile|phone)$",
+    )
     private val AUTH_HEADER = Regex(
         "(?i)\\b(authorization)([\"']?[ \\t]*[=:][ \\t]*[\"']?)(?:(?:bearer|basic|digest|token)[ \\t]+)?[^\\s&,;\"'\\r\\n]+",
     )
     private val BEARER = Regex("(?i)\\b(bearer)([ \\t]+)[^\\s,;\"'\\r\\n]+")
-    private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
+    private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|\\b[a-z0-9_]+_cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
     private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
     private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
-    private val EMAIL = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+    private val EMAIL = Regex("(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
     private val MAC = Regex("(?i)\\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\\b")
     private val IPV4 = Regex("\\b(?:192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})\\b")
     private val VIN = Regex("\\b[A-HJ-NPR-Z0-9]{17}\\b")
@@ -215,6 +270,97 @@ object DebugLog {
         val end = start + keyLen
         if (end < s.length && isWordChar(s[end])) return -1
         return end
+    }
+
+    private fun isDiagnosticBoundaryAt(s: String, start: Int, limit: Int): Boolean {
+        if (start >= limit) return false
+        if (s.regionMatches(start, "at ", 0, 3) ||
+            s.regionMatches(start, "Caused by:", 0, 10) ||
+            s.regionMatches(start, "Suppressed:", 0, 11) ||
+            s.regionMatches(start, "... ", 0, 4)
+        ) {
+            return true
+        }
+        val first = s[start]
+        if (first !in 'a'..'z' && first !in 'A'..'Z' && first != '_') return false
+        var p = start + 1
+        while (p < limit) {
+            val ch = s[p]
+            if (ch == '=') return p > start
+            if (!isWordChar(ch) && ch != '.' && ch != '-') return false
+            p++
+        }
+        return false
+    }
+
+    private fun findJsonArrayEnd(s: String, valStart: Int): Int {
+        val len = s.length
+        var depth = 0
+        var inStr = '\u0000'
+        var j = valStart
+        while (j < len) {
+            val ch = s[j]
+            if (inStr != '\u0000') {
+                if (ch == '\\' && j + 1 < len) {
+                    j += 2
+                    continue
+                }
+                if (ch == inStr) inStr = '\u0000'
+                j++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> inStr = ch
+                '[' -> depth++
+                ']' -> {
+                    depth--
+                    if (depth == 0) return j
+                }
+            }
+            j++
+        }
+        return -1
+    }
+
+    private fun appendRedactedJsonArray(s: String, valStart: Int, arrayEnd: Int, sb: StringBuilder) {
+        var j = valStart
+        while (j < arrayEnd) {
+            val ch = s[j]
+            if (ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == ',' || ch == ':' || isAnySpace(ch)) {
+                sb.append(ch)
+                j++
+                continue
+            }
+            if (ch == '"' || ch == '\'') {
+                val quote = ch
+                j++
+                var closed = false
+                while (j < arrayEnd) {
+                    val c = s[j]
+                    if (c == '\\' && j + 1 < arrayEnd) {
+                        j += 2
+                        continue
+                    }
+                    if (c == quote) {
+                        closed = true
+                        j++
+                        break
+                    }
+                    j++
+                }
+                sb.append(quote).append("***")
+                if (closed) sb.append(quote)
+                continue
+            }
+            while (j < arrayEnd) {
+                val c = s[j]
+                if (c == '[' || c == ']' || c == '{' || c == '}' || c == ',' || c == ':' || c == '"' || c == '\'' || isAnySpace(c)) {
+                    break
+                }
+                j++
+            }
+            sb.append("***")
+        }
     }
 
     /**
@@ -267,7 +413,7 @@ object DebugLog {
                 if (sep == ':' || hasClosingKeyQuote) {
                     var qPos = p
                     while (qPos < len && isAnySpace(s[qPos])) qPos++
-                    if (qPos < len && (s[qPos] == '"' || s[qPos] == '\'')) {
+                    if (qPos < len && (s[qPos] == '"' || s[qPos] == '\'' || s[qPos] == '[')) {
                         valStart = qPos
                     } else {
                         i = p
@@ -280,12 +426,32 @@ object DebugLog {
             }
 
             val firstChar = s[valStart]
+            if (firstChar == '[') {
+                val closedAt = findJsonArrayEnd(s, valStart)
+                val isHeaderContinuation = if (closedAt >= 0) {
+                    var afterWs = closedAt + 1
+                    while (afterWs < len && isHorizontalSpace(s[afterWs])) afterWs++
+                    afterWs < len && (s[afterWs] == ';' || s[afterWs] == '=')
+                } else {
+                    false
+                }
+                if (!isHeaderContinuation) {
+                    val arrayEnd = if (closedAt >= 0) closedAt + 1 else len
+                    val sb = out ?: StringBuilder(len).also { out = it }
+                    sb.append(s, copyFrom, valStart)
+                    appendRedactedJsonArray(s, valStart, arrayEnd, sb)
+                    copyFrom = arrayEnd
+                    i = copyFrom
+                    continue
+                }
+            }
+
             if (firstChar == '"' || firstChar == '\'') {
                 var j = valStart + 1
                 var closedAt = -1
                 while (j < len) {
                     val ch = s[j]
-                    if (ch == '\\' && j + 1 < len) {
+                    if (ch == '\\' && j + 1 < len && s[j + 1] != '\r' && s[j + 1] != '\n') {
                         j += 2
                         continue
                     }
@@ -323,6 +489,8 @@ object DebugLog {
             var k = valStart
             var inQuote = '\u0000'
             var valEnd = len
+            var lineEnd = -1
+            var lastSemiPos = -1
             while (k < len) {
                 val ch = s[k]
                 if (ch == '\r' || ch == '\n') {
@@ -330,7 +498,7 @@ object DebugLog {
                     break
                 }
                 if (inQuote != '\u0000') {
-                    if (ch == '\\' && k + 1 < len) {
+                    if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
                         k += 2
                         continue
                     }
@@ -340,8 +508,20 @@ object DebugLog {
                     k++
                     continue
                 }
+                if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
+                    k += 2
+                    continue
+                }
                 if ((ch == '"' || ch == '\'') &&
-                    (k == valStart || s[k - 1] == '=' || s[k - 1] == ':' || isHorizontalSpace(s[k - 1]))
+                    (
+                        k == valStart ||
+                            s[k - 1] == '=' ||
+                            s[k - 1] == ':' ||
+                            (
+                                isHorizontalSpace(s[k - 1]) &&
+                                    !(ch == '"' && (k + 1 == len || s[k + 1] == ',' || s[k + 1] == '}' || s[k + 1] == ']'))
+                                )
+                        )
                 ) {
                     inQuote = ch
                     k++
@@ -354,14 +534,68 @@ object DebugLog {
                 if (ch == '|' &&
                     k > valStart &&
                     isHorizontalSpace(s[k - 1]) &&
-                    (k + 1 == len || isHorizontalSpace(s[k + 1]))
+                    k + 1 < len &&
+                    isHorizontalSpace(s[k + 1])
                 ) {
-                    var trimEnd = k
-                    while (trimEnd > valStart && isHorizontalSpace(s[trimEnd - 1])) {
-                        trimEnd--
+                    if (lineEnd < 0) {
+                        var scan = k + 1
+                        var scanQuote = '\u0000'
+                        lineEnd = len
+                        while (scan < len) {
+                            val sc = s[scan]
+                            if (sc == '\r' || sc == '\n') {
+                                lineEnd = scan
+                                break
+                            }
+                            if (scanQuote != '\u0000') {
+                                if (sc == '\\' && scan + 1 < len && s[scan + 1] != '\r' && s[scan + 1] != '\n') {
+                                    scan += 2
+                                    continue
+                                }
+                                if (sc == scanQuote) scanQuote = '\u0000'
+                                scan++
+                                continue
+                            }
+                            if (sc == '\\' && scan + 1 < len && s[scan + 1] != '\r' && s[scan + 1] != '\n') {
+                                scan += 2
+                                continue
+                            }
+                            if ((sc == '"' || sc == '\'') &&
+                                (
+                                    s[scan - 1] == '=' ||
+                                        s[scan - 1] == ':' ||
+                                        (
+                                            isHorizontalSpace(s[scan - 1]) &&
+                                                !(sc == '"' && (scan + 1 == len || s[scan + 1] == ',' || s[scan + 1] == '}' || s[scan + 1] == ']'))
+                                            )
+                                    )
+                            ) {
+                                scanQuote = sc
+                                scan++
+                                continue
+                            }
+                            if (sc == '"') {
+                                lineEnd = scan
+                                break
+                            }
+                            if (sc == ';') {
+                                lastSemiPos = scan
+                            }
+                            scan++
+                        }
                     }
-                    valEnd = trimEnd
-                    break
+                    if (lastSemiPos < k) {
+                        var afterPipe = k + 1
+                        while (afterPipe < lineEnd && isHorizontalSpace(s[afterPipe])) afterPipe++
+                        if (isDiagnosticBoundaryAt(s, afterPipe, lineEnd)) {
+                            var trimEnd = k
+                            while (trimEnd > valStart && isHorizontalSpace(s[trimEnd - 1])) {
+                                trimEnd--
+                            }
+                            valEnd = trimEnd
+                            break
+                        }
+                    }
                 }
                 k++
             }
@@ -382,19 +616,22 @@ object DebugLog {
     }
 
     /** 兜底脱敏：token、Authorization/Bearer、Cookie、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
-    fun redact(s: String): String = redactCookies(
-        s
-            .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
-            .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" },
-    )
-        .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
-        .replace(JWT, "<jwt>")
-        .replace(PHONE, "<phone>")
-        .replace(EMAIL, "<email>")
-        .replace(MAC, "<mac>")
-        .replace(IPV4, "<ip>")
-        .replace(VIN) { m -> if (m.value.any { it.isDigit() } && m.value.any { it.isLetter() }) "<vin>" else m.value }
-        .replace(LONG_DIGITS, "<digits>")
+    fun redact(s: String): String {
+        onRedactForTest?.invoke()
+        return redactCookies(
+            s
+                .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
+                .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" },
+        )
+            .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
+            .replace(JWT, "<jwt>")
+            .replace(PHONE, "<phone>")
+            .replace(EMAIL, "<email>")
+            .replace(MAC, "<mac>")
+            .replace(IPV4, "<ip>")
+            .replace(VIN) { m -> if (m.value.any { it.isDigit() } && m.value.any { it.isLetter() }) "<vin>" else m.value }
+            .replace(LONG_DIGITS, "<digits>")
+    }
 
     /** 去掉时间戳后连续重复的行合并成一行，末尾加 `x次数` */
     fun compact(text: String, maxLines: Int = 400): String {
