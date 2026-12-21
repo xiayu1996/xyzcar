@@ -7,6 +7,7 @@ import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.RepoLocalStore
 import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.player.PlaybackCoordinator
@@ -807,7 +808,23 @@ class SyncCacheAndCoalesceTest {
             }
             assertEquals("remote reset to unplayed must invalidate caches", 2, store.invalidateCount.get())
             assertEquals("remote reset to unplayed must increment historyRevision", 2, coord.historyRevision.value)
-            assertNull("stale finished entry in progressFlow should be cleared on remote reset", repo.progressFlow.value["e1"])
+            assertEquals(
+                "remote reset must publish explicit reset state in progressFlow",
+                Repository.EpisodeProgress(0, finished = false, reset = true),
+                repo.progressFlow.value["e1"],
+            )
+            // Already-loaded screen (e.g. PodcastScreen / EpisodeScreen) holding stale finished Episode must refresh immediately
+            val staleLoadedEp = Episode(
+                eid = "e1",
+                pid = "p1",
+                title = "Title e1",
+                durationSec = 1800,
+                progressSec = 1800,
+                finished = true,
+            )
+            val refreshedEp = staleLoadedEp.withLiveProgress(repo.progressFlow.value)
+            assertEquals("loaded episode progressSec must be cleared on remote reset", 0, refreshedEp.progressSec)
+            assertFalse("loaded episode finished flag must be cleared on remote reset", refreshedEp.finished)
 
             // Sync 3: e1 starts playing (enters listeningNow ahead of e2)
             currentProgress.set(
@@ -914,5 +931,177 @@ class SyncCacheAndCoalesceTest {
                 nowElapsedMs = 10_000L + SUBS_AUTO_REFRESH_MIN_INTERVAL_MS,
             ),
         )
+    }
+
+    @Test
+    fun lateNormalListeningNowDoesNotRollbackForceRefreshProgressFlow() = runBlocking {
+        val progressHits = AtomicInteger()
+        val slowArrived = CountDownLatch(1)
+        val slowRelease = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode-played/list-history" -> MockResponse().setBody(historyJson("e1"))
+                "/v1/playback-progress/list" -> {
+                    val n = progressHits.incrementAndGet()
+                    if (n == 1) {
+                        slowArrived.countDown()
+                        slowRelease.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody(
+                            progressJson(
+                                listOf(Triple("e1", 300, "2026-12-20T08:00:00.000Z")),
+                                request.body.readUtf8(),
+                            ),
+                        )
+                    } else {
+                        MockResponse().setBody(
+                            progressJson(
+                                listOf(Triple("e1", 600, "2026-12-20T09:00:00.000Z")),
+                                request.body.readUtf8(),
+                            ),
+                        )
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, MemoryLocalStore(), accounts)
+
+            // 1. Start slow non-forced listeningNow (will return stale 300s)
+            val normalCall = async(Dispatchers.IO) { repo.listeningNow(force = false) }
+            assertTrue("slow normal listeningNow should reach server", slowArrived.await(5, TimeUnit.SECONDS))
+
+            // 2. Force refresh completes first with 600s
+            val forced = repo.listeningNow(force = true)
+            assertEquals(600, forced.firstOrNull { it.eid == "e1" }?.progressSec)
+            assertEquals(600, repo.progressFlow.value["e1"]?.progressSec)
+
+            // 3. Release late normal response (300s)
+            slowRelease.countDown()
+            val staleRes = normalCall.await()
+            assertEquals(300, staleRes.firstOrNull { it.eid == "e1" }?.progressSec)
+
+            // 4. progressFlow and memCache must remain at 600s (not rolled back to 300s)
+            assertEquals(
+                "late normal listeningNow must not roll back progressFlow",
+                600,
+                repo.progressFlow.value["e1"]?.progressSec,
+            )
+            val cachedAfter = repo.listeningNow(force = false)
+            assertEquals(600, cachedAfter.firstOrNull { it.eid == "e1" }?.progressSec)
+            assertEquals("memCache should still hold forced result without extra fetch", 2, progressHits.get())
+        } finally {
+            slowRelease.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun accountSwitchDuringListeningNowDoesNotPolluteNewAccountProgressFlow() = runBlocking {
+        val progressHits = AtomicInteger()
+        val oldArrived = CountDownLatch(1)
+        val oldRelease = CountDownLatch(1)
+        val abaArrived = CountDownLatch(1)
+        val abaRelease = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode-played/list-history" -> MockResponse().setBody(historyJson("e1"))
+                "/v1/playback-progress/list" -> {
+                    val tok = request.getHeader("x-jike-access-token").orEmpty()
+                    val n = progressHits.incrementAndGet()
+                    when {
+                        n == 1 && tok == "tok1" -> {
+                            oldArrived.countDown()
+                            oldRelease.await(5, TimeUnit.SECONDS)
+                            MockResponse().setBody(
+                                progressJson(
+                                    listOf(Triple("e1", 300, "2026-12-20T08:00:00.000Z")),
+                                    request.body.readUtf8(),
+                                ),
+                            )
+                        }
+                        tok == "tok2" -> {
+                            MockResponse().setBody(
+                                progressJson(
+                                    listOf(Triple("e1", 900, "2026-12-20T10:00:00.000Z")),
+                                    request.body.readUtf8(),
+                                ),
+                            )
+                        }
+                        else -> {
+                            abaArrived.countDown()
+                            abaRelease.await(5, TimeUnit.SECONDS)
+                            MockResponse().setBody(
+                                progressJson(
+                                    listOf(Triple("e1", 150, "2026-12-20T07:00:00.000Z")),
+                                    request.body.readUtf8(),
+                                ),
+                            )
+                        }
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val acct1 = accounts.activeId!!
+            val acct2 = addSecondAccount(accounts)
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, MemoryLocalStore(), accounts)
+
+            // 1. Account A starts listeningNow in cacheFetchScope and blocks on server
+            val oldErr = supervisorScope {
+                val oldCall = async(Dispatchers.IO) { repo.listeningNow(force = false) }
+                assertTrue("account A listeningNow should arrive", oldArrived.await(5, TimeUnit.SECONDS))
+
+                // Switch to Account B and populate Account B's progressFlow
+                repo.switchAccount(acct2)
+                assertTrue("switchAccount should clear progressFlow", repo.progressFlow.value.isEmpty())
+                val bList = repo.listeningNow(force = false)
+                assertEquals(900, bList.firstOrNull { it.eid == "e1" }?.progressSec)
+                assertEquals(900, repo.progressFlow.value["e1"]?.progressSec)
+
+                // Release Account A's stale request
+                oldRelease.countDown()
+                runCatching { oldCall.await() }.exceptionOrNull()
+            }
+            assertTrue("old account listeningNow must fail with AccountSwitchedException, got $oldErr", oldErr is AccountSwitchedException)
+            assertEquals(
+                "account B progressFlow must not be polluted by late account A listeningNow",
+                900,
+                repo.progressFlow.value["e1"]?.progressSec,
+            )
+
+            // 2. Rapid A -> B -> A switch: epoch-1 listeningNow must not pollute epoch-3 progressFlow
+            repo.switchAccount(acct1)
+            val abaErr = supervisorScope {
+                val abaCall = async(Dispatchers.IO) { repo.listeningNow(force = false) }
+                assertTrue("epoch-1 listeningNow should arrive", abaArrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(acct2)
+                repo.switchAccount(acct1)
+                repo.recordLocalProgress("e1", 720, durationSec = 1800)
+                abaRelease.countDown()
+                runCatching { abaCall.await() }.exceptionOrNull()
+            }
+            assertTrue("epoch-1 listeningNow must fail after A->B->A switch, got $abaErr", abaErr is AccountSwitchedException)
+            assertEquals(
+                "epoch-3 progressFlow must not be overwritten by epoch-1 listeningNow",
+                720,
+                repo.progressFlow.value["e1"]?.progressSec,
+            )
+        } finally {
+            oldRelease.countDown()
+            abaRelease.countDown()
+            server.shutdown()
+        }
     }
 }

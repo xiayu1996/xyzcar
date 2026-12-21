@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -109,18 +110,26 @@ class Repository(
         }
     }
 
-    /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
-    data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
+    /** 全应用实时进度表（eid → 秒数 / 是否听完 / 远端权威重置）：本端播放或远端同步后即时反映到所有列表页 */
+    data class EpisodeProgress(
+        val progressSec: Int,
+        val finished: Boolean = false,
+        val reset: Boolean = false,
+    )
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
     fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
-        val cur = _progressFlow.value
-        val prev = cur[eid]
-        if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
-        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done))
+        _progressFlow.update { cur ->
+            val prev = cur[eid]
+            if (prev != null && !prev.reset && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) {
+                cur
+            } else {
+                cur + (eid to EpisodeProgress(progressSec, done))
+            }
+        }
     }
 
     private fun publishProgress(
@@ -130,12 +139,16 @@ class Repository(
     ) {
         if (entries.isEmpty() && clearedEids.isEmpty()) return
         val byEid = eps.associateBy { it.eid }
-        val next = _progressFlow.value.toMutableMap()
-        clearedEids.forEach { next.remove(it) }
-        entries.forEach { (eid, sec) ->
-            next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+        _progressFlow.update { cur ->
+            val next = cur.toMutableMap()
+            clearedEids.forEach { eid ->
+                next[eid] = EpisodeProgress(0, finished = false, reset = true)
+            }
+            entries.forEach { (eid, sec) ->
+                next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+            }
+            next
         }
-        _progressFlow.value = next
     }
 
     /** 远端发现其他端有更新记录时重置顶置去重标记，保证本端下次继续播旧集也能重新顶置到历史首位 */
@@ -188,7 +201,7 @@ class Repository(
         key: String,
         force: Boolean,
         inFlightChannel: String = "",
-        onCacheWrite: ((T) -> Unit)? = null,
+        onCommit: ((T) -> Unit)? = null,
         load: suspend () -> T,
     ): T {
         if (force) {
@@ -206,7 +219,7 @@ class Repository(
                 if (!isInvalidatedSinceLocked(key, startGen)) {
                     memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
                     memCache[CacheKey(account, epoch, key)] = now to v
-                    onCacheWrite?.invoke(v)
+                    onCommit?.invoke(v)
                 }
             }
             return v
@@ -236,7 +249,7 @@ class Repository(
                         if (!isInvalidatedSinceLocked(key, startGen)) {
                             memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
                             memCache[cacheKey] = now to v
-                            onCacheWrite?.invoke(v)
+                            onCommit?.invoke(v)
                         }
                     }
                     v
@@ -384,7 +397,7 @@ class Repository(
         cached(
             key = "subs",
             force = force,
-            onCacheWrite = { page ->
+            onCommit = { page ->
                 local.putCache("subs", json.encodeToString(ListSerializer(Podcast.serializer()), page.items))
             },
         ) {
@@ -570,21 +583,36 @@ class Repository(
         val progMap = fastCurMap + batchMap
         val pendingSet = pendingEids.toSet()
         val clearedEids = history.mapNotNull { ep ->
-            if (ep.eid !in progMap && ep.eid !in pendingSet && ep.progressSec == 0 && !ep.finished) {
+            val remoteSec = progMap[ep.eid]?.first
+            if ((remoteSec == null || remoteSec == 0) && ep.eid !in pendingSet && ep.progressSec == 0 && !ep.finished) {
                 ep.eid
             } else null
         }.toSet()
-        publishProgress(progMap.mapValues { it.value.first }, history, clearedEids)
+        val activeEntries = progMap.filterKeys { it !in clearedEids }.mapValues { it.value.first }
+        publishProgress(activeEntries, history, clearedEids)
         val latest = PlaybackSync.pickLatest(history, progMap)
         return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
     }
 
+    private data class ListeningNowPayload(
+        val items: List<Episode>,
+        val progressSecByEid: Map<String, Int>,
+        val collected: List<Episode>,
+    )
+
     /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
     suspend fun listeningNow(force: Boolean = false): List<Episode> {
         if (demo) return DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
-        return cached("listening", force) {
+        return cached(
+            key = "listening",
+            force = force,
+            onCommit = { payload ->
+                publishProgress(payload.progressSecByEid, payload.collected)
+            },
+        ) {
             val collected = mutableListOf<Episode>()
             var key: JsonElement? = null
+            var latestProg: Map<String, Pair<Int, String>> = emptyMap()
             var result: List<Episode> = emptyList()
             // 最多拉 2 页历史，尽量凑够未听完的「正在听」列表，同时控制请求数
             for (pageIdx in 0 until 2) {
@@ -593,13 +621,17 @@ class Repository(
                 val prog = fetchProgressChunksParallel(collected.map { it.eid }.distinct()) { chunk ->
                     api.progressWithTime(chunk)
                 }
-                publishProgress(prog.mapValues { it.value.first }, collected)
+                latestProg = prog
                 result = PlaybackSync.filterListening(collected, prog)
                 key = page.loadMoreKey
                 if (result.size >= 8 || key == null || page.items.isEmpty()) break
             }
-            result
-        }
+            ListeningNowPayload(
+                items = result,
+                progressSecByEid = latestProg.mapValues { it.value.first },
+                collected = collected,
+            )
+        }.items
     }
 
     /** 列表接口有时不带 enclosure 或 pid，播放前补齐（M7: 已有 audioUrl 与 pid 时直接放行，不因缺标题卡 15 秒） */
