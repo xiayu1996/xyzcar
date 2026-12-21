@@ -398,6 +398,8 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                     items = inboxSnapshot,
                     enabled = st.view == SubsView.Feed,
                     retained = inboxProgress,
+                    refreshVersion = inbox.refreshVersion,
+                    refreshedGen = inbox::refreshedGen,
                 )
                 val shownInbox = remember(inboxSnapshot, st.filter, relevantProgress) {
                     projectSubscriptionsInbox(inboxSnapshot, st.filter, relevantProgress)

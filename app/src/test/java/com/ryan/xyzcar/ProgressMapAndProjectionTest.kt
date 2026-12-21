@@ -12,6 +12,8 @@ import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.SubsFeedFilter
+import com.ryan.xyzcar.ui.screens.RetainedEpisodeProgress
+import com.ryan.xyzcar.ui.screens.RetainedProgress
 import com.ryan.xyzcar.ui.screens.episodeProgressFlow
 import com.ryan.xyzcar.ui.screens.mergeEpisodeProgress
 import com.ryan.xyzcar.ui.screens.mergeRelevantProgress
@@ -249,7 +251,7 @@ class ProgressMapAndProjectionTest {
         assertEquals(cap, snapAfterUnfinished.size)
         assertEquals(Repository.EpisodeProgress(120, false), snapAfterUnfinished["ePlaying"])
         assertEquals(Repository.EpisodeProgress(1800, true), snapAfterUnfinished["eFinishedLocal"])
-        assertEquals(Repository.EpisodeProgress(1790, true), snapAfterUnfinished["eFinishedRemote"])
+        assertEquals(Repository.EpisodeProgress(1790, true), latestRelevant["eFinishedRemote"])
 
         // Stale inbox items must NOT revert to Todo or lose playing progress
         val todoAfter = projectSubscriptionsInbox(inboxItems, SubsFeedFilter.Todo, latestRelevant)
@@ -406,6 +408,181 @@ class ProgressMapAndProjectionTest {
 
         listJob.cancel()
         epJob.cancel()
+    }
+
+    @Test
+    fun consecutiveRemotePublishesWithoutYieldKeepUnfinishedReplayInCache() = runBlocking {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+        val eidA = "eTargetA"
+        val eidB = "eOtherB"
+        val initialEpA = ep(eidA, durationSec = 1800, progressSec = 0, finished = false)
+
+        var latestRelevant: Map<String, Repository.EpisodeProgress> = emptyMap()
+        var latestEpisode: Repository.EpisodeProgress? = null
+        val listJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(repo.progressFlow, setOf(eidA)).collect { latestRelevant = it }
+        }
+        val epJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(repo.progressFlow, eidA).collect { latestEpisode = it }
+        }
+
+        // 1. Seed eTargetA as finished (1790s), then fill global cache with 500 unrelated finished entries
+        repo.publishProgress(mapOf(eidA to 1790), listOf(initialEpA))
+        yield()
+        val remoteFinished = (0 until cap).map { ep("remote-done-$it", durationSec = 1800) }
+        repo.publishProgress(remoteFinished.associate { it.eid to 1790 }, remoteFinished)
+        yield()
+        assertEquals(cap, repo.progressFlow.value.size)
+        assertFalse(eidA in repo.progressFlow.value)
+        assertEquals(Repository.EpisodeProgress(1790, true), latestRelevant[eidA])
+        assertEquals(Repository.EpisodeProgress(1790, true), latestEpisode)
+
+        // 2. Publish A (300s unfinished), then WITHOUT yielding immediately publish B (finished)
+        val refreshedEpA = ep(eidA, durationSec = 1800, progressSec = 300, finished = false)
+        val epB = ep(eidB, durationSec = 1800, progressSec = 1790, finished = true)
+        repo.publishProgress(mapOf(eidA to 300), listOf(refreshedEpA))
+        repo.publishProgress(mapOf(eidB to 1790), listOf(epB))
+        yield()
+
+        // Pure LRU must evict oldest finished entries, NOT newly written unfinished A
+        assertEquals(cap, repo.progressFlow.value.size)
+        assertEquals(Repository.EpisodeProgress(300, false), repo.progressFlow.value[eidA])
+        assertEquals(Repository.EpisodeProgress(1790, true), repo.progressFlow.value[eidB])
+        assertEquals(Repository.EpisodeProgress(300, false), latestRelevant[eidA])
+        assertEquals(Repository.EpisodeProgress(300, false), latestEpisode)
+
+        val projectedTodo = projectSubscriptionsInbox(listOf(refreshedEpA), SubsFeedFilter.Todo, latestRelevant)
+        assertEquals(1, projectedTodo.size)
+        assertEquals(300, projectedTodo.single().progressSec)
+        assertFalse(projectedTodo.single().finished)
+
+        listJob.cancel()
+        epJob.cancel()
+    }
+
+    @Test
+    fun pausedCollectionReceivesUnfinishedReplayAfterConsecutivePublishes() = runBlocking {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+        val eidA = "eTargetA"
+        val eidB = "eOtherB"
+        val initialEpA = ep(eidA, durationSec = 1800, progressSec = 0, finished = false)
+        val retainedList = RetainedProgress()
+        val retainedEp = RetainedEpisodeProgress()
+
+        // 1. Collect while active: eTargetA reaches 1790s finished, then evicted by 500 finished entries
+        val listJob1 = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(repo.progressFlow, setOf(eidA), initial = retainedList.map).collect {
+                retainedList.map = it
+            }
+        }
+        val epJob1 = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(repo.progressFlow, eidA, initial = retainedEp.value).collect {
+                retainedEp.value = it
+            }
+        }
+        repo.publishProgress(mapOf(eidA to 1790), listOf(initialEpA))
+        yield()
+        val remoteFinished = (0 until cap).map { ep("remote-done-$it", durationSec = 1800) }
+        repo.publishProgress(remoteFinished.associate { it.eid to 1790 }, remoteFinished)
+        yield()
+        assertFalse(eidA in repo.progressFlow.value)
+        assertEquals(Repository.EpisodeProgress(1790, true), retainedList.map[eidA])
+        assertEquals(Repository.EpisodeProgress(1790, true), retainedEp.value)
+
+        // 2. Pause collection (e.g. switched to Subscriptions Shows wall)
+        listJob1.cancel()
+        epJob1.cancel()
+
+        // 3. While paused, publish A (300s unfinished) and then publish B (finished)
+        val refreshedEpA = ep(eidA, durationSec = 1800, progressSec = 300, finished = false)
+        val epB = ep(eidB, durationSec = 1800, progressSec = 1790, finished = true)
+        repo.publishProgress(mapOf(eidA to 300), listOf(refreshedEpA))
+        repo.publishProgress(mapOf(eidB to 1790), listOf(epB))
+
+        // 4. Resume collection with retained snapshots -> must receive A's 300s, NOT stale 1790s
+        val resumedListInitial = mergeRelevantProgress(retainedList.map, repo.progressFlow.value, setOf(eidA))
+        val resumedEpInitial = mergeEpisodeProgress(retainedEp.value, repo.progressFlow.value, eidA)
+        retainedList.map = resumedListInitial
+        retainedEp.value = resumedEpInitial
+
+        var latestRelevant = resumedListInitial
+        var latestEpisode = resumedEpInitial
+        val listJob2 = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(repo.progressFlow, setOf(eidA), initial = resumedListInitial).collect {
+                retainedList.map = it
+                latestRelevant = it
+            }
+        }
+        val epJob2 = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(repo.progressFlow, eidA, initial = resumedEpInitial).collect {
+                retainedEp.value = it
+                latestEpisode = it
+            }
+        }
+        yield()
+
+        assertEquals(Repository.EpisodeProgress(300, false), latestRelevant[eidA])
+        assertEquals(Repository.EpisodeProgress(300, false), latestEpisode)
+        val projectedTodo = projectSubscriptionsInbox(listOf(refreshedEpA), SubsFeedFilter.Todo, latestRelevant)
+        assertEquals(1, projectedTodo.size)
+        assertEquals(300, projectedTodo.single().progressSec)
+        assertFalse(projectedTodo.single().finished)
+        assertTrue(projectedTodo.single().isTodo())
+
+        listJob2.cancel()
+        epJob2.cancel()
+    }
+
+    @Test
+    fun retainedProgressDoesNotOverrideRefreshedEpisodesAfterEviction() {
+        val retained = RetainedProgress()
+        val initialItems = listOf(
+            ep("e1", durationSec = 1800, progressSec = 0, finished = false),
+            ep("e1Reset", durationSec = 1800, progressSec = 0, finished = false),
+            ep("e2Tail", durationSec = 1800, progressSec = 0, finished = false),
+        )
+        retained.syncWithItems(initialItems, refreshVersion = 1L) { 1L }
+        retained.map = mapOf(
+            "e1" to Repository.EpisodeProgress(1790, true),
+            "e1Reset" to Repository.EpisodeProgress(1790, true),
+            "e2Tail" to Repository.EpisodeProgress(1790, true),
+        )
+
+        // Simulate silent refresh updating page 1 (e1 -> 300s, e1Reset -> 0s) while e2Tail stays from page 2,
+        // and global progressFlow no longer contains e1 / e1Reset / e2Tail (evicted by >500 other entries).
+        val refreshedItems = listOf(
+            ep("e1", durationSec = 1800, progressSec = 300, finished = false),
+            ep("e1Reset", durationSec = 1800, progressSec = 0, finished = false),
+            ep("e2Tail", durationSec = 1800, progressSec = 0, finished = false),
+        )
+        retained.syncWithItems(refreshedItems, refreshVersion = 2L) { id ->
+            if (id == "e1" || id == "e1Reset") 2L else 1L
+        }
+        val merged = mergeRelevantProgress(
+            previous = retained.map,
+            allProgress = mapOf("other" to Repository.EpisodeProgress(100, false)),
+            eids = refreshedItems.map { it.eid }.toSet(),
+        )
+
+        // Refreshed page-1 items must NOT be overridden by stale 1790s retained snapshots
+        assertNull(merged["e1"])
+        assertNull(merged["e1Reset"])
+        // Un-refreshed page-2 tail item still retains its finished snapshot
+        assertEquals(Repository.EpisodeProgress(1790, true), merged["e2Tail"])
+
+        val todo = projectSubscriptionsInbox(refreshedItems, SubsFeedFilter.Todo, merged)
+        assertEquals(listOf("e1", "e1Reset"), todo.map { it.eid })
+        assertEquals(300, todo.first().progressSec)
+        assertEquals(0, todo.last().progressSec)
+
+        // RetainedEpisodeProgress also drops stale retained snapshot when episode base progress changes
+        val retainedEp = RetainedEpisodeProgress()
+        retainedEp.syncWithEpisode(ep("e1", durationSec = 1800, progressSec = 0, finished = false))
+        retainedEp.value = Repository.EpisodeProgress(1790, true)
+        retainedEp.syncWithEpisode(ep("e1", durationSec = 1800, progressSec = 300, finished = false))
+        assertNull(retainedEp.value)
     }
 
     @Test

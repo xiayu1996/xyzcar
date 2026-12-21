@@ -357,7 +357,13 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val syncVersion by vm.player.syncVersion.collectAsState()
     val historySnapshot = rememberEpisodeSnapshot(h.items)
     val historyProgress = vm.holder("history:progress") { RetainedProgress() }
-    val relevantProgress = rememberRelevantProgress(vm.repo.progressFlow, historySnapshot, retained = historyProgress)
+    val relevantProgress = rememberRelevantProgress(
+        progressFlow = vm.repo.progressFlow,
+        items = historySnapshot,
+        retained = historyProgress,
+        refreshVersion = h.refreshVersion,
+        refreshedGen = h::refreshedGen,
+    )
     LaunchedEffect(Unit) { h.ensureLoaded() }
     LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()

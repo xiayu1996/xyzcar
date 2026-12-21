@@ -70,7 +70,13 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val playingEid by vm.player.playingEid.collectAsState()
     val epsSnapshot = rememberEpisodeSnapshot(eps.items)
     val epsProgress = vm.holder("pod:$pid:eps:progress") { RetainedProgress() }
-    val relevantProgress = rememberRelevantProgress(vm.repo.progressFlow, epsSnapshot, retained = epsProgress)
+    val relevantProgress = rememberRelevantProgress(
+        progressFlow = vm.repo.progressFlow,
+        items = epsSnapshot,
+        retained = epsProgress,
+        refreshVersion = eps.refreshVersion,
+        refreshedGen = eps::refreshedGen,
+    )
     val episodesWithLive = remember(epsSnapshot, relevantProgress, info.data) {
         projectPodcastEpisodes(epsSnapshot, relevantProgress, info.data)
     }
