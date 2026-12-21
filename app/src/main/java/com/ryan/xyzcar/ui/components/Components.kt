@@ -576,11 +576,12 @@ fun EpisodeRow(
     com.ryan.xyzcar.ui.theme.Accented(ep.color) {
         BoxWithConstraints(modifier.fillMaxWidth()) {
             val compact = maxWidth < 460.dp
-            val effectiveCover = if (compact) Dims.cover.coerceAtMost(72.dp) else Dims.cover
+            val effectiveCover = if (compact) Dims.cover.coerceAtMost(64.dp) else Dims.cover
             val playSize = if (compact) 56.dp else 68.dp
-            val touch = if (compact) 58.dp else Dims.touch
-            val gapAfterPlay = if (compact) 6.dp else 10.dp
-            val gapAfterCover = if (compact) 10.dp else Dims.gap
+            val touch = if (compact) 64.dp else Dims.touch
+            val iconBtnSize = if (compact) 52.dp else Dims.touch
+            val gapAfterPlay = if (compact) 4.dp else 10.dp
+            val gapAfterCover = if (compact) 8.dp else Dims.gap
             val enqueueTint by animateColorAsState(if (queued) x.accent else x.sub, tween(220), label = "enqueueTint")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -639,16 +640,16 @@ fun EpisodeRow(
                         )
                     }
                 }
-                if (onPlayNext != null && !ep.paid) {
-                    Spacer(Modifier.width(4.dp))
-                    RoundIconButton(Icons.Filled.QueuePlayNext, "下一集播放", size = touch, minTouch = touch, plain = true, tint = x.sub, onClick = onPlayNext)
+                if (onPlayNext != null && !ep.paid && !playing) {
+                    Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
+                    RoundIconButton(Icons.Filled.QueuePlayNext, "下一集播放", size = iconBtnSize, minTouch = touch, plain = true, tint = x.sub, onClick = onPlayNext)
                 }
                 if (onEnqueue != null && !ep.paid) {
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
                     RoundIconButton(
                         if (queued) Icons.AutoMirrored.Filled.PlaylistAddCheck else Icons.AutoMirrored.Filled.PlaylistAdd,
                         if (queued) "已在播放列表" else "加入播放列表",
-                        size = touch,
+                        size = iconBtnSize,
                         minTouch = touch,
                         plain = true,
                         tint = enqueueTint,

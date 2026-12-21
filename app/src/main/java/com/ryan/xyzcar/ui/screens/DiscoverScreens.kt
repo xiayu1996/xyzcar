@@ -200,7 +200,8 @@ private fun DiscoverSquareBody(
     playingEid: String?,
     actions: EpisodeActions,
 ) {
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
         val sections = h.data
         val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
@@ -368,7 +369,8 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
     LaunchedEffect(holderKey) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     ScreenHeader(title, onBack) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
     }
@@ -410,7 +412,8 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     ScreenHeader("编辑精选", onBack)
     PagedBody(h, "暂时没有内容") {
         items(h.items, key = { it.eid }) { ep ->

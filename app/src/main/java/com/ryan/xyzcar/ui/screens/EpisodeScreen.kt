@@ -58,6 +58,7 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
     val h = vm.loadHolder("ep:${initial.eid}") { _ -> vm.repo.episode(initial.eid) }
     LaunchedEffect(initial.eid) { h.ensureLoaded() }
     val liveProgress by vm.repo.progressFlow.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val ep = (h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial).withLiveProgress(liveProgress)
     val actions = EpisodeActions(vm)
 
@@ -95,8 +96,10 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                 item {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         BigButton(if (ep.progressSec > 0) "继续播放" else "播放") { actions.play(ep) }
-                        BigButton("下一集播放", secondary = true) { actions.playNext(ep) }
-                        BigButton("加入播放列表", secondary = true) { actions.enqueue(ep) }
+                        if (!ep.paid) {
+                            BigButton("下一集播放", secondary = true, enabled = currentEid != ep.eid) { actions.playNext(ep) }
+                            BigButton("加入播放列表", secondary = true) { actions.enqueue(ep) }
+                        }
                         if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true) { vm.push(Route.PodcastDetail(ep.pid)) }
                     }
                 }

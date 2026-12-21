@@ -12,8 +12,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -103,8 +105,7 @@ fun MainLayout(vm: AppViewModel) {
     val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
     val positionMsState = remember { derivedStateOf { player.value.positionMs } }
     val positionMsProvider = remember { { positionMsState.value } }
-    val currentEid by vm.player.currentEid.collectAsState()
-    val queue = remember(currentEid, vm.queueVersion) { vm.repo.queue }
+    val queue by vm.repo.queueFlow.collectAsState()
     val queueSize = queue.size
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
@@ -171,10 +172,10 @@ fun MainLayout(vm: AppViewModel) {
             selectPane = vm::selectPlayerPane,
             cycleTranscriptSize = vm::cycleTranscriptSize,
             retryTranscript = vm::retryTranscript,
-            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() } },
-            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx); vm.bumpQueue() },
-            moveQueueBy = { ep, delta -> vm.repo.moveInQueue(ep.eid, delta); vm.bumpQueue() },
-            removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() },
+            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
+            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx) },
+            moveQueueBy = { ep, delta -> vm.repo.moveInQueue(ep.eid, delta) },
+            removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid) },
             clearQueue = vm::clearQueueWithUndo,
         )
     }
@@ -191,10 +192,53 @@ fun MainLayout(vm: AppViewModel) {
         }
     }
 
+    // 常规布局底部统一纵向排布：撤销条、同步提示条、自动连播条与迷你播放条顺次叠放，彻底消除硬编码偏移重叠
     val playbackBar = @Composable { modifier: Modifier ->
         val ps = discretePlayer.value
-        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier, positionMsProvider = positionMsProvider)
-        MiniPlayer(ps, queueSize, actions, modifier, positionMsProvider = positionMsProvider)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            AnimatedVisibility(
+                visible = !vm.playerExpanded && undoClear != null,
+                enter = expandVertically(tween(260, easing = PlayerEase)) + fadeIn(tween(220)),
+                exit = shrinkVertically(tween(200, easing = PlayerEase)) + fadeOut(tween(160)),
+            ) {
+                shownUndoClear?.let { cur ->
+                    Box(Modifier.padding(bottom = 10.dp)) {
+                        UndoClearPill(
+                            count = cur.items.size,
+                            onUndo = vm::undoClearQueue,
+                            onDismiss = { vm.dismissUndoClear(cur.id) },
+                        )
+                    }
+                }
+            }
+            AnimatedVisibility(
+                visible = !vm.playerExpanded && notice != null,
+                enter = expandVertically(tween(260, easing = PlayerEase)) + fadeIn(tween(220)),
+                exit = shrinkVertically(tween(200, easing = PlayerEase)) + fadeOut(tween(160)),
+            ) {
+                shownNotice?.let { cur ->
+                    Box(Modifier.padding(bottom = 10.dp)) {
+                        SyncNoticePill(
+                            notice = cur,
+                            onAction = { vm.player.applyNoticeAction(cur.id) },
+                            onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
+                        )
+                    }
+                }
+            }
+            AutoNextBanner(
+                ps,
+                queueSize,
+                vm.player::cancelAutoNext,
+                vm.player::swapAutoNext,
+                Modifier.fillMaxWidth(),
+                positionMsProvider = positionMsProvider,
+            )
+            MiniPlayer(ps, queueSize, actions, Modifier, positionMsProvider = positionMsProvider)
+        }
     }
     val badgedTabs = if (vm.update.hasBadge) setOf(Tab.Me) else emptySet()
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
@@ -283,36 +327,14 @@ fun MainLayout(vm: AppViewModel) {
                 }
             }
         }
-        // 折叠态顶层同步提示条：贴底栏上方，退场保留末帧确保退出动画完整
+        // 全屏播放页底部清空撤销条：顶部已放置 AutoNextBanner 与 SyncNoticePill，底部互不遮挡
         AnimatedVisibility(
-            visible = !vm.playerExpanded && notice != null,
+            visible = vm.playerExpanded && undoClear != null,
             enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
             exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = if (narrow) 172.dp else 112.dp),
-        ) {
-            shownNotice?.let { cur ->
-                SyncNoticePill(
-                    notice = cur,
-                    onAction = { vm.player.applyNoticeAction(cur.id) },
-                    onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
-                )
-            }
-        }
-        // 根级清空播放列表撤销条：位于 FullPlayer 之上，列表页与全屏播放页均可立即撤销
-        val undoBottom = if (vm.playerExpanded) {
-            32.dp
-        } else {
-            (if (narrow) 172.dp else 112.dp) + if (notice != null) 88.dp else 0.dp
-        }
-        AnimatedVisibility(
-            visible = undoClear != null,
-            enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
-            exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = undoBottom),
+                .padding(start = 24.dp, end = 24.dp, bottom = 32.dp),
         ) {
             shownUndoClear?.let { cur ->
                 UndoClearPill(

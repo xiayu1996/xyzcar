@@ -8,7 +8,11 @@ import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.ui.AppViewModel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -61,13 +65,22 @@ class QueueOperationsTest {
         }
     }
 
-    private fun newRepo(): Repository {
+    private data class RepoFixture(
+        val tokens: AccountStore,
+        val local: LocalStore,
+        val repo: Repository,
+    )
+
+    private fun newFixture(): RepoFixture {
         val tokens = AccountStore(InMemoryKv())
         val local = LocalStore(InMemorySharedPreferences(), account = { tokens.activeId })
-        return Repository(XyzApi(tokens), local, tokens)
+        val repo = Repository(XyzApi(tokens), local, tokens)
+        return RepoFixture(tokens, local, repo)
     }
 
-    private fun ep(id: String, shownotes: String = "Notes $id") = Episode(
+    private fun newRepo(): Repository = newFixture().repo
+
+    private fun ep(id: String, shownotes: String = "Notes $id", paid: Boolean = false) = Episode(
         eid = id,
         pid = "pid-$id",
         title = "Title $id",
@@ -79,6 +92,7 @@ class QueueOperationsTest {
         audioUrl = "https://example.com/$id.m4a",
         coverUrl = "https://example.com/$id.jpg",
         color = ThemeColor("#112233", "#aabbcc", "#223344"),
+        paid = paid,
     )
 
     @Test
@@ -149,5 +163,113 @@ class QueueOperationsTest {
         repo.restoreQueue(listOf(ep("e3"), ep("e1"), ep("e3")))
         assertEquals(listOf("e3", "e1"), repo.queue.map { it.eid })
         assertEquals("", repo.queue.first().shownotes)
+    }
+
+    @Test
+    fun playNext_blocksCurrentlyPlayingAndPaidEpisodes() {
+        val repo = newRepo()
+        repo.enqueue(ep("e1"))
+        repo.enqueue(ep("e2"))
+
+        // Currently playing episode is rejected without mutating queue
+        assertFalse(repo.playNext(ep("e2"), currentEid = "e2"))
+        assertFalse(repo.playNext(ep("e3"), currentEid = "e3"))
+        assertEquals(listOf("e1", "e2"), repo.queue.map { it.eid })
+
+        // Paid episode is rejected without mutating queue
+        assertFalse(repo.playNext(ep("paid1", paid = true), currentEid = "e9"))
+        assertEquals(listOf("e1", "e2"), repo.queue.map { it.eid })
+
+        // Different free episode succeeds
+        assertTrue(repo.playNext(ep("e3"), currentEid = "e9"))
+        assertEquals(listOf("e3", "e1", "e2"), repo.queue.map { it.eid })
+    }
+
+    private fun addAccount(tokens: AccountStore, access: String, refresh: String): String {
+        tokens.activate(null)
+        tokens.save(access, refresh)
+        return tokens.activeId!!
+    }
+
+    @Test
+    fun queueFlow_reflectsDirectLocalDequeueAndAccountSwitch() = runBlocking {
+        val fixture = newFixture()
+        val idA = addAccount(fixture.tokens, "accA", "refA")
+        val idB = addAccount(fixture.tokens, "accB", "refB")
+        fixture.repo.switchAccount(idA)
+
+        assertEquals(emptyList<String>(), fixture.repo.queueFlow.value.map { it.eid })
+        fixture.repo.enqueue(ep("a1"))
+        fixture.repo.enqueue(ep("a2"))
+        assertEquals(listOf("a1", "a2"), fixture.repo.queueFlow.value.map { it.eid })
+
+        // Simulate PlaybackService auto-next direct write to local.queue
+        fixture.local.queue = fixture.local.queue.filterNot { it.eid == "a1" }
+        assertEquals(listOf("a2"), fixture.repo.queueFlow.value.map { it.eid })
+
+        // Account switch updates queueFlow to target account's queue
+        fixture.repo.switchAccount(idB)
+        assertEquals(emptyList<String>(), fixture.repo.queueFlow.value.map { it.eid })
+        fixture.repo.enqueue(ep("b1"))
+        assertEquals(listOf("b1"), fixture.repo.queueFlow.value.map { it.eid })
+
+        fixture.repo.switchAccount(idA)
+        assertEquals(listOf("a2"), fixture.repo.queueFlow.value.map { it.eid })
+    }
+
+    @Test
+    fun undoClear_accountSwitchBlocksCrossAccountRestore() = runBlocking {
+        val fixture = newFixture()
+        val idA = addAccount(fixture.tokens, "accA", "refA")
+        val idB = addAccount(fixture.tokens, "accB", "refB")
+
+        fixture.repo.switchAccount(idB)
+        fixture.repo.enqueue(ep("b1"))
+        fixture.repo.enqueue(ep("b2"))
+
+        fixture.repo.switchAccount(idA)
+        fixture.repo.enqueue(ep("a1"))
+        fixture.repo.enqueue(ep("a2"))
+
+        var switching = false
+        val undo = AppViewModel.QueueUndoController(
+            currentAccountId = { fixture.repo.accountId },
+            isDemo = { fixture.repo.demo },
+            isSwitching = { switching },
+            readQueue = { fixture.repo.queue },
+            clearQueue = { fixture.repo.clearQueue() },
+            restoreQueue = { fixture.repo.restoreQueue(it) },
+        )
+
+        // Account A clears queue -> snapshot bound to A
+        assertTrue(undo.clearWithUndo())
+        assertTrue(fixture.repo.queue.isEmpty())
+        assertEquals(idA, undo.pending?.accountId)
+
+        // Switch to Account B (even before dismiss() runs) -> undo must be rejected and B's queue untouched
+        fixture.repo.switchAccount(idB)
+        assertFalse(undo.undo())
+        assertNull(undo.pending)
+        assertEquals(listOf("b1", "b2"), fixture.repo.queue.map { it.eid })
+
+        // Verify in-flight switch state also blocks clear and undo
+        switching = true
+        assertFalse(undo.clearWithUndo())
+        assertEquals(listOf("b1", "b2"), fixture.repo.queue.map { it.eid })
+
+        switching = false
+        assertTrue(undo.clearWithUndo())
+        assertTrue(fixture.repo.queue.isEmpty())
+        switching = true
+        assertFalse(undo.undo())
+        assertTrue(fixture.repo.queue.isEmpty())
+
+        // Normal same-account clear -> undo succeeds
+        switching = false
+        fixture.repo.enqueue(ep("b3"))
+        assertTrue(undo.clearWithUndo())
+        assertTrue(fixture.repo.queue.isEmpty())
+        assertTrue(undo.undo())
+        assertEquals(listOf("b3"), fixture.repo.queue.map { it.eid })
     }
 }

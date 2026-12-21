@@ -249,7 +249,8 @@ private fun LazyListScope.searchEpisodeSection(
 private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResult) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     val words = result.highlight.ifEmpty { listOf(st.submitted) }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
@@ -376,7 +377,8 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     ScreenHeader("收听历史", onBack) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
@@ -432,8 +434,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
 
 @Composable
 fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
-    val q = remember(vm.queueVersion) { vm.repo.queue }
-    fun changed() = vm.bumpQueue()
+    val q by vm.repo.queueFlow.collectAsState()
 
     ScreenHeader("播放列表", onBack) {
         if (q.isNotEmpty()) BigButton("清空", secondary = true) { vm.clearQueueWithUndo() }
@@ -449,12 +450,12 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                             ep = ep,
                             first = i == 0,
                             onOpen = { vm.push(Route.EpisodeDetail(ep)) },
-                            onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); changed() } },
-                            onTop = { vm.repo.moveInQueue(ep.eid, -i); changed() },
-                            onRemove = { vm.repo.removeFromQueue(ep.eid); changed() },
+                            onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
+                            onTop = { vm.repo.moveInQueue(ep.eid, -i) },
+                            onRemove = { vm.repo.removeFromQueue(ep.eid) },
                             last = i == q.lastIndex,
-                            onMoveUp = { vm.repo.moveInQueue(ep.eid, -1); changed() },
-                            onMoveDown = { vm.repo.moveInQueue(ep.eid, 1); changed() },
+                            onMoveUp = { vm.repo.moveInQueue(ep.eid, -1) },
+                            onMoveDown = { vm.repo.moveInQueue(ep.eid, 1) },
                         )
                     }
                 }

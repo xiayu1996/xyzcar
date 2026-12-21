@@ -2,6 +2,9 @@ package com.ryan.xyzcar.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -52,6 +55,8 @@ interface RepoLocalStore {
     var autoRejected: List<String>
     var autoFresh: Boolean
     var queue: List<Episode>
+    val queueFlow: StateFlow<List<Episode>> get() = MutableStateFlow(queue)
+    fun syncQueue() {}
     fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>)
     fun dropAccount(id: String)
     fun putCache(key: String, value: String)
@@ -87,6 +92,11 @@ class LocalStore internal constructor(
     private val queueCache = HashMap<String, List<Episode>>()
     private val lastPlayedCache = HashMap<String, LastPlayed?>()
     private val playbackLock = Any()
+    private var _queueFlow: MutableStateFlow<List<Episode>>? = null
+    override val queueFlow: StateFlow<List<Episode>>
+        get() = synchronized(queueCache) {
+            _queueFlow ?: MutableStateFlow(queueLocked()).also { _queueFlow = it }
+        }.asStateFlow()
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
     private fun scoped(key: String, id: String? = account()): String = when (id) {
@@ -148,21 +158,30 @@ class LocalStore internal constructor(
             }
         }
 
-    override var queue: List<Episode>
-        get() = synchronized(queueCache) {
-            val key = scoped("queue")
-            queueCache.getOrPut(key) {
-                prefs.getString(key, null)?.let {
-                    runCatching { json.decodeFromString<List<Episode>>(it) }.getOrNull()
-                } ?: emptyList()
-            }
+    private fun queueLocked(): List<Episode> {
+        val key = scoped("queue")
+        return queueCache.getOrPut(key) {
+            prefs.getString(key, null)?.let {
+                runCatching { json.decodeFromString<List<Episode>>(it) }.getOrNull()
+            } ?: emptyList()
         }
+    }
+
+    override var queue: List<Episode>
+        get() = synchronized(queueCache) { queueLocked() }
         set(v) = synchronized(queueCache) {
             val key = scoped("queue")
             val copy = v.toList()
             queueCache[key] = copy
             prefs.edit().putString(key, json.encodeToString(copy)).apply()
+            _queueFlow?.value = copy
         }
+
+    override fun syncQueue() {
+        synchronized(queueCache) {
+            _queueFlow?.value = queueLocked()
+        }
+    }
 
     override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
 
@@ -222,6 +241,7 @@ class LocalStore internal constructor(
                 }
                 queueCache.remove(scoped("queue", id))
                 lastPlayedCache.remove(scoped("last_played", id))
+                if (id == account()) _queueFlow?.value = emptyList()
             }
         }
     }

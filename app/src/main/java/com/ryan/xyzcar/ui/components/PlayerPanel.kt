@@ -1775,17 +1775,36 @@ private fun QueueCard(
                     Text("暂无待播单集", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.titleMedium)
                 }
             } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) {
-                    itemsIndexed(queue, key = { _, ep -> ep.eid }) { i, ep ->
-                        val nextUp = i == 0
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val stackedActions = maxWidth < 560.dp
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        itemsIndexed(queue, key = { _, ep -> ep.eid }) { i, ep ->
+                            val nextUp = i == 0
+                            val controls: @Composable () -> Unit = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                        androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                            QueueCardActionButton(Icons.Filled.KeyboardArrowUp, "上移") { onMoveBy(ep, -1) }
+                                        }
+                                    }
+                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                        androidx.compose.animation.AnimatedVisibility(i < queue.lastIndex, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                            QueueCardActionButton(Icons.Filled.KeyboardArrowDown, "下移") { onMoveBy(ep, 1) }
+                                        }
+                                    }
+                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                        androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                            QueueCardActionButton(Icons.Filled.VerticalAlignTop, "移到最前") { onTop(ep, i) }
+                                        }
+                                    }
+                                    QueueCardActionButton(Icons.Filled.Close, "移出播放列表", tint = Color.White.copy(alpha = 0.72f)) { onRemove(ep) }
+                                }
+                            }
+                            val cardModifier = Modifier
                                 .animateItem()
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
@@ -1795,85 +1814,95 @@ private fun QueueCard(
                                     else Modifier,
                                 )
                                 .pressable(pressedScale = 0.985f) { onPlay(ep) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Cover(ep.coverUrl, 56.dp, title = ep.podcastTitle, color = ep.color, radius = 10.dp)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(
-                                    ep.title,
-                                    color = Color.White.copy(alpha = 0.94f),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (nextUp) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    buildString {
-                                        append(ep.podcastTitle)
-                                        if (ep.durationSec > 0) append(" · ").append(Fmt.minutes(ep.durationSec))
-                                    },
-                                    color = if (nextUp) accent.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.52f),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (i > 0) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.08f))
-                                            .semantics { contentDescription = "上移" }
-                                            .pressable(pressedScale = 0.9f) { onMoveBy(ep, -1) },
-                                    ) {
-                                        Icon(Icons.Filled.KeyboardArrowUp, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                            if (stackedActions) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = cardModifier) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        Cover(ep.coverUrl, 56.dp, title = ep.podcastTitle, color = ep.color, radius = 10.dp)
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(
+                                                ep.title,
+                                                color = Color.White.copy(alpha = 0.94f),
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = if (nextUp) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                buildString {
+                                                    append(ep.podcastTitle)
+                                                    if (ep.durationSec > 0) append(" · ").append(Fmt.minutes(ep.durationSec))
+                                                },
+                                                color = if (nextUp) accent.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.52f),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { controls() }
                                 }
-                                if (i < queue.lastIndex) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.08f))
-                                            .semantics { contentDescription = "下移" }
-                                            .pressable(pressedScale = 0.9f) { onMoveBy(ep, 1) },
-                                    ) {
-                                        Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
-                                    }
-                                }
-                                if (i > 0) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.08f))
-                                            .semantics { contentDescription = "移到最前" }
-                                            .pressable(pressedScale = 0.9f) { onTop(ep, i) },
-                                    ) {
-                                        Icon(Icons.Filled.VerticalAlignTop, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
-                                    }
-                                }
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.08f))
-                                        .semantics { contentDescription = "移出播放列表" }
-                                        .pressable(pressedScale = 0.9f) { onRemove(ep) },
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = cardModifier,
                                 ) {
-                                    Icon(Icons.Filled.Close, null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(22.dp))
+                                    Cover(ep.coverUrl, 56.dp, title = ep.podcastTitle, color = ep.color, radius = 10.dp)
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(
+                                            ep.title,
+                                            color = Color.White.copy(alpha = 0.94f),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = if (nextUp) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            buildString {
+                                                append(ep.podcastTitle)
+                                                if (ep.durationSec > 0) append(" · ").append(Fmt.minutes(ep.durationSec))
+                                            },
+                                            color = if (nextUp) accent.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.52f),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    controls()
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QueueCardActionButton(
+    icon: ImageVector,
+    description: String,
+    tint: Color = Color.White.copy(alpha = 0.8f),
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(64.dp)
+            .clip(CircleShape)
+            .semantics { contentDescription = description }
+            .pressable(pressedScale = 0.9f, onClick = onClick),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(50.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.08f)),
+        ) {
+            Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
         }
     }
 }

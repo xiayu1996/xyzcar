@@ -305,7 +305,8 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     }
 
     val actions = EpisodeActions(vm)
-    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     val refreshing = if (st.view == SubsView.Shows) shows.loading else inbox.loading
     val showsCountText = if (shows.loadedOnce) "${shows.items.size}${if (shows.end) "" else "+"}" else null
 

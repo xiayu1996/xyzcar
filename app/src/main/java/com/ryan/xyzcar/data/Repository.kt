@@ -203,6 +203,7 @@ class Repository(
         }
         outgoing2?.job?.cancel()
         resetAccountCaches()
+        local.syncQueue()
     }
 
     suspend fun removeAccount(id: String) {
@@ -217,6 +218,7 @@ class Repository(
         removed2?.job?.cancel()
         local.dropAccount(id)
         resetAccountCaches()
+        local.syncQueue()
     }
 
     /** 成功返回 null，失败返回原因 */
@@ -246,6 +248,7 @@ class Repository(
         }
         outgoing2.forEach { it.job.cancel() }
         resetAccountCaches(user)
+        local.syncQueue()
         return null
     }
 
@@ -985,8 +988,13 @@ class Repository(
     fun rejectAuto(eid: String) { local.autoRejected = local.autoRejected.filter { it != eid } + eid }
 
     val queue: List<Episode> get() = local.queue
+    val queueFlow: StateFlow<List<Episode>> = local.queueFlow
     fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
-    fun playNext(ep: Episode) { local.queue = listOf(ep.lite()) + local.queue.filter { it.eid != ep.eid } }
+    fun playNext(ep: Episode, currentEid: String? = null): Boolean {
+        if (ep.paid || (currentEid != null && ep.eid == currentEid)) return false
+        local.queue = listOf(ep.lite()) + local.queue.filter { it.eid != ep.eid }
+        return true
+    }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
     fun moveInQueue(eid: String, delta: Int) {
         val q = local.queue.toMutableList()
