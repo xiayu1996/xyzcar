@@ -36,11 +36,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.PushbackInputStream
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -557,9 +561,21 @@ class XyzApi(
         val url = exec(Call("POST", "/v1/episode-transcript/get", body)).obj("data").str("transcriptUrl")
         if (url.isEmpty()) return emptyList()
         return withContext(Dispatchers.IO) {
-            mediaHttp.newCall(Request.Builder().url(url).header("User-Agent", userAgent).build()).execute().use { r ->
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                // 显式指定 identity，禁用 OkHttp 透明解压，保留 Content-Length 并确保压缩体积上限在解压前生效
+                .header("Accept-Encoding", "identity")
+                .build()
+            mediaHttp.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) throw ApiException(r.code, "文字稿下载失败（HTTP ${r.code}）")
-                XyzParser.parseTranscript(XyzParser.gunzipIfNeeded(r.body?.bytes() ?: ByteArray(0)).decodeToString())
+                val respBody = r.body ?: return@use emptyList()
+                val contentLength = respBody.contentLength()
+                if (contentLength > XyzParser.MAX_TRANSCRIPT_BYTES) {
+                    throw ResponseFormatException("文字稿体积超过上限（${XyzParser.MAX_TRANSCRIPT_BYTES} 字节）")
+                }
+                val bytes = respBody.byteStream().use { XyzParser.gunzipIfNeeded(it) }
+                XyzParser.parseTranscript(bytes.decodeToString())
             }
         }
     }
@@ -711,9 +727,88 @@ object XyzParser {
         }.sortedBy { it.startMs }
     }
 
-    /** 文字稿 CDN 返回 gzip 字节但不一定带 Content-Encoding，按魔数判断 */
-    fun gunzipIfNeeded(b: ByteArray): ByteArray =
-        if (b.size > 2 && b[0] == 0x1f.toByte() && b[1] == 0x8b.toByte()) java.util.zip.GZIPInputStream(b.inputStream()).use { it.readBytes() } else b
+    /** 单集文字稿压缩包与解压后体积上限（正常单集约数百 KB，5 MiB 留足余量同时防 GZIP 炸弹 OOM） */
+    const val MAX_TRANSCRIPT_BYTES = 5 * 1024 * 1024
+
+    /** 文字稿 CDN 返回 gzip 字节但不一定带 Content-Encoding，按魔数判断并限制解压体积 */
+    @JvmOverloads
+    fun gunzipIfNeeded(b: ByteArray, maxBytes: Int = MAX_TRANSCRIPT_BYTES): ByteArray {
+        require(maxBytes >= 0) { "maxBytes must be non-negative" }
+        if (b.size > maxBytes) {
+            throw ResponseFormatException("文字稿体积超过上限（$maxBytes 字节）")
+        }
+        return if (b.size > 2 && b[0] == 0x1f.toByte() && b[1] == 0x8b.toByte()) {
+            GZIPInputStream(b.inputStream()).use { readBounded(it, maxBytes) }
+        } else {
+            b
+        }
+    }
+
+    /** 流式检测 gzip 魔数并限制输入与解压体积，避免同时在内存中保留完整压缩体与解压体 */
+    @JvmOverloads
+    fun gunzipIfNeeded(input: InputStream, maxBytes: Int = MAX_TRANSCRIPT_BYTES): ByteArray {
+        require(maxBytes >= 0) { "maxBytes must be non-negative" }
+        val bounded = BoundedInputStream(input, maxBytes)
+        val pushback = PushbackInputStream(bounded, 3)
+        val header = ByteArray(3)
+        var headerLen = 0
+        while (headerLen < header.size) {
+            val n = pushback.read(header, headerLen, header.size - headerLen)
+            if (n == -1) break
+            headerLen += n
+        }
+        if (headerLen == 0) return ByteArray(0)
+        pushback.unread(header, 0, headerLen)
+        return if (headerLen > 2 && header[0] == 0x1f.toByte() && header[1] == 0x8b.toByte()) {
+            GZIPInputStream(pushback).use { readBounded(it, maxBytes) }
+        } else {
+            readBounded(pushback, maxBytes)
+        }
+    }
+
+    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            if (n > maxBytes - total) {
+                throw ResponseFormatException("文字稿体积超过上限（$maxBytes 字节）")
+            }
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Int,
+    ) : InputStream() {
+        private var read = 0
+
+        override fun read(): Int {
+            val v = delegate.read()
+            if (v != -1) {
+                if (read >= maxBytes) throw ResponseFormatException("文字稿体积超过上限（$maxBytes 字节）")
+                read++
+            }
+            return v
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val n = delegate.read(b, off, len)
+            if (n > 0) {
+                if (n > maxBytes - read) throw ResponseFormatException("文字稿体积超过上限（$maxBytes 字节）")
+                read += n
+            }
+            return n
+        }
+
+        override fun close() = delegate.close()
+    }
 
     fun parseUser(o: JsonObject?): User = User(
         uid = o.str("uid"),
