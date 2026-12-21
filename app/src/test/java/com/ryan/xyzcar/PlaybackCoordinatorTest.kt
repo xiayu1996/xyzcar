@@ -2091,14 +2091,14 @@ class PlaybackCoordinatorTest {
     @Test
     fun requestResumeMeetsPlayGateBudgetWhileMarkPlayedIsStalled() = runBlocking {
         val markInFlight = java.util.concurrent.CountDownLatch(1)
+        val releaseMark = java.util.concurrent.CountDownLatch(1)
         val server = okhttp3.mockwebserver.MockWebServer()
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse = when (request.path) {
                 "/v1/episode-played/create" -> {
                     markInFlight.countDown()
-                    okhttp3.mockwebserver.MockResponse()
-                        .setHeadersDelay(5, java.util.concurrent.TimeUnit.SECONDS)
-                        .setBody("{}")
+                    releaseMark.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    okhttp3.mockwebserver.MockResponse().setBody("{}")
                 }
                 "/v1/episode-played/list-history" -> okhttp3.mockwebserver.MockResponse().setBody(
                     """{"data":[{"episode":{"eid":"eA","pid":"p-eA","title":"单集-eA","duration":3600,"enclosure":{"url":"https://cdn.example/eA.m4a"}}}]}""",
@@ -2218,8 +2218,10 @@ class PlaybackCoordinatorTest {
             assertEquals("eA", engine.currentEid)
             assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
             assertTrue(local.pendingProgress.isEmpty())
+            assertEquals("markPlayed should still be stalled on server", 1L, releaseMark.count)
             markJob.cancel()
         } finally {
+            releaseMark.countDown()
             ioScope.cancel()
             mainScope.cancel()
             mainExecutor.shutdownNow()

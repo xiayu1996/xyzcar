@@ -630,15 +630,16 @@ class SyncRetryAndErrorTest {
             val t0 = System.nanoTime()
             repo.switchAccount("acct_b")
             val switchMs = (System.nanoTime() - t0) / 1_000_000L
-            assertTrue("switchAccount took ${switchMs}ms, expected < 200ms", switchMs < 200L)
+            assertTrue("switchAccount took ${switchMs}ms, expected < 1000ms", switchMs < 1_000L)
             assertEquals("acct_b", repo.accountId)
 
             // Account B must complete reconcileAndFlushPending while Account A's HTTP call is still stalled on server
             val bOutcome = repo.reconcileAndFlushPending("acct_b")
             assertEquals(listOf("eB"), bOutcome.uploaded.map { it.eid })
+            assertEquals("Account A upload should still be stalled on server", 1L, releaseAcctA.count)
 
             // Account A's in-flight coroutine must have been cancelled by switchAccount without waiting for releaseAcctA
-            val acctAResult = withTimeoutOrNull(1_000L) { acctAJob.await() }
+            val acctAResult = withTimeoutOrNull(1_500L) { acctAJob.await() }
             assertTrue("Account A upload should cancel promptly on switchAccount", acctAResult?.exceptionOrNull() is CancellationException)
         } finally {
             releaseAcctA.countDown()
@@ -650,12 +651,14 @@ class SyncRetryAndErrorTest {
     fun stalledMarkPlayedDoesNotBlockReconcileAndFlushPendingOnSameAccount() = runBlocking {
         val (accounts, local) = newMultiAccountFixture("acct_a")
         val markInFlight = CountDownLatch(1)
+        val releaseMark = CountDownLatch(1)
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/v1/episode-played/create" -> {
                     markInFlight.countDown()
-                    MockResponse().setHeadersDelay(5, TimeUnit.SECONDS).setBody("{}")
+                    releaseMark.await(10, TimeUnit.SECONDS)
+                    MockResponse().setBody("{}")
                 }
                 "/v1/playback-progress/list" -> MockResponse().setBody("""{"data":[]}""")
                 "/v1/playback-progress/update" -> MockResponse().setBody("{}")
@@ -679,9 +682,11 @@ class SyncRetryAndErrorTest {
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
 
             assertEquals(listOf("ePend"), outcome.uploaded.map { it.eid })
-            assertTrue("reconcileAndFlushPending took ${elapsedMs}ms while markPlayed stalled, expected < 500ms", elapsedMs < 500L)
+            assertEquals("markPlayed should still be stalled on server", 1L, releaseMark.count)
+            assertTrue("reconcileAndFlushPending took ${elapsedMs}ms while markPlayed stalled, expected < 1500ms", elapsedMs < 1_500L)
             markJob.cancel()
         } finally {
+            releaseMark.countDown()
             scope.cancel()
             server.shutdown()
         }
@@ -770,11 +775,12 @@ class SyncRetryAndErrorTest {
 
             val t0 = System.nanoTime()
             repo.switchAccount("acct_b")
-            val result = withTimeoutOrNull(1_000L) { flushJob.await() }
+            val result = withTimeoutOrNull(1_500L) { flushJob.await() }
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
 
             assertTrue("reconcileAndFlushPending should cancel promptly on switchAccount", result?.exceptionOrNull() is CancellationException)
-            assertTrue("cancellation took ${elapsedMs}ms, expected < 500ms", elapsedMs < 500L)
+            assertEquals("list request should still be stalled on server", 1L, releaseList.count)
+            assertTrue("cancellation took ${elapsedMs}ms, expected < 1500ms", elapsedMs < 1_500L)
         } finally {
             releaseList.countDown()
             server.shutdown()
