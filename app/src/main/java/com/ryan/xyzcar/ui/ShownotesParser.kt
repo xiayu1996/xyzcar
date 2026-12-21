@@ -13,7 +13,7 @@ object ShownotesParser {
     private val regex = Regex("""(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])""")
     private val blockBreak = Regex("""<(?:br\s*/?|/p|/div|/li|/h[1-6])[^>]*>""", RegexOption.IGNORE_CASE)
     private val htmlTag = Regex("""<[^>]+>""")
-    private val imgTag = Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE)
+    internal val imgTag = Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE)
     private val htmlImg = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val imageSources = listOf("data-origin", "data-src", "src").map {
         Regex("""\s$it\s*=\s*["']\s*(https?://[^"']+)["']""", RegexOption.IGNORE_CASE)

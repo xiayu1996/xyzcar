@@ -156,12 +156,7 @@ private fun QrBox(qr: LoginQr?, state: QrState, size: Dp, onRefresh: () -> Unit)
             CircularProgressIndicator(color = Color(0xFF25B4E1))
         } else {
             val matrix = remember(qr.url) { qrMatrix(qr.url) }
-            Canvas(Modifier.fillMaxSize().padding(8.dp)) {
-                val cell = minOf(this.size.width, this.size.height) / matrix.width
-                for (y in 0 until matrix.height) for (x in 0 until matrix.width) {
-                    if (matrix[x, y]) drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
-                }
-            }
+            QrMatrixCanvas(matrix, Modifier.fillMaxSize().padding(8.dp))
         }
         if (state == QrState.EXPIRED || state == QrState.SCANNED) {
             Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.92f)), contentAlignment = Alignment.Center) {
@@ -171,6 +166,16 @@ private fun QrBox(qr: LoginQr?, state: QrState, size: Dp, onRefresh: () -> Unit)
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
             }
+        }
+    }
+}
+
+@Composable
+internal fun QrMatrixCanvas(matrix: BitMatrix, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val cell = minOf(size.width, size.height) / matrix.width
+        for (y in 0 until matrix.height) for (x in 0 until matrix.width) {
+            if (matrix[x, y]) drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
         }
     }
 }
