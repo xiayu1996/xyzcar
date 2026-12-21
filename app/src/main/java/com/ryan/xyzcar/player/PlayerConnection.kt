@@ -8,9 +8,11 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.ryan.xyzcar.App
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.PlaybackSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class PlayerUi(
@@ -48,6 +51,11 @@ class PlayerConnection(private val context: Context) {
     private val coordinator = app.coordinator
     private val episodes = EpisodeReader()
     private var controller: MediaController? = null
+    private val ticker = ProgressTicker(
+        scope = scope,
+        isPlaying = { controller?.isPlaying == true },
+        onTick = ::refresh,
+    )
 
     private val _state = MutableStateFlow(
         app.local.lastPlayed?.let {
@@ -100,25 +108,26 @@ class PlayerConnection(private val context: Context) {
             controller = c
             c.addListener(object : Player.Listener {
                 override fun onEvents(player: Player, events: Player.Events) = refresh()
+                override fun onIsPlayingChanged(isPlaying: Boolean) = ticker.sync()
             })
             refresh()
-            while (true) {
-                delay(500)
-                if (c.isPlaying) refresh()
-            }
+            ticker.sync()
         }
     }
 
     private fun refresh() {
         val c = controller ?: return
         val mediaEp = c.currentMediaItem?.let(episodes::read)
-        val ep = mediaEp ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode
+        val snapshot = resolvePlaybackSnapshot(
+            mediaEpisode = mediaEp,
+            activeSessionEpisode = coordinator.activeSession?.episode,
+            mediaItemCount = c.mediaItemCount,
+            currentPositionMs = c.currentPosition,
+            readLastPlayed = { app.local.lastPlayed },
+        )
+        val ep = snapshot.episode
         val dur = c.duration.takeIf { it > 0 } ?: ((ep?.durationSec ?: 0) * 1000L)
-        val pos = when {
-            c.mediaItemCount > 0 -> c.currentPosition.coerceAtLeast(0L)
-            ep != null && app.local.lastPlayed?.episode?.eid == ep.eid -> app.local.lastPlayed?.positionMs ?: 0L
-            else -> 0L
-        }
+        val pos = snapshot.positionMs
         val errorMsg = if (c.isPlaying || c.playbackState == Player.STATE_BUFFERING || c.playbackState == Player.STATE_READY) {
             null
         } else {
@@ -167,9 +176,11 @@ class PlayerConnection(private val context: Context) {
 
     fun onForeground() {
         coordinator.onForeground()
+        ticker.onForeground()
     }
 
     fun onBackground() {
+        ticker.onBackground()
         coordinator.onBackground()
     }
 
@@ -227,6 +238,7 @@ class PlayerConnection(private val context: Context) {
     fun applyNoticeAction(id: Long) = coordinator.applyNoticeAction(id)
 
     fun release() {
+        ticker.stop()
         controller?.release()
         controller = null
         scope.cancel()
@@ -234,5 +246,89 @@ class PlayerConnection(private val context: Context) {
 
     companion object {
         val SPEEDS = listOf(0.8f, 1.0f, 1.25f, 1.5f, 2.0f)
+    }
+}
+
+internal data class ResolvedPlaybackSnapshot(
+    val episode: Episode?,
+    val positionMs: Long,
+)
+
+/** 单次 refresh 内最多读取一次 lastPlayed，避免 mediaItemCount == 0 时重复读 SharedPreferences 与 JSON 解码 */
+internal fun resolvePlaybackSnapshot(
+    mediaEpisode: Episode?,
+    activeSessionEpisode: Episode?,
+    mediaItemCount: Int,
+    currentPositionMs: Long,
+    readLastPlayed: () -> LastPlayed?,
+): ResolvedPlaybackSnapshot {
+    var cachedLastPlayed: LastPlayed? = null
+    var lastPlayedLoaded = false
+    fun lastPlayed(): LastPlayed? {
+        if (!lastPlayedLoaded) {
+            cachedLastPlayed = readLastPlayed()
+            lastPlayedLoaded = true
+        }
+        return cachedLastPlayed
+    }
+
+    val ep = mediaEpisode ?: activeSessionEpisode ?: lastPlayed()?.episode
+    val pos = when {
+        mediaItemCount > 0 -> currentPositionMs.coerceAtLeast(0L)
+        ep != null -> lastPlayed()?.takeIf { it.episode.eid == ep.eid }?.positionMs ?: 0L
+        else -> 0L
+    }
+    return ResolvedPlaybackSnapshot(episode = ep, positionMs = pos)
+}
+
+/**
+ * 前台播放进度轮询器：仅在处于前台且正在播放时启动 500ms 协程循环，
+ * 暂停、退后台或释放时立即取消，避免长驻车机进程空闲唤醒主线程。
+ */
+internal class ProgressTicker(
+    private val scope: CoroutineScope,
+    private val intervalMs: Long = 500L,
+    private val isPlaying: () -> Boolean,
+    private val onTick: () -> Unit,
+    private val waitNextTick: suspend (Long) -> Unit = ::delay,
+) {
+    private var inForeground: Boolean = true
+    private var tickerJob: Job? = null
+
+    val isRunning: Boolean get() = tickerJob?.isActive == true
+
+    fun sync() {
+        if (inForeground && isPlaying()) {
+            if (tickerJob?.isActive == true) return
+            val job = scope.launch {
+                while (isActive && inForeground && isPlaying()) {
+                    waitNextTick(intervalMs)
+                    if (!isActive || !inForeground || !isPlaying()) break
+                    onTick()
+                }
+            }
+            tickerJob = job
+            job.invokeOnCompletion {
+                if (tickerJob === job) tickerJob = null
+            }
+        } else {
+            stop()
+        }
+    }
+
+    fun onForeground() {
+        inForeground = true
+        onTick()
+        sync()
+    }
+
+    fun onBackground() {
+        inForeground = false
+        stop()
+    }
+
+    fun stop() {
+        tickerJob?.cancel()
+        tickerJob = null
     }
 }
