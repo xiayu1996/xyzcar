@@ -6,27 +6,53 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /** 不记 token、手机号、IMEI、蓝牙名等私人信息；万一异常信息里带了，写入前由 [redact] 兜底打码 */
 object DebugLog {
     private const val MAX_BYTES = 200_000L
+    private const val MAX_QUEUE_SIZE = 1_024
+    private const val READ_TIMEOUT_MS = 2_000L
+
+    @Volatile
     private var file: File? = null
+
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+
+    private val writer = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        LinkedBlockingQueue(MAX_QUEUE_SIZE),
+        { r -> Thread(r, "DebugLog-Writer").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy(),
+    )
 
     fun init(context: Context) {
         file = File(context.filesDir, "debug.log")
     }
 
-    @Synchronized
+    internal fun initForTest(logFile: File?) {
+        flush()
+        file = logFile
+    }
+
     fun log(tag: String, msg: String) {
-        @Suppress("NAME_SHADOWING") val msg = redact(msg)
-        runCatching { Log.i("XyzDebug", "$tag | $msg") }
-        val f = file ?: return
-        runCatching {
-            f.appendText("${fmt.format(Date())} [$tag] $msg\n")
-            if (f.length() > MAX_BYTES) {
-                val text = f.readText()
-                f.writeText(text.substring(text.indexOf('\n', text.length / 2) + 1))
+        val timestampMs = System.currentTimeMillis()
+        writer.execute {
+            val redacted = redact(msg)
+            runCatching { Log.i("XyzDebug", "$tag | $redacted") }
+            val f = file ?: return@execute
+            runCatching {
+                f.appendText("${fmt.format(Date(timestampMs))} [$tag] $redacted\n")
+                if (f.length() > MAX_BYTES) {
+                    val text = f.readText()
+                    f.writeText(text.substring(text.indexOf('\n', text.length / 2) + 1))
+                }
             }
         }
     }
@@ -76,6 +102,23 @@ object DebugLog {
         return out.takeLast(maxLines).joinToString("\n", postfix = if (out.isEmpty()) "" else "\n")
     }
 
-    @Synchronized
-    fun read(): String = runCatching { file?.readText() }.getOrNull().orEmpty()
+    fun flush(timeoutMs: Long = 2_000L): Boolean = runCatching {
+        writer.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+        true
+    }.onFailure {
+        if (it is InterruptedException) Thread.currentThread().interrupt()
+    }.getOrDefault(false)
+
+    fun read(): String = runCatching {
+        writer.submit(Callable { runCatching { file?.readText() }.getOrNull().orEmpty() })
+            .get(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }.onFailure {
+        if (it is InterruptedException) Thread.currentThread().interrupt()
+    }.getOrNull().orEmpty()
+
+    fun clear() {
+        writer.execute {
+            runCatching { file?.writeText("") }
+        }
+    }
 }
