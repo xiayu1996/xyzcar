@@ -159,7 +159,13 @@ class Repository(
     /** 成功返回 null，失败返回原因 */
     suspend fun finishLogin(): Throwable? {
         val id = tokens.activeId ?: return null
-        val user = runCatching { api.profile() }.getOrElse { return it }
+        val user = try {
+            api.profile()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return e
+        }
         progressLock.withLock {
             api.withAuthLock {
                 tokens.setProfile(id, user)
