@@ -5,15 +5,20 @@ import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -21,6 +26,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class Repository(
     val api: XyzApi,
@@ -32,9 +38,47 @@ class Repository(
     private val memCache = object : LinkedHashMap<String, Pair<Long, Any>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Any>>?) = size > MAX_CACHED
     }
-    private val progressLock = Mutex()
+    private class AccountSyncSlot(
+        val uploadLock: Mutex = Mutex(),
+        val job: CompletableJob = SupervisorJob(),
+    )
+
+    private val stateLock = Mutex()
+    private val accountSlots = ConcurrentHashMap<String, AccountSyncSlot>()
     /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
-    private val lastHistoryEid = HashMap<String, String>()
+    private val lastHistoryEid = ConcurrentHashMap<String, String>()
+
+    private suspend fun activeSlot(account: String?): AccountSyncSlot? {
+        if (demo || account == null) return null
+        return stateLock.withLock {
+            if (tokens.activeId != account) return@withLock null
+            accountSlots.computeIfAbsent(account) { AccountSyncSlot() }
+        }
+    }
+
+    private fun isSlotActive(account: String, slot: AccountSyncSlot): Boolean =
+        tokens.activeId == account && accountSlots[account] === slot && slot.job.isActive
+
+    private suspend fun <T> withAccountJob(
+        slot: AccountSyncSlot,
+        block: suspend () -> T,
+    ): T {
+        val callerJob = currentCoroutineContext()[Job]
+        val childJob = SupervisorJob(parent = slot.job)
+        val handle = callerJob?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                childJob.cancel(cause as? CancellationException ?: CancellationException("Caller cancelled", cause))
+            }
+        }
+        return try {
+            withContext(childJob) {
+                block()
+            }
+        } finally {
+            handle?.dispose()
+            childJob.cancel()
+        }
+    }
 
     /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
     data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
@@ -63,7 +107,7 @@ class Repository(
     /** 远端发现其他端有更新记录时重置顶置去重标记，保证本端下次继续播旧集也能重新顶置到历史首位 */
     fun resetHistoryMark(account: String? = tokens.activeId) {
         if (account == null) return
-        synchronized(lastHistoryEid) { lastHistoryEid.remove(account) }
+        lastHistoryEid.remove(account)
     }
 
     fun invalidateProgressCaches() = synchronized(memCache) {
@@ -108,15 +152,38 @@ class Repository(
         profileCache = profile
     }
 
-    /** null 用于添加账号的登录页；加锁让切换前发出的上报和 token 刷新落在旧账号上；不刷新 token */
+    /** null 用于添加账号的登录页；仅持 authLock 与短锁切换活跃账号，立即取消并摘除旧账号同步任务；不刷新 token */
     suspend fun switchAccount(id: String?) {
-        progressLock.withLock { api.withAuthLock { tokens.activate(id) } }
+        var prev: String? = null
+        var outgoing1: AccountSyncSlot? = null
+        api.withAuthLock {
+            prev = tokens.activeId
+            tokens.activate(id)
+            if (prev != null && prev != id) {
+                outgoing1 = accountSlots.remove(prev)
+            }
+        }
+        val outgoing2 = stateLock.withLock {
+            val p = prev
+            if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
+        }
+        outgoing1?.job?.cancel()
+        outgoing2?.job?.cancel()
         resetAccountCaches()
     }
 
     suspend fun removeAccount(id: String) {
-        progressLock.withLock { api.withAuthLock { tokens.remove(id) } }
-        synchronized(lastHistoryEid) { lastHistoryEid.remove(id) }
+        var removed1: AccountSyncSlot? = null
+        api.withAuthLock {
+            tokens.remove(id)
+            removed1 = accountSlots.remove(id)
+        }
+        val removed2 = stateLock.withLock {
+            lastHistoryEid.remove(id)
+            if (id != tokens.activeId) accountSlots.remove(id) else null
+        }
+        removed1?.job?.cancel()
+        removed2?.job?.cancel()
         local.dropAccount(id)
         resetAccountCaches()
     }
@@ -125,19 +192,47 @@ class Repository(
     suspend fun finishLogin(): Throwable? {
         val id = tokens.activeId ?: return null
         val user = runCatching { api.profile() }.getOrElse { return it }
-        progressLock.withLock {
-            api.withAuthLock {
-                tokens.setProfile(id, user)
-                tokens.mergeDuplicate(id)
+        var prev: String? = null
+        var outgoing1: List<AccountSyncSlot> = emptyList()
+        api.withAuthLock {
+            prev = tokens.activeId
+            tokens.setProfile(id, user)
+            val merged = tokens.mergeDuplicate(id)
+            outgoing1 = buildList {
+                if (prev != null && prev != merged) accountSlots.remove(prev)?.let(::add)
+                if (id != merged) accountSlots.remove(id)?.let(::add)
             }
         }
+        val outgoing2 = stateLock.withLock {
+            buildList {
+                val p = prev
+                if (p != null && p != tokens.activeId) accountSlots.remove(p)?.let(::add)
+                if (id != tokens.activeId) accountSlots.remove(id)?.let(::add)
+            }
+        }
+        outgoing1.forEach { it.job.cancel() }
+        outgoing2.forEach { it.job.cancel() }
         resetAccountCaches(user)
         return null
     }
 
-    fun logout() {
-        tokens.clear()
-        synchronized(lastHistoryEid) { lastHistoryEid.clear() }
+    suspend fun logout() {
+        var prev: String? = null
+        var removed1: AccountSyncSlot? = null
+        api.withAuthLock {
+            prev = tokens.activeId
+            tokens.clear()
+            if (prev != null) {
+                removed1 = accountSlots.remove(prev)
+            }
+        }
+        val removed2 = stateLock.withLock {
+            lastHistoryEid.clear()
+            val p = prev
+            if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
+        }
+        removed1?.job?.cancel()
+        removed2?.job?.cancel()
         resetAccountCaches()
     }
 
@@ -232,18 +327,20 @@ class Repository(
         }.associate { it.key to it.value }
     }
 
-    private fun acknowledgeUploadedProgress(account: String, uploaded: List<PendingProgress>) {
+    private suspend fun acknowledgeUploadedProgress(account: String, uploaded: List<PendingProgress>) {
         val byEid = uploaded.associate { it.eid to ((PlaybackSync.parseIsoMs(it.playedAt) ?: 0L) to it.progressSec) }
-        local.updatePending(account) { q ->
-            PlaybackSync.acknowledge(q, uploaded).map { cur ->
-                val adv = byEid[cur.eid]
-                if (adv != null && adv.first > cur.baseRemotePlayedAtMs) {
-                    cur.copy(
-                        baseRemotePlayedAtMs = adv.first,
-                        baseRemoteProgressSec = adv.second,
-                        baseConfirmedEmpty = false,
-                    )
-                } else cur
+        stateLock.withLock {
+            local.updatePending(account) { q ->
+                PlaybackSync.acknowledge(q, uploaded).map { cur ->
+                    val adv = byEid[cur.eid]
+                    if (adv != null && adv.first > cur.baseRemotePlayedAtMs) {
+                        cur.copy(
+                            baseRemotePlayedAtMs = adv.first,
+                            baseRemoteProgressSec = adv.second,
+                            baseConfirmedEmpty = false,
+                        )
+                    } else cur
+                }
             }
         }
         invalidate("listening")
@@ -369,50 +466,68 @@ class Repository(
         return item
     }
 
-    /** 通知服务端写入 / 顶置收听历史：纳入 progressLock 串行化，并在锁内复核当前活跃会话防乱序 */
+    /** 通知服务端写入 / 顶置收听历史：脱离单账号 uploadLock，在账号 SupervisorJob 内执行防慢网拖垮起播与切号 */
     suspend fun markPlayed(
         ep: Episode,
         account: String? = tokens.activeId,
         guard: () -> Boolean = { true },
-    ) = progressLock.withLock {
-        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId || !guard()) return@withLock
-        val same = synchronized(lastHistoryEid) { lastHistoryEid[account] == ep.eid }
-        if (same) return@withLock
-        try {
-            api.markEpisodePlayed(ep.eid)
-            if (tokens.activeId == account) {
-                synchronized(lastHistoryEid) { lastHistoryEid[account] = ep.eid }
-                DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+    ) {
+        if (demo || ep.eid.isEmpty() || account == null) return
+        val slot = stateLock.withLock {
+            if (account != tokens.activeId || !guard()) return
+            if (lastHistoryEid[account] == ep.eid) return
+            accountSlots.computeIfAbsent(account) { AccountSyncSlot() }
+        }
+        withAccountJob(slot) {
+            try {
+                api.markEpisodePlayed(ep.eid)
+                val recorded = stateLock.withLock {
+                    if (isSlotActive(account, slot)) {
+                        lastHistoryEid[account] = ep.eid
+                        true
+                    } else false
+                }
+                if (recorded) {
+                    DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                DebugLog.kv("sync", "history_err", "eid" to ep.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
             }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            DebugLog.kv("sync", "history_err", "eid" to ep.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
         }
     }
 
     /**
      * 已验证活跃会话的实时单条上报：
-     * - 进入 progressLock 后必须复核该条仍是队列里该集的最新有效记录，防止已被仲裁淘汰或已被新进度替换的旧记录乱序复活
+     * - 进入账号 uploadLock 后必须复核该条仍是队列里该集的最新有效记录，防止已被仲裁淘汰或已被新进度替换的旧记录乱序复活
      * - 上传成功后精确 ACK，并同步推进同集在途新记录的远端基线
      */
     suspend fun uploadVerifiedProgress(
         item: PendingProgress,
         account: String? = tokens.activeId,
         guard: () -> Boolean = { true },
-    ): Boolean = progressLock.withLock {
-        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn || !guard()) return@withLock false
-        val latestInQueue = local.pendingProgress.lastOrNull { it.eid == item.eid } ?: return@withLock false
-        // 按不可变记录身份匹配：基线推进复制新对象时 id 不变，绝不误杀有效 P2，也绝不复活被仲裁淘汰或被替换的 P1
-        if (!PlaybackSync.sameRecord(latestInQueue, item)) return@withLock false
-        try {
-            api.updateProgress(listOf(latestInQueue))
-            acknowledgeUploadedProgress(account, listOf(latestInQueue))
-            DebugLog.kv("sync", "push_ok", "eid" to latestInQueue.eid.take(8), "sec" to latestInQueue.progressSec)
-            true
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            DebugLog.kv("sync", "push_err", "eid" to latestInQueue.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
-            false
+    ): Boolean {
+        val slot = activeSlot(account) ?: return false
+        val acct = account!!
+        return withAccountJob(slot) {
+            slot.uploadLock.withLock {
+                val latestInQueue = stateLock.withLock {
+                    if (!isSlotActive(acct, slot) || !tokens.isLoggedIn || !guard()) return@withLock null
+                    local.pendingProgress.lastOrNull { it.eid == item.eid }
+                } ?: return@withLock false
+                // 按不可变记录身份匹配：基线推进复制新对象时 id 不变，绝不误杀有效 P2，也绝不复活被仲裁淘汰或被替换的 P1
+                if (!PlaybackSync.sameRecord(latestInQueue, item)) return@withLock false
+                try {
+                    api.updateProgress(listOf(latestInQueue))
+                    acknowledgeUploadedProgress(acct, listOf(latestInQueue))
+                    DebugLog.kv("sync", "push_ok", "eid" to latestInQueue.eid.take(8), "sec" to latestInQueue.progressSec)
+                    true
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    DebugLog.kv("sync", "push_err", "eid" to latestInQueue.eid.take(8), "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+                    false
+                }
+            }
         }
     }
 
@@ -425,41 +540,63 @@ class Repository(
         knownRemoteMap: Map<String, Pair<Int, String>>? = null,
         knownQueriedEids: Set<String>? = null,
         onConflicts: (Set<String>) -> Unit = {},
-    ): FlushOutcome = progressLock.withLock {
-        if (demo || account == null || account != tokens.activeId || !tokens.isLoggedIn) return@withLock FlushOutcome()
-        val pending = local.pendingProgress
-        if (pending.isEmpty()) return@withLock FlushOutcome()
-        try {
-            val missing = if (knownRemoteMap != null && knownQueriedEids != null) {
-                pending.map { it.eid }.distinct().filter { it !in knownQueriedEids }
-            } else {
-                pending.map { it.eid }.distinct()
+    ): FlushOutcome {
+        if (demo || account == null) return FlushOutcome()
+        val (slot, initialPending) = stateLock.withLock {
+            if (account != tokens.activeId || !tokens.isLoggedIn) return FlushOutcome()
+            val pending = local.pendingProgress
+            if (pending.isEmpty()) return FlushOutcome()
+            accountSlots.computeIfAbsent(account) { AccountSyncSlot() } to pending
+        }
+        return withAccountJob(slot) {
+            try {
+                val missing = if (knownRemoteMap != null && knownQueriedEids != null) {
+                    initialPending.map { it.eid }.distinct().filter { it !in knownQueriedEids }
+                } else {
+                    initialPending.map { it.eid }.distinct()
+                }
+                val fetched = fetchRemoteProgressChunked(missing, account)
+                val queriedEids = buildSet {
+                    if (knownRemoteMap != null && knownQueriedEids != null) addAll(knownQueriedEids)
+                    addAll(missing)
+                }
+                val remoteMap = if (knownRemoteMap != null) knownRemoteMap + fetched else fetched
+                slot.uploadLock.withLock {
+                    val currentPending = stateLock.withLock {
+                        if (!isSlotActive(account, slot) || !tokens.isLoggedIn) return@withLock null
+                        local.pendingProgress
+                    } ?: return@withLock FlushOutcome()
+                    if (currentPending.isEmpty()) return@withLock FlushOutcome()
+                    val (queriedPending, unqueriedPending) = currentPending.partition { it.eid in queriedEids }
+                    val res = PlaybackSync.resolvePending(queriedPending, remoteMap)
+                    val conflictEids = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
+                    // B2: 发现冲突时在账号 uploadLock 内、发出任何后续上传之前，立即同步通知协调器撤销活跃会话写权限
+                    if (conflictEids.isNotEmpty()) {
+                        onConflicts(conflictEids)
+                    }
+                    if (res.dropAsStale.isNotEmpty()) {
+                        stateLock.withLock {
+                            local.updatePending(account) { PlaybackSync.acknowledge(it, res.dropAsStale) }
+                        }
+                        DebugLog.kv("sync", "pending_drop_stale", "count" to res.dropAsStale.size)
+                    }
+                    var uploaded: List<PendingProgress> = emptyList()
+                    if (res.safeToUpload.isNotEmpty()) {
+                        api.updateProgress(res.safeToUpload)
+                        uploaded = res.safeToUpload
+                        acknowledgeUploadedProgress(account, uploaded)
+                        DebugLog.kv("sync", "flush_ok", "count" to uploaded.size)
+                    }
+                    FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold + unqueriedPending)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                val held = stateLock.withLock {
+                    if (isSlotActive(account, slot)) local.pendingProgress else initialPending
+                }
+                DebugLog.kv("sync", "flush_err", "count" to held.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
+                FlushOutcome(held = held)
             }
-            val fetched = fetchRemoteProgressChunked(missing, account)
-            if (tokens.activeId != account) return@withLock FlushOutcome()
-            val remoteMap = if (knownRemoteMap != null) knownRemoteMap + fetched else fetched
-            val res = PlaybackSync.resolvePending(pending, remoteMap)
-            val conflictEids = (res.dropAsStale + res.hold).mapTo(HashSet()) { it.eid }
-            // B2: 发现冲突时在 progressLock 内、发出任何后续上传之前，立即同步通知协调器撤销活跃会话写权限
-            if (conflictEids.isNotEmpty()) {
-                onConflicts(conflictEids)
-            }
-            if (res.dropAsStale.isNotEmpty()) {
-                local.updatePending(account) { PlaybackSync.acknowledge(it, res.dropAsStale) }
-                DebugLog.kv("sync", "pending_drop_stale", "count" to res.dropAsStale.size)
-            }
-            var uploaded: List<PendingProgress> = emptyList()
-            if (res.safeToUpload.isNotEmpty()) {
-                api.updateProgress(res.safeToUpload)
-                uploaded = res.safeToUpload
-                acknowledgeUploadedProgress(account, uploaded)
-                DebugLog.kv("sync", "flush_ok", "count" to uploaded.size)
-            }
-            FlushOutcome(uploaded = uploaded, dropped = res.dropAsStale, held = res.hold)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            DebugLog.kv("sync", "flush_err", "count" to pending.size, "error" to "${e.javaClass.simpleName}:${e.message.orEmpty().take(80)}")
-            FlushOutcome(held = pending)
         }
     }
 

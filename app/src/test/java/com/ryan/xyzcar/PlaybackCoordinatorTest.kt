@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -2084,6 +2085,145 @@ class PlaybackCoordinatorTest {
             assertTrue(coord.canWrite(coord.activeSession, "accA"))
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun requestResumeMeetsPlayGateBudgetWhileMarkPlayedIsStalled() = runBlocking {
+        val markInFlight = java.util.concurrent.CountDownLatch(1)
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse = when (request.path) {
+                "/v1/episode-played/create" -> {
+                    markInFlight.countDown()
+                    okhttp3.mockwebserver.MockResponse()
+                        .setHeadersDelay(5, java.util.concurrent.TimeUnit.SECONDS)
+                        .setBody("{}")
+                }
+                "/v1/episode-played/list-history" -> okhttp3.mockwebserver.MockResponse().setBody(
+                    """{"data":[{"episode":{"eid":"eA","pid":"p-eA","title":"单集-eA","duration":3600,"enclosure":{"url":"https://cdn.example/eA.m4a"}}}]}""",
+                )
+                "/v1/playback-progress/list" -> {
+                    val body = request.body.readUtf8()
+                    if (body.contains("\"eA\"")) {
+                        okhttp3.mockwebserver.MockResponse().setBody(
+                            """{"data":[{"eid":"eA","pid":"p-eA","progress":600,"playedAt":"2026-12-17T08:00:00.000Z"}]}""",
+                        )
+                    } else {
+                        okhttp3.mockwebserver.MockResponse().setBody("""{"data":[]}""")
+                    }
+                }
+                "/v1/playback-progress/update" -> okhttp3.mockwebserver.MockResponse().setBody("{}")
+                else -> okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+
+        val mainExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val memKv = object : com.ryan.xyzcar.data.KeyValue {
+                private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+                override fun get(key: String): String? = map[key]
+                override fun put(vararg pairs: Pair<String, String?>) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = com.ryan.xyzcar.data.AccountStore(memKv).apply { save("tok", "ref") }
+            val local = object : com.ryan.xyzcar.data.RepoLocalStore {
+                private val queues = HashMap<String, List<PendingProgress>>()
+                override val pendingProgress: List<PendingProgress>
+                    @Synchronized get() = queues[accounts.activeId].orEmpty()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                @Synchronized
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
+                    queues[id] = change(queues[id].orEmpty())
+                }
+                @Synchronized
+                override fun dropAccount(id: String) { queues.remove(id) }
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(com.ryan.xyzcar.data.api.XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val acc = accounts.activeId!!
+            val epA = ep("eA")
+            val epHist = ep("eHist")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            repo.stagePendingProgress(ep("ePend"), 120, acc, 0L, -1)
+
+            var lastPlayedHolder: LastPlayed? = LastPlayed(epA, 600_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 600, verified = true)
+            val store = object : PlaybackCoordinator.Store {
+                override val isLoggedIn get() = repo.isLoggedIn
+                override val isDemo get() = repo.demo
+                override val activeAccountId get() = repo.accountId
+                override var lastPlayed: LastPlayed?
+                    get() = lastPlayedHolder
+                    set(v) { lastPlayedHolder = v }
+                override val pendingProgress get() = local.pendingProgress
+                override val speed = 1f
+                override suspend fun ensurePlayable(ep: Episode, fast: Boolean) = ep
+                override suspend fun episodeRemoteProgressFast(ep: Episode, account: String?) = repo.episodeRemoteProgressFast(ep, account)
+                override suspend fun remoteSyncSnapshot(currentEid: String?, account: String?) = repo.remoteSyncSnapshot(currentEid, account)
+                override suspend fun reconcileAndFlushPending(
+                    account: String?,
+                    knownRemoteMap: Map<String, Pair<Int, String>>?,
+                    knownQueriedEids: Set<String>?,
+                    onConflicts: (Set<String>) -> Unit,
+                ) = repo.reconcileAndFlushPending(account, knownRemoteMap, knownQueriedEids, onConflicts)
+                override fun stagePendingProgress(
+                    ep: Episode,
+                    progressSec: Int,
+                    account: String?,
+                    baseRemotePlayedAtMs: Long,
+                    baseRemoteProgressSec: Int,
+                    baseConfirmedEmpty: Boolean,
+                ) = repo.stagePendingProgress(ep, progressSec, account, baseRemotePlayedAtMs, baseRemoteProgressSec, baseConfirmedEmpty)
+                override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean) =
+                    repo.uploadVerifiedProgress(item, account, guard)
+                override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
+                    repo.markPlayed(ep, account, guard)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
+                override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
+            }
+
+            val engine = FakeEngine()
+            val coord = PlaybackCoordinator(
+                store = store,
+                ioScope = ioScope,
+                mainScope = mainScope,
+                retryDelaysMs = longArrayOf(5_000L),
+            )
+            coord.attachEngine(engine)
+
+            // Start a stalled markPlayed call (5s delay) before requesting resume
+            val markJob = ioScope.launch { repo.markPlayed(epHist, acc) }
+            assertTrue("markPlayed should reach MockWebServer", markInFlight.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            coord.requestResume()
+            kotlinx.coroutines.withTimeout(PlaybackCoordinator.PLAY_GATE_TIMEOUT_MS) {
+                while (!engine.isPlaying) delay(10)
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertTrue("requestResume took ${elapsedMs}ms, expected < ${PlaybackCoordinator.PLAY_GATE_TIMEOUT_MS}ms", elapsedMs < PlaybackCoordinator.PLAY_GATE_TIMEOUT_MS)
+            assertEquals("eA", engine.currentEid)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+            assertTrue(local.pendingProgress.isEmpty())
+            markJob.cancel()
+        } finally {
+            ioScope.cancel()
+            mainScope.cancel()
+            mainExecutor.shutdownNow()
+            server.shutdown()
         }
     }
 }
