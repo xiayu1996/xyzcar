@@ -134,9 +134,16 @@ class PlaybackCoordinator(
         ): PendingProgress?
         suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean
         suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean)
-        fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean = false)
+        fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean = false,
+            manualOverride: Boolean = false,
+        )
         fun resetHistoryMark(account: String?)
         fun invalidateProgressCaches()
+        fun knownRemoteBaseline(eid: String): Repository.RemoteBaseline? = null
     }
 
     private class DefaultStore(
@@ -182,10 +189,22 @@ class PlaybackCoordinator(
             repo.uploadVerifiedProgress(item, account, guard)
         override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
             repo.markPlayed(ep, account, guard)
-        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-            repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+        override fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean,
+            manualOverride: Boolean,
+        ) = repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
         override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
         override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
+        override fun knownRemoteBaseline(eid: String): Repository.RemoteBaseline? = repo.knownRemoteBaseline(eid)
+    }
+
+    enum class ManualPlayedResult {
+        Synced,
+        QueuedOffline,
+        Failed,
     }
 
     interface Engine {
@@ -205,6 +224,11 @@ class PlaybackCoordinator(
         fun playEpisode(ep: Episode, positionMs: Long)
         fun playCurrent(resetToZero: Boolean)
         fun pauseInternal()
+        /** 静默暂停（并可选定位）：不触发暂停落盘/上报，清空未提交脏标记与拖动防抖任务 */
+        fun pauseSilent(positionMs: Long? = null) {
+            pauseInternal()
+            if (positionMs != null) seekSilent(positionMs)
+        }
         fun clearInternal()
     }
 
@@ -216,6 +240,12 @@ class PlaybackCoordinator(
     private var intentId = 0L
     private var resolvingIntentId: Long? = null
     private var userMutationSeq = 0L
+    /** 单集操作代次：防异步补全元数据期间用户点播 / 拖动 / 再次切换同一集时被旧回调覆盖 */
+    private val episodeOpSeq = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private fun bumpEpisodeOpSeq(eid: String?): Long {
+        if (eid.isNullOrEmpty()) return 0L
+        return episodeOpSeq.compute(eid) { _, prev -> (prev ?: 0L) + 1L } ?: 1L
+    }
     /** 暂停态拖动防抖保护截止时间（单调时钟），防 1.5s 防抖期内被新同步覆盖用户刚拖动的位置 */
     private var userSeekProtectUntilMs = 0L
     private var nextSessionId = 0L
@@ -476,6 +506,7 @@ class PlaybackCoordinator(
     fun onAccountChanging() {
         accountSwitching = true
         accountEpoch++
+        episodeOpSeq.clear()
         bumpIntent(clearResolving = true)
         fullSyncedEpoch = 0L
         lastFullSyncElapsedMs = 0L
@@ -500,6 +531,7 @@ class PlaybackCoordinator(
     /** 新账号挂载完毕：再次递增代次解除切换护栏，冷启动式刷新 */
     fun onAccountAttached() {
         accountEpoch++
+        episodeOpSeq.clear()
         bumpIntent(clearResolving = true)
         accountSwitching = false
         fullSyncedEpoch = 0L
@@ -604,6 +636,7 @@ class PlaybackCoordinator(
         if (accountSwitching) return
         val s = activeSession ?: return
         if (s.accountEpoch != accountEpoch || s.eid != eid) return
+        bumpEpisodeOpSeq(eid)
         bumpIntent(clearResolving = true)
         userMutationSeq++
         userSeekProtectUntilMs = clockElapsedMs() + USER_SEEK_PROTECT_MS
@@ -850,6 +883,7 @@ class PlaybackCoordinator(
         }
         val engEpoch = engineEpoch
         val epoch = accountEpoch
+        bumpEpisodeOpSeq(activeSession?.eid ?: e.currentEid ?: store.lastPlayed?.episode?.eid)
         cancelSkeleton()
 
         if (e.isPlaying) {
@@ -1003,6 +1037,7 @@ class PlaybackCoordinator(
         val engEpoch = engineEpoch
         val epoch = accountEpoch
         val account = store.activeAccountId
+        bumpEpisodeOpSeq(ep.eid)
         userMutationSeq++
         resumptionPassToken = null
         cancelSkeleton()
@@ -1141,6 +1176,7 @@ class PlaybackCoordinator(
         val targetMs = ms.coerceAtLeast(0L)
         val epoch = accountEpoch
         val intent = bumpIntent(clearResolving = true)
+        bumpEpisodeOpSeq(ep.eid)
         userMutationSeq++
         userSeekProtectUntilMs = clockElapsedMs() + USER_SEEK_PROTECT_MS
         resumptionPassToken = null
@@ -1292,6 +1328,183 @@ class PlaybackCoordinator(
             runCatching {
                 store.markPlayed(s.episode, account) {
                     canWrite(s, account) && activeSession?.sessionId == s.sessionId
+                }
+            }
+        }
+    }
+
+    /**
+     * 手动切换单集的已听完 / 未听状态：
+     * - 先校验元数据完整性（标记已听完需 durationSec > 0，登录态需 pid 非空），缺失时异步补全并用单集操作代次防竞态
+     * - 复用当前会话 / lastPlayed / pending / 已知远端基线（兜底保留原 progressSec），避免离线时钟偏差覆写手机新进度
+     * - 校验与暂存成功后才提交本地状态与暂停重置，并按实际结果回调 Synced / QueuedOffline / Failed
+     */
+    fun setEpisodePlayed(
+        ep: Episode,
+        played: Boolean,
+        onResult: ((ManualPlayedResult) -> Unit)? = null,
+    ) {
+        if (accountSwitching || ep.eid.isEmpty() || ep.paid) return
+        val epoch = accountEpoch
+        val account = store.activeAccountId
+        val capturedIntent = intentId
+        val opSeq = bumpEpisodeOpSeq(ep.eid)
+        userMutationSeq++
+
+        val needsRemoteSync = !store.isDemo && store.isLoggedIn && account != null
+        val needsMetadata = (played && ep.durationSec <= 0) || (needsRemoteSync && ep.pid.isEmpty())
+        if (!needsMetadata) {
+            applyManualPlayedState(ep, played, epoch, account, capturedIntent, opSeq, onResult)
+            return
+        }
+
+        mainScope.launch {
+            val resolved = ensurePlayableSafe(ep, fast = true)
+            if (accountSwitching || epoch != accountEpoch || account != store.activeAccountId || episodeOpSeq[ep.eid] != opSeq) {
+                return@launch
+            }
+            applyManualPlayedState(resolved, played, epoch, account, capturedIntent, opSeq, onResult)
+        }
+    }
+
+    private fun resolveManualBaseline(ep: Episode, epoch: Long): Repository.RemoteBaseline {
+        val candidates = listOfNotNull(
+            activeSession?.takeIf { it.accountEpoch == epoch && it.eid == ep.eid }?.let {
+                Repository.RemoteBaseline(it.remotePlayedAtMs, it.remoteProgressSec, it.remoteConfirmedEmpty)
+            },
+            store.lastPlayed?.takeIf { it.episode.eid == ep.eid }?.let {
+                Repository.RemoteBaseline(it.remotePlayedAtMs, it.remoteProgressSec, it.remoteConfirmedEmpty)
+            },
+            store.pendingProgress.lastOrNull { it.eid == ep.eid }?.let {
+                Repository.RemoteBaseline(it.baseRemotePlayedAtMs, it.baseRemoteProgressSec, it.baseConfirmedEmpty)
+            },
+            store.knownRemoteBaseline(ep.eid),
+        )
+        val bestTimed = candidates.filter { it.playedAtMs > 0L }.maxByOrNull { it.playedAtMs }
+        if (bestTimed != null) {
+            return Repository.RemoteBaseline(bestTimed.playedAtMs, bestTimed.progressSec, confirmedEmpty = false)
+        }
+        if (candidates.any { it.confirmedEmpty }) {
+            return Repository.RemoteBaseline(0L, -1, confirmedEmpty = true)
+        }
+        val fallbackSec = candidates.firstOrNull { it.progressSec >= 0 }?.progressSec
+            ?: ep.progressSec.takeIf { it >= 0 }
+            ?: -1
+        return Repository.RemoteBaseline(0L, fallbackSec, confirmedEmpty = false)
+    }
+
+    private fun applyManualPlayedState(
+        ep: Episode,
+        played: Boolean,
+        epoch: Long,
+        account: String?,
+        capturedIntent: Long,
+        opSeq: Long,
+        onResult: ((ManualPlayedResult) -> Unit)?,
+    ) {
+        if (accountSwitching || epoch != accountEpoch || account != store.activeAccountId || episodeOpSeq[ep.eid] != opSeq) {
+            return
+        }
+        val needsRemoteSync = !store.isDemo && store.isLoggedIn && account != null
+        val metadataValid = (!played || ep.durationSec > 0) && (!needsRemoteSync || ep.pid.isNotEmpty())
+        if (!metadataValid) {
+            onResult?.invoke(ManualPlayedResult.Failed)
+            return
+        }
+
+        val targetSec = if (played) ep.durationSec else 0
+        val targetMs = targetSec * 1000L
+        val baseline = resolveManualBaseline(ep, epoch)
+
+        val staged = if (needsRemoteSync) {
+            val item = store.stagePendingProgress(
+                ep = ep,
+                progressSec = targetSec,
+                account = account,
+                baseRemotePlayedAtMs = baseline.playedAtMs,
+                baseRemoteProgressSec = baseline.progressSec,
+                baseConfirmedEmpty = baseline.confirmedEmpty,
+            )
+            if (item == null) {
+                onResult?.invoke(ManualPlayedResult.Failed)
+                return
+            }
+            item
+        } else {
+            null
+        }
+
+        val e = engine
+        val isActive = e?.currentEid == ep.eid || activeSession?.eid == ep.eid
+        val intentUnchanged = intentId == capturedIntent
+        if (isActive && intentUnchanged) {
+            bumpIntent(clearResolving = true)
+            resumptionPassToken = null
+            deferredPlayAction = null
+            e?.pauseSilent(if (e.currentEid == ep.eid) targetMs else null)
+        } else if (e != null && e.currentEid == ep.eid) {
+            // 元数据补全期间已有新起播意图（如点播 B 集解析中）：绝不递增全局 intentId，仅静默暂停并清空脏状态
+            e.pauseSilent(targetMs)
+        }
+        val cur = activeSession
+        if (cur != null && cur.accountEpoch == epoch && cur.eid == ep.eid) {
+            val updated = cur.copy(
+                episode = ep.copy(progressSec = targetSec, finished = played),
+                authority = WriteAuthority.UserOverride,
+                remotePlayedAtMs = baseline.playedAtMs,
+                remoteProgressSec = baseline.progressSec,
+                remoteConfirmedEmpty = baseline.confirmedEmpty && baseline.playedAtMs == 0L,
+                writeEpoch = ++nextWriteEpoch,
+            )
+            setActiveSession(updated)
+            saveVerifiedLocal(updated, targetMs, e?.currentSpeed ?: store.speed)
+        } else {
+            store.lastPlayed?.takeIf { it.episode.eid == ep.eid }?.let { lp ->
+                store.lastPlayed = lp.copy(
+                    episode = ep.copy(progressSec = targetSec, finished = played),
+                    positionMs = targetMs,
+                    savedAt = System.currentTimeMillis(),
+                )
+            }
+        }
+
+        store.recordLocalProgress(
+            eid = ep.eid,
+            progressSec = targetSec,
+            durationSec = ep.durationSec,
+            finished = played,
+            manualOverride = true,
+        )
+        store.invalidateProgressCaches()
+
+        if (staged == null) {
+            onResult?.invoke(ManualPlayedResult.Synced)
+            return
+        }
+
+        ioScope.launch {
+            val guard = {
+                !accountSwitching &&
+                    epoch == accountEpoch &&
+                    account == store.activeAccountId &&
+                    episodeOpSeq[ep.eid] == opSeq
+            }
+            val uploaded = runCatching { store.uploadVerifiedProgress(staged, account, guard) }.getOrDefault(false)
+            if (!guard()) return@launch
+            if (uploaded) {
+                val uploadedTs = PlaybackSync.parseIsoMs(staged.playedAt) ?: 0L
+                mainScope.launch {
+                    advanceBaseline(epoch, ep.eid, uploadedTs, targetSec)
+                }
+                if (played) {
+                    runCatching { store.markPlayed(ep, account, guard) }
+                }
+                mainScope.launch {
+                    if (guard()) onResult?.invoke(ManualPlayedResult.Synced)
+                }
+            } else {
+                mainScope.launch {
+                    if (guard()) onResult?.invoke(ManualPlayedResult.QueuedOffline)
                 }
             }
         }
