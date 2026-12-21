@@ -161,7 +161,10 @@ class Repository(
         return SubscriptionPage(page.items.filter { it.pid !in existing }, page.loadMoreKey)
     }
 
-    suspend fun setSubscribed(pid: String, on: Boolean): Podcast? = if (demo) null else api.updateSubscription(pid, on).also { invalidate("subs") }
+    suspend fun setSubscribed(pid: String, on: Boolean): Podcast? = if (demo) null else api.updateSubscription(pid, on).also {
+        invalidate("subs")
+        invalidate("inbox")
+    }
     suspend fun setStarred(pid: String, star: Boolean): Podcast? = if (demo) null else api.updateStar(pid, star).also { invalidate("subs") }
 
     suspend fun podcast(pid: String, force: Boolean = false): Podcast =

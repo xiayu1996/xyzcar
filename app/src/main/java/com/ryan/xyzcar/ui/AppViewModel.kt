@@ -380,6 +380,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dropHolder(key: String) { holders.remove(key) }
 
+    fun invalidateSubscriptions() {
+        invalidateSubscriptionHolders(::dropHolder)
+    }
+
     /** holder key 约定为 route.key 或 route.key + ":xxx" */
     private fun dropRouteHolders(routeKey: String) {
         holders.keys.filter { it == routeKey || it.startsWith("$routeKey:") }.forEach { holders.remove(it) }
@@ -549,6 +553,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         player.release()
+    }
+
+    companion object {
+        const val SUBS_INBOX_HOLDER_KEY = "tab:Subscriptions:inbox"
+        const val SUBS_SHOWS_HOLDER_KEY = "tab:Subscriptions:shows"
+
+        internal fun invalidateSubscriptionHolders(drop: (String) -> Unit) {
+            drop(SUBS_SHOWS_HOLDER_KEY)
+            drop(SUBS_INBOX_HOLDER_KEY)
+        }
     }
 }
 
