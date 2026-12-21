@@ -129,6 +129,12 @@ class PagedHolder<T>(
         fetch(reset = false)
     }
 
+    /** 筛选自动补页时按波次拉取多页后统一补进度，仍遵守失败即停与手动重试语义 */
+    fun loadMoreBatch(batchLoader: suspend (key: JsonElement?) -> Page<T>) {
+        if (loading || end || !loadedOnce || error != null) return
+        fetch(reset = false, pageLoader = batchLoader)
+    }
+
     fun retry() {
         error = null
         loadMore()
@@ -158,11 +164,11 @@ class PagedHolder<T>(
         }
     }
 
-    private fun fetch(reset: Boolean) {
+    private fun fetch(reset: Boolean, pageLoader: suspend (key: JsonElement?) -> Page<T> = loader) {
         scope.launch {
             loading = true; error = null
             try {
-                val page = loader(if (reset) null else key)
+                val page = pageLoader(if (reset) null else key)
                 if (reset) items.clear()
                 val seen = items.mapTo(HashSet(), dedupeKey)
                 items.addAll(page.items.filter { seen.add(dedupeKey(it)) })

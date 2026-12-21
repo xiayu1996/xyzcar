@@ -13,7 +13,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -173,12 +175,39 @@ class Repository(
         return Page(withProgress(page.items), page.loadMoreKey)
     }
 
+    private suspend fun <V> fetchProgressChunksParallel(
+        eids: List<String>,
+        chunkSize: Int = PROGRESS_CHUNK_SIZE,
+        maxConcurrency: Int = PROGRESS_MAX_CONCURRENCY,
+        fetch: suspend (List<String>) -> Map<String, V>,
+    ): Map<String, V> {
+        if (eids.isEmpty()) return emptyMap()
+        val chunks = eids.chunked(chunkSize)
+        if (chunks.size == 1) return fetch(chunks[0])
+        val sem = Semaphore(maxConcurrency)
+        val maps = coroutineScope {
+            chunks.map { chunk ->
+                async {
+                    sem.withPermit { fetch(chunk) }
+                }
+            }.awaitAll()
+        }
+        val merged = LinkedHashMap<String, V>()
+        maps.forEach { merged.putAll(it) }
+        return merged
+    }
+
     suspend fun withProgress(eps: List<Episode>): List<Episode> {
         if (eps.isEmpty()) return eps
-        val map = runCatching { eps.chunked(50).flatMap { api.progress(it.map { e -> e.eid }).entries }.associate { it.key to it.value } }
+        val account = tokens.activeId
+        val map = runCatching {
+            fetchProgressChunksParallel(eps.map { it.eid }.distinct()) { chunk -> api.progress(chunk) }
+        }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyMap())
-        publishProgress(map, eps)
+        if (tokens.activeId == account) {
+            publishProgress(map, eps)
+        }
         return eps.map { e -> map[e.eid]?.let { e.copy(progressSec = it) } ?: e }
     }
 
@@ -223,13 +252,10 @@ class Repository(
     private suspend fun fetchRemoteProgressChunked(
         eids: List<String>,
         account: String,
-    ): Map<String, Pair<Int, String>> {
-        if (eids.isEmpty()) return emptyMap()
-        return eids.chunked(50).flatMap { chunk ->
-            withSyncRetry(guard = { tokens.activeId == account }) {
-                api.progressWithTime(chunk, fast = true)
-            }.entries
-        }.associate { it.key to it.value }
+    ): Map<String, Pair<Int, String>> = fetchProgressChunksParallel(eids) { chunk ->
+        withSyncRetry(guard = { tokens.activeId == account }) {
+            api.progressWithTime(chunk, fast = true)
+        }
     }
 
     private fun acknowledgeUploadedProgress(account: String, uploaded: List<PendingProgress>) {
@@ -304,9 +330,9 @@ class Repository(
             for (pageIdx in 0 until 2) {
                 val page = api.history(key)
                 collected += page.items
-                val prog = if (collected.isEmpty()) emptyMap() else collected.chunked(50)
-                    .flatMap { api.progressWithTime(it.map { e -> e.eid }).entries }
-                    .associate { it.key to it.value }
+                val prog = fetchProgressChunksParallel(collected.map { it.eid }.distinct()) { chunk ->
+                    api.progressWithTime(chunk)
+                }
                 publishProgress(prog.mapValues { it.value.first }, collected)
                 result = PlaybackSync.filterListening(collected, prog)
                 key = page.loadMoreKey
@@ -468,11 +494,50 @@ class Repository(
         reconcileAndFlushPending(account, knownRemoteMap = null, knownQueriedEids = null)
     }
 
+    /** 批量拉取多页原始列表后再统一并发补齐进度，减少筛选自动补页时的串行 RTT 与进度请求数 */
+    private suspend fun fetchPagesAndHydrateProgress(
+        startKey: JsonElement?,
+        maxPages: Int,
+        maxItems: Int,
+        fetchPage: suspend (JsonElement?) -> Page<Episode>,
+    ): Page<Episode> {
+        if (maxPages <= 0 || maxItems <= 0) return Page(emptyList(), startKey)
+        val collected = ArrayList<Episode>()
+        val seen = HashSet<String>()
+        var key = startKey
+        var pagesFetched = 0
+        while (pagesFetched < maxPages && collected.size < maxItems) {
+            val page = fetchPage(key)
+            pagesFetched++
+            if (page.items.isEmpty()) {
+                key = null
+                break
+            }
+            collected.addAll(page.items.filter { seen.add(it.eid) })
+            key = page.loadMoreKey
+            if (key == null) break
+        }
+        return Page(withProgress(collected), key)
+    }
+
     /** 合并服务端进度，用来区分未听 / 在听 / 已听完 */
     suspend fun inbox(key: JsonElement?, force: Boolean = false): Page<Episode> {
         if (demo) return Page(DemoData.allEpisodes().take(12), null)
         val page = if (key == null) cached("inbox", force) { api.inbox(null) } else api.inbox(key)
         return Page(withProgress(page.items), page.loadMoreKey)
+    }
+
+    /** 筛选自动补页用：先连续拉取多页原始订阅更新，再一次并发补齐全部进度 */
+    suspend fun inboxBatch(
+        key: JsonElement?,
+        maxPages: Int = FILTER_WAVE_PAGES,
+        maxItems: Int = INBOX_AUTO_FILL_CAP,
+        force: Boolean = false,
+    ): Page<Episode> {
+        if (demo) return Page(DemoData.allEpisodes().take(12), null)
+        return fetchPagesAndHydrateProgress(key, maxPages, maxItems) { pageKey ->
+            if (pageKey == null) cached("inbox", force) { api.inbox(null) } else api.inbox(pageKey)
+        }
     }
 
     @Volatile private var profileCache: User? = null
@@ -490,6 +555,19 @@ class Repository(
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
         val page = if (key == null) cached("history", force) { api.history(null) } else api.history(key)
         return Page(withProgress(page.items), page.loadMoreKey)
+    }
+
+    /** 筛选自动补页用：先连续拉取多页原始收听历史，再一次并发补齐全部进度 */
+    suspend fun historyBatch(
+        key: JsonElement?,
+        maxPages: Int = FILTER_WAVE_PAGES,
+        maxItems: Int = HISTORY_AUTO_FILL_CAP,
+        force: Boolean = true,
+    ): Page<Episode> {
+        if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
+        return fetchPagesAndHydrateProgress(key, maxPages, maxItems) { pageKey ->
+            if (pageKey == null) cached("history", force) { api.history(null) } else api.history(pageKey)
+        }
     }
 
     suspend fun discovery(force: Boolean): List<DiscoverySection> =
@@ -726,6 +804,11 @@ class Repository(
         const val CACHE_MS = 5 * 60 * 1000L
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
+        const val PROGRESS_CHUNK_SIZE = 50
+        const val PROGRESS_MAX_CONCURRENCY = 4
+        const val FILTER_WAVE_PAGES = 3
+        const val INBOX_AUTO_FILL_CAP = 100
+        const val HISTORY_AUTO_FILL_CAP = 80
         private const val RECOMMEND_TARGET = 9
         private val SYNC_RETRY_DELAYS_MS = longArrayOf(400L, 800L)
 
