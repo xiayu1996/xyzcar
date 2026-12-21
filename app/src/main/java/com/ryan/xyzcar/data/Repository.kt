@@ -362,7 +362,7 @@ class Repository(
         if (demo || ep.eid.isEmpty()) return null
         if (account == null || account != tokens.activeId) throw AccountSwitchedException()
         val map = withSyncRetry(guard = { tokens.activeId == account }) {
-            api.progressWithTime(listOf(ep.eid), fast = true)
+            api.progressWithTime(listOf(ep.eid), fast = true, expectedAccount = account)
         }
         if (tokens.activeId != account) throw AccountSwitchedException()
         val entry = map[ep.eid] ?: return null
@@ -432,13 +432,15 @@ class Repository(
         val pendingEids = local.pendingProgress.map { it.eid }
         val (history, fastCurResult) = coroutineScope {
             val histJob = async {
-                withSyncRetry(guard = { tokens.activeId == account }) { api.history(null, fast = true).items }
+                withSyncRetry(guard = { tokens.activeId == account }) {
+                    api.history(null, fast = true, expectedAccount = account).items
+                }
             }
             val curJob = async {
                 if (currentEid.isNullOrEmpty()) Pair(emptySet<String>(), emptyMap<String, Pair<Int, String>>())
                 else try {
                     val m = withSyncRetry(guard = { tokens.activeId == account }) {
-                        api.progressWithTime(listOf(currentEid), fast = true)
+                        api.progressWithTime(listOf(currentEid), fast = true, expectedAccount = account)
                     }
                     setOf(currentEid) to m
                 } catch (e: Throwable) {
@@ -553,8 +555,10 @@ class Repository(
                 if (!shouldSend) return@withLock
                 try {
                     api.markEpisodePlayed(ep.eid, expectedAccount = account)
+                    // 服务端已落库该集历史：即使在途期间会话已切到下一集（guard 失效），只要账号未切走就必须更新
+                    // lastHistoryEid，避免快速 A -> B（在途）-> A 时排队中的 A 误判重复跳过上报
                     val recorded = stateLock.withLock {
-                        if (isSlotActive(account, slot) && guard()) {
+                        if (isSlotActive(account, slot)) {
                             lastHistoryEid[account] = ep.eid
                             true
                         } else false

@@ -1030,4 +1030,187 @@ class SyncRetryAndErrorTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun syncReadPathsBindExpectedAccountDuringBuildWindow() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val seenTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seenTokens += "${request.path}:${request.getHeader("x-jike-access-token").orEmpty()}"
+                return MockResponse().setBody("""{"data":[]}""")
+            }
+        }
+        server.start()
+        val lockHeld = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, local, accounts)
+            val ep = Episode("e1", "p1", "单集1", durationSec = 1800)
+
+            // Hold refreshLock so sync read calls pass outer guard() and suspend inside XyzApi.buildBound()
+            val switchJob = async(Dispatchers.IO) {
+                api.withAuthLock {
+                    lockHeld.countDown()
+                    releaseLock.await(5, TimeUnit.SECONDS)
+                    accounts.activate("acct_b")
+                }
+            }
+            assertTrue("authLock should be acquired", lockHeld.await(3, TimeUnit.SECONDS))
+
+            val fastJob = async(Dispatchers.IO) { runCatching { repo.episodeRemoteProgressFast(ep, "acct_a") } }
+            val snapJob = async(Dispatchers.IO) { runCatching { repo.remoteSyncSnapshot("e1", "acct_a") } }
+            delay(80)
+
+            releaseLock.countDown()
+            switchJob.await()
+
+            val fastRes = fastJob.await()
+            val snapRes = snapJob.await()
+            assertTrue("episodeRemoteProgressFast must fail with AccountSwitchedException, got $fastRes", fastRes.exceptionOrNull() is AccountSwitchedException)
+            assertTrue("remoteSyncSnapshot must fail with AccountSwitchedException, got $snapRes", snapRes.exceptionOrNull() is AccountSwitchedException)
+            assertEquals("no sync read request should be sent with acct_b credentials", emptyList<String>(), seenTokens.toList())
+        } finally {
+            releaseLock.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun syncReadPathsAbortOnAccountSwitchDuring401RetryWindow() = runBlocking {
+        // 1) episodeRemoteProgressFast: 401 -> refresh in flight -> account switched to acct_b before retry buildBound
+        run {
+            val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+            val progressTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/playback-progress/list" -> {
+                        progressTokens += request.getHeader("x-jike-access-token").orEmpty()
+                        if (progressTokens.size == 1) MockResponse().setResponseCode(401)
+                        else MockResponse().setBody("""{"data":[]}""")
+                    }
+                    "/app_auth_tokens.refresh" -> {
+                        accounts.activate("acct_b")
+                        MockResponse()
+                            .addHeader("x-jike-access-token", "tok-acct_a-new")
+                            .addHeader("x-jike-refresh-token", "ref-acct_a-new")
+                            .setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            try {
+                val base = server.url("").toString().trimEnd('/')
+                val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+                val ep = Episode("e1", "p1", "单集1", durationSec = 1800)
+
+                val res = runCatching { repo.episodeRemoteProgressFast(ep, "acct_a") }
+                assertTrue("expected AccountSwitchedException on 401 retry, got $res", res.exceptionOrNull() is AccountSwitchedException)
+                assertEquals("only initial acct_a attempt should be sent", listOf("tok-acct_a"), progressTokens.toList())
+            } finally {
+                server.shutdown()
+            }
+        }
+
+        // 2) remoteSyncSnapshot (history): 401 -> refresh in flight -> account switched to acct_b before retry buildBound
+        run {
+            val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+            val historyTokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/episode-played/list-history" -> {
+                        historyTokens += request.getHeader("x-jike-access-token").orEmpty()
+                        if (historyTokens.size == 1) MockResponse().setResponseCode(401)
+                        else MockResponse().setBody("""{"data":[]}""")
+                    }
+                    "/app_auth_tokens.refresh" -> {
+                        accounts.activate("acct_b")
+                        MockResponse()
+                            .addHeader("x-jike-access-token", "tok-acct_a-new")
+                            .addHeader("x-jike-refresh-token", "ref-acct_a-new")
+                            .setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            try {
+                val base = server.url("").toString().trimEnd('/')
+                val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+
+                val res = runCatching { repo.remoteSyncSnapshot(currentEid = null, account = "acct_a") }
+                assertTrue("expected AccountSwitchedException on history 401 retry, got $res", res.exceptionOrNull() is AccountSwitchedException)
+                assertEquals("only initial acct_a history attempt should be sent", listOf("tok-acct_a"), historyTokens.toList())
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun rapidSwitchABAMarkPlayedDoesNotFalseDedupeSecondA() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val bInFlight = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        val observedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/episode-played/create") return MockResponse().setResponseCode(404)
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"eid\":\"eA\"") -> {
+                        observedOrder += "eA"
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"eB\"") -> {
+                        observedOrder += "eB"
+                        bInFlight.countDown()
+                        releaseB.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val epA = Episode("eA", "pA", "单集A", durationSec = 1800)
+            val epB = Episode("eB", "pB", "单集B", durationSec = 1800)
+            val activeEid = java.util.concurrent.atomic.AtomicReference("eA")
+
+            // 1. Report A -> lastHistoryEid = eA
+            repo.markPlayed(epA, "acct_a") { activeEid.get() == "eA" }
+            assertEquals(listOf("eA"), observedOrder.toList())
+
+            // 2. Switch to B; B reaches server and stalls before response returns
+            activeEid.set("eB")
+            val jobB = async(Dispatchers.IO) { repo.markPlayed(epB, "acct_a") { activeEid.get() == "eB" } }
+            assertTrue("B markPlayed should reach server", bInFlight.await(3, TimeUnit.SECONDS))
+
+            // 3. Rapidly switch back to A while B's response is still in flight (B's guard is now false)
+            activeEid.set("eA")
+            val jobA2 = async(Dispatchers.IO) { repo.markPlayed(epA, "acct_a") { activeEid.get() == "eA" } }
+            delay(50)
+
+            // 4. B returns 200 and must update lastHistoryEid to eB even though B's session guard is false,
+            //    so queued A2 is not falsely deduped and reports eA again
+            releaseB.countDown()
+            jobB.await()
+            jobA2.await()
+
+            assertEquals("server history must receive A -> B -> A without false dedupe", listOf("eA", "eB", "eA"), observedOrder.toList())
+        } finally {
+            releaseB.countDown()
+            server.shutdown()
+        }
+    }
 }

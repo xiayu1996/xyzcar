@@ -536,9 +536,13 @@ class XyzApi(
     /** 返回里还有手机号等字段，只取 uid、昵称和头像 */
     suspend fun profile(): User = XyzParser.parseUser(exec(Call("GET", "/v1/profile/get")).obj("data"))
 
-    suspend fun history(loadMoreKey: JsonElement? = null, fast: Boolean = false): Page<Episode> {
+    suspend fun history(
+        loadMoreKey: JsonElement? = null,
+        fast: Boolean = false,
+        expectedAccount: String? = null,
+    ): Page<Episode> {
         val body = buildJsonObject { if (loadMoreKey != null && loadMoreKey !is JsonNull) put("loadMoreKey", loadMoreKey) }
-        val r = exec(Call("POST", "/v1/episode-played/list-history", body, abtest = null), fast = fast)
+        val r = exec(Call("POST", "/v1/episode-played/list-history", body, abtest = null), fast = fast, expectedAccount = expectedAccount)
         val arr = r["data"] as? JsonArray ?: throw ResponseFormatException("历史响应缺少合法 data 数组")
         val items = ArrayList<Episode>(arr.size)
         for (el in arr) {
