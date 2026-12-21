@@ -555,6 +555,130 @@ class CrashLogTest {
     }
 
     @Test
+    fun kvAndKvAndFlushRedactSensitiveKeySuffixesAndPreserveNonSensitiveKeys() {
+        val logFile = File(tempFolder.root, "kv-sensitive-suffix.log")
+        DebugLog.initForTest(logFile)
+
+        DebugLog.kv(
+            "auth",
+            "kv_suffix_check",
+            "session_cookie" to "KV_SECRET_A",
+            "authToken" to "KV_SECRET_B",
+            "userPhone" to "KV_SECRET_C",
+            "device_vin" to "KV_SECRET_D",
+            "x-jike-device-id" to "KV_SECRET_E",
+            "cookies" to "[sid, auth]",
+            "saving" to "ok",
+            "detail" to "Authorization: Bearer KV_EMBEDDED_SECRET",
+        )
+        assertTrue(
+            DebugLog.kvAndFlush(
+                "auth",
+                "flush_suffix_check",
+                "session_cookie" to "FLUSH_SECRET_A",
+                "authToken" to "FLUSH_SECRET_B",
+                "userPhone" to "FLUSH_SECRET_C",
+                "cookies" to "[pref]",
+                "detail" to "Bearer FLUSH_EMBEDDED_SECRET",
+            ),
+        )
+        assertTrue(DebugLog.flush())
+
+        val content = DebugLog.read()
+        val secrets = listOf(
+            "KV_SECRET_A",
+            "KV_SECRET_B",
+            "KV_SECRET_C",
+            "KV_SECRET_D",
+            "KV_SECRET_E",
+            "KV_EMBEDDED_SECRET",
+            "FLUSH_SECRET_A",
+            "FLUSH_SECRET_B",
+            "FLUSH_SECRET_C",
+            "FLUSH_EMBEDDED_SECRET",
+        )
+        for (secret in secrets) {
+            assertFalse("DebugLog leaked $secret:\n$content", content.contains(secret))
+        }
+        assertTrue("Expected session_cookie=*** in DebugLog:\n$content", content.contains("session_cookie=***"))
+        assertTrue("Expected authToken=*** in DebugLog:\n$content", content.contains("authToken=***"))
+        assertTrue("Expected userPhone=*** in DebugLog:\n$content", content.contains("userPhone=***"))
+        assertTrue("Expected device_vin=*** in DebugLog:\n$content", content.contains("device_vin=***"))
+        assertTrue("Expected x-jike-device-id=*** in DebugLog:\n$content", content.contains("x-jike-device-id=***"))
+        assertTrue("Expected non-sensitive cookies=[sid, auth] preserved:\n$content", content.contains("cookies=\"[sid, auth]\""))
+        assertTrue("Expected non-sensitive cookies=[pref] preserved:\n$content", content.contains("cookies=[pref]"))
+        assertTrue("Expected non-sensitive saving=ok preserved:\n$content", content.contains("saving=ok"))
+    }
+
+    @Test
+    fun redactsEscapedQuoteCookiesWithPipeAndHandlesRepeatedCookieSegmentsLinearly() {
+        val internalDir = tempFolder.newFolder("internal-cookie-r5")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val error = RuntimeException(
+            "{\"message\":\"Cookie: sid=\\\"ESC_PIPE_A | auth=ESC_PIPE_B\\\"\",\"host\":\"r5-esc.example.com\"}\n" +
+                "{\"message\":\"Cookie: sid=\\'ESC_SQ_A | auth=ESC_SQ_B\\'\",\"host\":\"r5-sq.example.com\"}",
+        )
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread("cookie-r5-worker"), error)
+
+        val crashContent = File(internalDir, "crash").listFiles().orEmpty().single().readText()
+        val debugLogContent = DebugLog.read()
+        for (secret in listOf("ESC_PIPE_A", "ESC_PIPE_B", "ESC_SQ_A", "ESC_SQ_B")) {
+            assertFalse("Crash file leaked $secret:\n$crashContent", crashContent.contains(secret))
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+        assertTrue("Crash file should preserve host:\n$crashContent", crashContent.contains("\"host\":\"r5-esc.example.com\""))
+
+        // Direct DebugLog.redact exact-shape checks for escaped quotes containing ' | key=val'
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A | auth=B\\\"\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\'A | auth=B\\'\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "{\"message\":\"Cookie: *** | stack=ok\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A | auth=B\\\" | stack=ok\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A | auth=B\",\"host\":\"ok\"}"),
+        )
+
+        // Multi-segment Cookie=A | Cookie=B | ... input should scale linearly O(n), not O(n^2).
+        val segmentCount = 4_000
+        val repeatedPlain = buildString(segmentCount * 20) {
+            for (idx in 0 until segmentCount) {
+                if (idx > 0) append(" | ")
+                append("Cookie=SEG_SECRET_").append(idx)
+            }
+            append(" | stack=ok")
+        }
+        val redactedPlain = DebugLog.redact(repeatedPlain)
+        assertFalse("Repeated Cookie input leaked secret", redactedPlain.contains("SEG_SECRET_"))
+        assertTrue("Repeated Cookie input should preserve trailing stack=ok", redactedPlain.endsWith("Cookie=*** | stack=ok"))
+
+        // Also test repeated Cookie segments inside JSON followed by a trailing ';' in another field.
+        val repeatedJson = buildString(segmentCount * 20 + 32) {
+            append("{\"a\":\"")
+            for (idx in 0 until segmentCount) {
+                if (idx > 0) append(" | ")
+                append("Cookie=JSEG_").append(idx)
+            }
+            append("\",\"z\":\"x;y\"}")
+        }
+        val redactedJson = DebugLog.redact(repeatedJson)
+        assertFalse("Repeated JSON Cookie input leaked secret", redactedJson.contains("JSEG_"))
+        assertTrue("Repeated JSON Cookie input should preserve trailing field", redactedJson.endsWith("\",\"z\":\"x;y\"}"))
+    }
+
+    @Test
     fun writeFailureStillForwardsToPreviousHandlerAndLogsToDebugLog() {
         val internalDir = tempFolder.newFolder("internal-write-fail")
         // Place a regular file where the crash directory should be so crash file writes fail naturally.

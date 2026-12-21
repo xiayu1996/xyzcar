@@ -131,7 +131,7 @@ object DebugLog {
             listOf(redact(event)) + pairs.map { (k, v) ->
                 val formatted = when {
                     v == null -> fmtValue(null)
-                    SENSITIVE_KEY.matches(k) -> "***"
+                    SENSITIVE_KEY.containsMatchIn(k) -> "***"
                     else -> fmtValue(redact(v))
                 }
                 "$k=$formatted"
@@ -238,7 +238,7 @@ object DebugLog {
     }
 
     private val SENSITIVE_KEY = Regex(
-        "(?i)^(?:(?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|(?:set-)?cookie|imei|iccid|serial|vin|mobile|phone)$",
+        "(?i)(?:(?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|(?:set-)?cookie|imei|iccid|serial|vin|mobile|phone)$",
     )
     private val AUTH_HEADER = Regex(
         "(?i)\\b(authorization)([\"']?[ \\t]*[=:][ \\t]*[\"']?)(?:(?:bearer|basic|digest|token)[ \\t]+)?[^\\s&,;\"'\\r\\n]+",
@@ -372,6 +372,13 @@ object DebugLog {
         var out: StringBuilder? = null
         var copyFrom = 0
         var i = 0
+        var cachedLineEnd = -1
+        var cachedLineLastSemi = -1
+        var cachedNoSemiStart = -1
+        var cachedNoSemiFirstQuote = -1
+        var cachedNextSemiScanStart = -1
+        var cachedNextSemiPos = -1
+        var cachedNextSemiFirstQuote = -1
 
         while (i < len) {
             val c = s[i]
@@ -488,9 +495,8 @@ object DebugLog {
 
             var k = valStart
             var inQuote = '\u0000'
+            var inEscapedQuote = false
             var valEnd = len
-            var lineEnd = -1
-            var lastSemiPos = -1
             while (k < len) {
                 val ch = s[k]
                 if (ch == '\r' || ch == '\n') {
@@ -498,6 +504,22 @@ object DebugLog {
                     break
                 }
                 if (inQuote != '\u0000') {
+                    if (inEscapedQuote) {
+                        if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
+                            if (s[k + 1] == inQuote) {
+                                inQuote = '\u0000'
+                                inEscapedQuote = false
+                            }
+                            k += 2
+                            continue
+                        }
+                        if (ch == '"') {
+                            valEnd = k
+                            break
+                        }
+                        k++
+                        continue
+                    }
                     if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
                         k += 2
                         continue
@@ -509,6 +531,11 @@ object DebugLog {
                     continue
                 }
                 if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
+                    val next = s[k + 1]
+                    if (next == '"' || next == '\'') {
+                        inQuote = next
+                        inEscapedQuote = true
+                    }
                     k += 2
                     continue
                 }
@@ -524,6 +551,7 @@ object DebugLog {
                         )
                 ) {
                     inQuote = ch
+                    inEscapedQuote = false
                     k++
                     continue
                 }
@@ -537,57 +565,104 @@ object DebugLog {
                     k + 1 < len &&
                     isHorizontalSpace(s[k + 1])
                 ) {
-                    if (lineEnd < 0) {
-                        var scan = k + 1
-                        var scanQuote = '\u0000'
-                        lineEnd = len
-                        while (scan < len) {
-                            val sc = s[scan]
-                            if (sc == '\r' || sc == '\n') {
-                                lineEnd = scan
-                                break
-                            }
-                            if (scanQuote != '\u0000') {
-                                if (sc == '\\' && scan + 1 < len && s[scan + 1] != '\r' && s[scan + 1] != '\n') {
+                    if (k >= cachedLineEnd) {
+                        var lineScan = k
+                        var lastSemi = -1
+                        while (lineScan < len) {
+                            val lc = s[lineScan]
+                            if (lc == '\r' || lc == '\n') break
+                            if (lc == ';') lastSemi = lineScan
+                            lineScan++
+                        }
+                        cachedLineEnd = lineScan
+                        cachedLineLastSemi = lastSemi
+                        cachedNoSemiStart = -1
+                        cachedNoSemiFirstQuote = -1
+                        cachedNextSemiScanStart = -1
+                        cachedNextSemiPos = -1
+                        cachedNextSemiFirstQuote = -1
+                    }
+                    val hasSemiAhead = when {
+                        cachedLineLastSemi < k -> false
+                        k >= cachedNoSemiStart && k < cachedNoSemiFirstQuote -> false
+                        k >= cachedNextSemiScanStart && k < cachedNextSemiPos && k < cachedNextSemiFirstQuote -> true
+                        else -> {
+                            var scan = k + 1
+                            var scanQuote = '\u0000'
+                            var scanEscapedQuote = false
+                            var firstQuotePos = cachedLineEnd
+                            var foundSemi = false
+                            while (scan < cachedLineEnd) {
+                                val sc = s[scan]
+                                if (scanQuote != '\u0000') {
+                                    if (scanEscapedQuote) {
+                                        if (sc == '\\' && scan + 1 < cachedLineEnd) {
+                                            if (s[scan + 1] == scanQuote) {
+                                                scanQuote = '\u0000'
+                                                scanEscapedQuote = false
+                                            }
+                                            scan += 2
+                                            continue
+                                        }
+                                        if (sc == '"') break
+                                        scan++
+                                        continue
+                                    }
+                                    if (sc == '\\' && scan + 1 < cachedLineEnd) {
+                                        scan += 2
+                                        continue
+                                    }
+                                    if (sc == scanQuote) scanQuote = '\u0000'
+                                    scan++
+                                    continue
+                                }
+                                if (sc == '\\' && scan + 1 < cachedLineEnd) {
+                                    val next = s[scan + 1]
+                                    if (next == '"' || next == '\'') {
+                                        if (firstQuotePos == cachedLineEnd) firstQuotePos = scan
+                                        scanQuote = next
+                                        scanEscapedQuote = true
+                                    }
                                     scan += 2
                                     continue
                                 }
-                                if (sc == scanQuote) scanQuote = '\u0000'
+                                if ((sc == '"' || sc == '\'') &&
+                                    (
+                                        s[scan - 1] == '=' ||
+                                            s[scan - 1] == ':' ||
+                                            (
+                                                isHorizontalSpace(s[scan - 1]) &&
+                                                    !(sc == '"' && (scan + 1 == cachedLineEnd || s[scan + 1] == ',' || s[scan + 1] == '}' || s[scan + 1] == ']'))
+                                                )
+                                        )
+                                ) {
+                                    if (firstQuotePos == cachedLineEnd) firstQuotePos = scan
+                                    scanQuote = sc
+                                    scanEscapedQuote = false
+                                    scan++
+                                    continue
+                                }
+                                if (sc == '"') break
+                                if (sc == ';') {
+                                    foundSemi = true
+                                    cachedNextSemiScanStart = k + 1
+                                    cachedNextSemiPos = scan
+                                    cachedNextSemiFirstQuote = firstQuotePos
+                                    break
+                                }
                                 scan++
-                                continue
                             }
-                            if (sc == '\\' && scan + 1 < len && s[scan + 1] != '\r' && s[scan + 1] != '\n') {
-                                scan += 2
-                                continue
+                            if (!foundSemi) {
+                                cachedNoSemiStart = k + 1
+                                cachedNoSemiFirstQuote = firstQuotePos
                             }
-                            if ((sc == '"' || sc == '\'') &&
-                                (
-                                    s[scan - 1] == '=' ||
-                                        s[scan - 1] == ':' ||
-                                        (
-                                            isHorizontalSpace(s[scan - 1]) &&
-                                                !(sc == '"' && (scan + 1 == len || s[scan + 1] == ',' || s[scan + 1] == '}' || s[scan + 1] == ']'))
-                                            )
-                                    )
-                            ) {
-                                scanQuote = sc
-                                scan++
-                                continue
-                            }
-                            if (sc == '"') {
-                                lineEnd = scan
-                                break
-                            }
-                            if (sc == ';') {
-                                lastSemiPos = scan
-                            }
-                            scan++
+                            foundSemi
                         }
                     }
-                    if (lastSemiPos < k) {
+                    if (!hasSemiAhead) {
                         var afterPipe = k + 1
-                        while (afterPipe < lineEnd && isHorizontalSpace(s[afterPipe])) afterPipe++
-                        if (isDiagnosticBoundaryAt(s, afterPipe, lineEnd)) {
+                        while (afterPipe < cachedLineEnd && isHorizontalSpace(s[afterPipe])) afterPipe++
+                        if (isDiagnosticBoundaryAt(s, afterPipe, cachedLineEnd)) {
                             var trimEnd = k
                             while (trimEnd > valStart && isHorizontalSpace(s[trimEnd - 1])) {
                                 trimEnd--
