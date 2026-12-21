@@ -59,6 +59,7 @@ import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.ErrorBox
+import com.ryan.xyzcar.ui.components.PagedGridBody
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SkeletonRows
@@ -188,19 +189,17 @@ fun CategoryDetailScreen(vm: AppViewModel, id: String, name: String, onBack: (()
             onSelectSubTab = { st.subTab = it },
             onRefresh = { forceFirst = true; h.refresh() },
         )
-        Swap(
-            loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty()),
-            Modifier.weight(1f),
-        ) { phase ->
-            when (phase) {
-                0 -> SkeletonRows()
-                1 -> ErrorBox(h.error.orEmpty()) { forceFirst = true; h.refresh() }
-                2 -> EmptyBox("这个分类下暂时没有内容")
-                else -> AutoLoadGrid(h, h.gridState, 440.dp, verticalGap = 20.dp, horizontalGap = 20.dp) {
-                    items(h.items, key = { it.eid }) { ep ->
-                        RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
-                    }
-                }
+        PagedGridBody(
+            h = h,
+            empty = "这个分类下暂时没有内容",
+            minCell = 440.dp,
+            modifier = Modifier.weight(1f),
+            horizontalGap = 20.dp,
+            verticalGap = 20.dp,
+            onRetry = { forceFirst = true; h.refresh() },
+        ) {
+            items(h.items, key = { it.eid }) { ep ->
+                RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
             }
         }
     }
