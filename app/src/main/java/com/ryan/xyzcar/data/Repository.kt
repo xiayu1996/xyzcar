@@ -710,7 +710,7 @@ class Repository(
     fun rejectAuto(eid: String) { local.autoRejected = local.autoRejected.filter { it != eid } + eid }
 
     val queue: List<Episode> get() = local.queue
-    fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep }
+    fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
     fun moveInQueue(eid: String, delta: Int) {
         val q = local.queue.toMutableList()
