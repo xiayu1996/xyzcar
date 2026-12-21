@@ -1,17 +1,28 @@
 package com.ryan.xyzcar
 
+import com.ryan.xyzcar.data.AuthTokens
+import com.ryan.xyzcar.data.api.ResponseFormatException
+import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.XyzParser
 import com.ryan.xyzcar.player.PlayerConnection
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
 import com.ryan.xyzcar.data.isTodo
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class ParsingTest {
@@ -59,6 +70,130 @@ class ParsingTest {
         assertEquals(1, com.ryan.xyzcar.ui.components.currentLine(lines, 5000))
         assertEquals(1, com.ryan.xyzcar.ui.components.currentLine(lines, 99_000))
         assertTrue(api.parseTranscript("not json").isEmpty())
+    }
+
+    private fun gzipBytes(data: ByteArray): ByteArray =
+        java.io.ByteArrayOutputStream().also { o ->
+            java.util.zip.GZIPOutputStream(o).use { it.write(data) }
+        }.toByteArray()
+
+    @Test
+    fun gunzipIfNeededHandlesShortAndExactLimitInputs() {
+        assertArrayEquals(ByteArray(0), api.gunzipIfNeeded(ByteArray(0)))
+        assertArrayEquals(byteArrayOf(0x1f), api.gunzipIfNeeded(byteArrayOf(0x1f)))
+        assertArrayEquals(byteArrayOf(0x1f, 0x8b.toByte()), api.gunzipIfNeeded(byteArrayOf(0x1f, 0x8b.toByte())))
+
+        val exact = ByteArray(1024) { 'a'.code.toByte() }
+        assertArrayEquals(exact, api.gunzipIfNeeded(gzipBytes(exact), maxBytes = 1024))
+        assertArrayEquals(exact, api.gunzipIfNeeded(exact, maxBytes = 1024))
+        assertArrayEquals(exact, api.gunzipIfNeeded(gzipBytes(exact).inputStream(), maxBytes = 1024))
+        assertArrayEquals(byteArrayOf(0x1f, 0x8b.toByte()), api.gunzipIfNeeded(byteArrayOf(0x1f, 0x8b.toByte()).inputStream(), maxBytes = 1024))
+    }
+
+    @Test
+    fun gunzipIfNeededRejectsOversizedGzipExpansionAndPlainPayload() {
+        // 20 MiB inert JSON transcript padded with spaces compresses to ~20 KiB
+        val padded = ByteArray(20 * 1024 * 1024) { ' '.code.toByte() }.also {
+            it[0] = '['.code.toByte()
+            it[it.lastIndex] = ']'.code.toByte()
+        }
+        val gzBomb = gzipBytes(padded)
+        assertTrue("compressed bomb should be small", gzBomb.size < 64 * 1024)
+
+        try {
+            api.gunzipIfNeeded(gzBomb)
+            fail("expected ResponseFormatException for oversized GZIP expansion")
+        } catch (_: ResponseFormatException) {
+            // expected
+        }
+
+        val overPlain = ByteArray(1025) { 'x'.code.toByte() }
+        try {
+            api.gunzipIfNeeded(overPlain, maxBytes = 1024)
+            fail("expected ResponseFormatException for oversized plain input")
+        } catch (_: ResponseFormatException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun transcriptDownloadEnforcesCompressedAndDecompressedLimits() = runBlocking {
+        val tokens = object : AuthTokens {
+            override var accessToken: String? = "test-access"
+            override var refreshToken: String? = "test-refresh"
+            override var uid: String? = "u1"
+            override val deviceId = "TEST-DEVICE"
+            override var savedAt: Long = 0L
+            override fun save(access: String, refresh: String) {}
+            override fun clear() {}
+        }
+
+        val normalRaw = """[{"text":"你好","startMs":1000}]"""
+        val normalGz = gzipBytes(normalRaw.toByteArray())
+        val padded = ByteArray(20 * 1024 * 1024) { ' '.code.toByte() }.also {
+            it[0] = '['.code.toByte()
+            it[it.lastIndex] = ']'.code.toByte()
+        }
+        val gzBomb = gzipBytes(padded)
+        val oversizedPlain = ByteArray(XyzParser.MAX_TRANSCRIPT_BYTES + 1) { ' '.code.toByte() }.also {
+            it[0] = '['.code.toByte()
+            it[it.lastIndex] = ']'.code.toByte()
+        }
+
+        val server = MockWebServer()
+        try {
+            var cdnPath = "/cdn/normal"
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/episode-transcript/get" -> {
+                        val cdnUrl = server.url(cdnPath).toString()
+                        MockResponse().setBody("""{"data":{"transcriptUrl":"$cdnUrl"}}""")
+                    }
+                    "/cdn/normal" -> MockResponse().setBody(Buffer().write(normalGz))
+                    "/cdn/gzip-bomb" -> MockResponse().setBody(Buffer().write(gzBomb))
+                    "/cdn/oversized-content-length" -> MockResponse().setBody(Buffer().write(oversizedPlain))
+                    "/cdn/oversized-chunked" -> MockResponse().setChunkedBody(Buffer().write(oversizedPlain), 64 * 1024)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            val baseUrl = server.url("").toString().trimEnd('/')
+            val xyzApi = XyzApi(tokens, base = baseUrl, webBase = baseUrl)
+
+            // Normal gzipped transcript succeeds
+            cdnPath = "/cdn/normal"
+            val lines = xyzApi.transcript("ep-1", "media-1")
+            assertEquals(listOf("你好" to 1000L), lines.map { it.text to it.startMs })
+
+            // GZIP bomb (20 KiB -> 20 MiB) is rejected
+            cdnPath = "/cdn/gzip-bomb"
+            try {
+                xyzApi.transcript("ep-test", "media-test")
+                fail("expected ResponseFormatException for GZIP bomb")
+            } catch (_: ResponseFormatException) {
+                // expected
+            }
+
+            // Oversized response with Content-Length header is rejected
+            cdnPath = "/cdn/oversized-content-length"
+            try {
+                xyzApi.transcript("ep-test", "media-test")
+                fail("expected ResponseFormatException for oversized Content-Length")
+            } catch (_: ResponseFormatException) {
+                // expected
+            }
+
+            // Oversized chunked response (unknown Content-Length = -1) is rejected while streaming
+            cdnPath = "/cdn/oversized-chunked"
+            try {
+                xyzApi.transcript("ep-test", "media-test")
+                fail("expected ResponseFormatException for oversized chunked response")
+            } catch (_: ResponseFormatException) {
+                // expected
+            }
+        } finally {
+            server.shutdown()
+        }
     }
 
     /** 列表接口的单集不带 shownotes、简介截短 */
