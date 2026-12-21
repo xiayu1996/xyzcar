@@ -166,8 +166,20 @@ class PlaybackCoordinatorTest {
             return item
         }
 
+        data class LocalProgressCall(
+            val eid: String,
+            val progressSec: Int,
+            val durationSec: Int,
+            val finished: Boolean,
+            val manualOverride: Boolean,
+        )
+        val localProgressLog = mutableListOf<LocalProgressCall>()
+        var uploadShouldSucceed: Boolean = true
+        var invalidateCachesCalls: Int = 0
+
         override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean {
             beforeUploadGuard?.invoke(item)
+            if (!uploadShouldSucceed) return false
             if (!guard() || account != activeAccountId) return false
             val cur = pending.lastOrNull { it.eid == item.eid } ?: return false
             if (!PlaybackSync.sameRecord(cur, item)) return false
@@ -181,9 +193,17 @@ class PlaybackCoordinatorTest {
             markedPlayedEids += ep.eid to account
         }
 
-        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) = Unit
+        override fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean,
+            manualOverride: Boolean,
+        ) {
+            localProgressLog += LocalProgressCall(eid, progressSec, durationSec, finished, manualOverride)
+        }
         override fun resetHistoryMark(account: String?) = Unit
-        override fun invalidateProgressCaches() = Unit
+        override fun invalidateProgressCaches() { invalidateCachesCalls++ }
     }
 
     private fun newCoord(
@@ -2188,8 +2208,8 @@ class PlaybackCoordinatorTest {
                     repo.uploadVerifiedProgress(item, account, guard)
                 override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
                     repo.markPlayed(ep, account, guard)
-                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
                 override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
                 override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
             }
@@ -2338,8 +2358,8 @@ class PlaybackCoordinatorTest {
                     repo.uploadVerifiedProgress(item, account, guard)
                 override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
                     repo.markPlayed(ep, account, guard)
-                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
                 override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
                 override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
             }
@@ -2395,6 +2415,129 @@ class PlaybackCoordinatorTest {
             mainScope.cancel()
             mainExecutor.shutdownNow()
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedMarkPlayedUploadsAndMarksPlayed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("e1", durationSec = 2400)
+            coord.setEpisodePlayed(target, played = true)
+
+            assertEquals(1, store.localProgressLog.size)
+            assertEquals(FakeStore.LocalProgressCall("e1", 2400, 2400, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertTrue(store.invalidateCachesCalls > 0)
+            assertEquals(1, store.uploadedItems.size)
+            assertEquals("e1", store.uploadedItems.single().eid)
+            assertEquals(2400, store.uploadedItems.single().progressSec)
+            assertEquals(listOf("e1" to "accA"), store.markedPlayedEids)
+            assertTrue(store.pending.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedMarkUnplayedClearsWithoutMarkPlayed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("e1", durationSec = 2400).copy(progressSec = 2400, finished = true)
+            coord.setEpisodePlayed(target, played = false)
+
+            assertEquals(FakeStore.LocalProgressCall("e1", 0, 2400, finished = false, manualOverride = true), store.localProgressLog.last())
+            assertEquals(1, store.uploadedItems.size)
+            assertEquals(0, store.uploadedItems.single().progressSec)
+            assertTrue("marking unplayed must not call markPlayed", store.markedPlayedEids.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedPausesAndResetsCurrentlyPlayingEpisode() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val epA = ep("eA", durationSec = 1800)
+            coord.requestPlayEpisode(epA)
+            assertTrue(engine.isPlaying)
+            assertEquals("eA", engine.currentEid)
+
+            coord.setEpisodePlayed(epA, played = true)
+
+            assertFalse("currently playing episode must be paused", engine.isPlaying)
+            assertTrue(engine.pauseCalls > 0)
+            assertEquals(1800_000L, engine.currentPositionMs)
+            assertEquals(1800_000L, store.lastPlayed?.positionMs)
+            assertTrue(store.lastPlayed?.episode?.finished == true)
+            assertEquals(WriteAuthority.UserOverride, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedFetchesDurationViaEnsurePlayableWhenZero() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            var ensureCalls = 0
+            store.ensurePlayableImpl = { e ->
+                ensureCalls++
+                e.copy(durationSec = 1500)
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val zeroDur = ep("eZero", durationSec = 0)
+            coord.setEpisodePlayed(zeroDur, played = true)
+
+            assertEquals(1, ensureCalls)
+            assertEquals(FakeStore.LocalProgressCall("eZero", 1500, 1500, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertEquals(1500, store.uploadedItems.single().progressSec)
+            assertEquals(listOf("eZero" to "accA"), store.markedPlayedEids)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedOfflineRetainsStagedPendingProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            store.uploadShouldSucceed = false
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("eOff", durationSec = 2000)
+            coord.setEpisodePlayed(target, played = true)
+
+            assertEquals(FakeStore.LocalProgressCall("eOff", 2000, 2000, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+            assertEquals(1, store.pending.size)
+            assertEquals("eOff", store.pending.single().eid)
+            assertEquals(2000, store.pending.single().progressSec)
+        } finally {
+            scope.cancel()
         }
     }
 }

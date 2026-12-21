@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.MotionEase
 import com.ryan.xyzcar.ui.NavDir
@@ -85,5 +86,10 @@ class EpisodeActions(private val vm: AppViewModel) {
         vm.repo.enqueue(ep)
         vm.bumpQueue()
         vm.player.messages.value = "已加入播放列表：${ep.title}"
+    }
+    fun togglePlayed(ep: Episode) {
+        val markPlayed = ep.isTodo()
+        vm.player.setEpisodePlayed(ep, markPlayed)
+        vm.player.messages.value = if (markPlayed) "已标记为已听完" else "已标记为未听"
     }
 }

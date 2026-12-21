@@ -71,8 +71,9 @@ fun Episode.isTodo(): Boolean = !isCompletedAt()
 
 fun Episode.withLiveProgress(live: Map<String, Repository.EpisodeProgress>): Episode {
     val p = live[eid] ?: return this
-    return if (p.progressSec == progressSec && (p.finished == finished || !p.finished)) this
-    else copy(progressSec = p.progressSec, finished = finished || p.finished)
+    val nextFinished = if (p.manualOverride) p.finished else (finished || p.finished)
+    return if (p.progressSec == progressSec && nextFinished == finished) this
+    else copy(progressSec = p.progressSec, finished = nextFinished)
 }
 
 /** 接口还返回手机号等，一律不解析、不保存 */

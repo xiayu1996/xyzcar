@@ -52,9 +52,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -95,6 +97,7 @@ import coil.compose.AsyncImage
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.ThemeColor
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.theme.Dims
@@ -563,6 +566,7 @@ fun EpisodeRow(
     onOpen: () -> Unit,
     onPlay: () -> Unit,
     onEnqueue: (() -> Unit)? = null,
+    onTogglePlayed: (() -> Unit)? = null,
     showPodcast: Boolean = true,
     playing: Boolean = false,
     highlightWords: List<String> = emptyList(),
@@ -614,6 +618,19 @@ fun EpisodeRow(
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+                if (onTogglePlayed != null && !ep.paid) {
+                    val completed = !ep.isTodo()
+                    Spacer(Modifier.width(4.dp))
+                    RoundIconButton(
+                        if (completed) Icons.Filled.CheckCircle else Icons.Outlined.CheckCircle,
+                        if (completed) "标记为未听" else "标记为已听完",
+                        size = touch,
+                        minTouch = touch,
+                        plain = true,
+                        tint = if (completed) x.accent else x.sub,
+                        onClick = onTogglePlayed,
+                    )
                 }
                 if (onEnqueue != null && !ep.paid) {
                     Spacer(Modifier.width(4.dp))

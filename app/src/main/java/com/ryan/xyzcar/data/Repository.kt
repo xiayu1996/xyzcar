@@ -87,17 +87,23 @@ class Repository(
     }
 
     /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
-    data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
+    data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false, val manualOverride: Boolean = false)
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
-    fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
+    fun recordLocalProgress(
+        eid: String,
+        progressSec: Int,
+        durationSec: Int = 0,
+        finished: Boolean = false,
+        manualOverride: Boolean = false,
+    ) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
         val cur = _progressFlow.value
         val prev = cur[eid]
-        if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
-        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done))
+        if (!manualOverride && prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
+        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done, manualOverride))
     }
 
     private fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
@@ -301,10 +307,13 @@ class Repository(
     suspend fun podcast(pid: String, force: Boolean = false): Podcast =
         if (demo) (DemoData.podcasts.firstOrNull { it.pid == pid } ?: DemoData.allEpisodes().firstOrNull { it.pid == pid }?.let { e -> Podcast(e.pid, e.podcastTitle, "", "", e.coverUrl, color = e.color) } ?: DemoData.podcasts.first()) else cached("pod:$pid", force) { api.podcast(pid) }
 
-    suspend fun episodes(pid: String, key: JsonElement?): Page<Episode> {
-        if (demo) return Page(DemoData.podcastEpisodes[pid] ?: DemoData.allEpisodes().filter { it.pid == pid }.ifEmpty { DemoData.episodes }, null)
+    suspend fun episodes(pid: String, key: JsonElement?, order: String = "desc"): Page<Episode> {
+        if (demo) {
+            val base = DemoData.podcastEpisodes[pid] ?: DemoData.allEpisodes().filter { it.pid == pid }.ifEmpty { DemoData.episodes }
+            return Page(if (order == "asc") base.reversed() else base, null)
+        }
         val account = tokens.activeId
-        val page = if (key == null) cached("eps:$pid", false) { api.episodes(pid, null) } else api.episodes(pid, key)
+        val page = if (key == null) cached("eps:$pid:$order", false) { api.episodes(pid, null, order) } else api.episodes(pid, key, order)
         if (tokens.activeId != account) throw AccountSwitchedException()
         return Page(withProgress(page.items, account), page.loadMoreKey)
     }
@@ -485,14 +494,15 @@ class Repository(
         }
     }
 
-    /** 列表接口有时不带 enclosure 或 pid，播放前补齐（M7: 已有 audioUrl 与 pid 时直接放行，不因缺标题卡 15 秒） */
+    /** 列表接口有时不带 enclosure 或 pid，播放前补齐（M7: 已有 audioUrl 与 pid 且有时长时直接放行，不因缺标题卡 15 秒） */
     suspend fun ensurePlayable(ep: Episode, fast: Boolean = false): Episode {
-        if (ep.audioUrl.isNotEmpty() && ep.pid.isNotEmpty()) return ep
+        if (ep.audioUrl.isNotEmpty() && ep.pid.isNotEmpty() && ep.durationSec > 0) return ep
         val full = runCatching { episode(ep.eid, fast = fast) }.getOrNull() ?: return ep
         return full.copy(
             pid = full.pid.ifEmpty { ep.pid },
             podcastTitle = full.podcastTitle.ifEmpty { ep.podcastTitle },
             coverUrl = full.coverUrl.ifEmpty { ep.coverUrl },
+            durationSec = if (full.durationSec > 0) full.durationSec else ep.durationSec,
             progressSec = ep.progressSec,
             color = full.color ?: ep.color,
         )
@@ -1005,6 +1015,7 @@ class Repository(
         const val PROGRESS_MAX_CONCURRENCY = 4
         const val FILTER_WAVE_PAGES = 3
         const val INBOX_AUTO_FILL_CAP = 100
+        const val PODCAST_AUTO_FILL_CAP = 100
         const val HISTORY_AUTO_FILL_CAP = 80
         private const val MAX_INVALIDATED_PREFIXES = 128
         private const val RECOMMEND_TARGET = 9

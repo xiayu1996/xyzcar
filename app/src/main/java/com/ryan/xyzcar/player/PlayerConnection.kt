@@ -203,6 +203,11 @@ class PlayerConnection(
         coordinator.requestPlayAt(ep, ms)
     }
 
+    fun setEpisodePlayed(ep: Episode, played: Boolean) {
+        coordinator.setEpisodePlayed(ep, played)
+        refresh()
+    }
+
     fun togglePlay() {
         val c = controller
         val ep = c?.currentMediaItem?.let(episodes::read) ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode

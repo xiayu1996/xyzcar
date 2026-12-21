@@ -133,7 +133,13 @@ class PlaybackCoordinator(
         ): PendingProgress?
         suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean
         suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean)
-        fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean = false)
+        fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean = false,
+            manualOverride: Boolean = false,
+        )
         fun resetHistoryMark(account: String?)
         fun invalidateProgressCaches()
     }
@@ -181,8 +187,13 @@ class PlaybackCoordinator(
             repo.uploadVerifiedProgress(item, account, guard)
         override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
             repo.markPlayed(ep, account, guard)
-        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-            repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+        override fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean,
+            manualOverride: Boolean,
+        ) = repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
         override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
         override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
     }
@@ -1270,6 +1281,119 @@ class PlaybackCoordinator(
                 store.markPlayed(s.episode, account) {
                     canWrite(s, account) && activeSession?.sessionId == s.sessionId
                 }
+            }
+        }
+    }
+
+    /**
+     * 手动切换单集的已听完 / 未听状态：
+     * - 若目标为当前正在播放或活跃单集，立即暂停并重置定位，防止定时心跳覆盖用户操作
+     * - 若标记已听完时缺少 durationSec 或 pid，先经 ensurePlayable 补全元数据
+     * - 立即以 manualOverride 写入本地实时进度表并失效缓存，随后暂存并异步上报云端
+     */
+    fun setEpisodePlayed(ep: Episode, played: Boolean) {
+        if (accountSwitching || ep.eid.isEmpty() || ep.paid) return
+        val epoch = accountEpoch
+        val account = store.activeAccountId
+        userMutationSeq++
+
+        val e = engine
+        val isActive = e?.currentEid == ep.eid || activeSession?.eid == ep.eid
+        if (isActive) {
+            requestPause()
+        }
+
+        val needsMetadata = (played && ep.durationSec <= 0) || ep.pid.isEmpty()
+        if (!needsMetadata) {
+            applyManualPlayedState(ep, played, epoch, account)
+            return
+        }
+
+        mainScope.launch {
+            val resolved = ensurePlayableSafe(ep, fast = true)
+            if (accountSwitching || epoch != accountEpoch || account != store.activeAccountId) return@launch
+            applyManualPlayedState(resolved, played, epoch, account)
+        }
+    }
+
+    private fun applyManualPlayedState(
+        ep: Episode,
+        played: Boolean,
+        epoch: Long,
+        account: String?,
+    ) {
+        val targetSec = if (played) ep.durationSec.coerceAtLeast(0) else 0
+        val targetMs = targetSec * 1000L
+
+        val e = engine
+        if (e != null && e.currentEid == ep.eid) {
+            e.pauseInternal()
+            e.seekSilent(targetMs)
+        }
+        val cur = activeSession
+        if (cur != null && cur.accountEpoch == epoch && cur.eid == ep.eid) {
+            val updated = cur.copy(
+                episode = ep.copy(progressSec = targetSec, finished = played),
+                authority = WriteAuthority.UserOverride,
+                remoteConfirmedEmpty = false,
+                writeEpoch = ++nextWriteEpoch,
+            )
+            setActiveSession(updated)
+            saveVerifiedLocal(updated, targetMs, e?.currentSpeed ?: store.speed)
+        } else {
+            store.lastPlayed?.takeIf { it.episode.eid == ep.eid }?.let { lp ->
+                store.lastPlayed = lp.copy(
+                    episode = ep.copy(progressSec = targetSec, finished = played),
+                    positionMs = targetMs,
+                    savedAt = System.currentTimeMillis(),
+                )
+            }
+        }
+
+        store.recordLocalProgress(
+            eid = ep.eid,
+            progressSec = targetSec,
+            durationSec = ep.durationSec,
+            finished = played,
+            manualOverride = true,
+        )
+        store.invalidateProgressCaches()
+
+        if (store.isDemo || !store.isLoggedIn || account == null) return
+
+        val canStageProgress = !played || ep.durationSec > 0
+        val staged = if (canStageProgress) {
+            store.stagePendingProgress(
+                ep = ep,
+                progressSec = targetSec,
+                account = account,
+                baseRemotePlayedAtMs = 0L,
+                baseRemoteProgressSec = -1,
+                baseConfirmedEmpty = false,
+            )
+        } else {
+            null
+        }
+
+        ioScope.launch {
+            val guard = {
+                !accountSwitching &&
+                    epoch == accountEpoch &&
+                    account == store.activeAccountId
+            }
+            val uploaded = if (staged != null) {
+                runCatching { store.uploadVerifiedProgress(staged, account, guard) }.getOrDefault(false)
+            } else {
+                true
+            }
+            if (uploaded && staged != null) {
+                val uploadedTs = PlaybackSync.parseIsoMs(staged.playedAt) ?: 0L
+                mainScope.launch {
+                    advanceBaseline(epoch, ep.eid, uploadedTs, targetSec)
+                }
+            }
+            if (played && uploaded) {
+                runCatching { store.markPlayed(ep, account, guard) }
             }
         }
     }

@@ -18,10 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,9 +46,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.components.AutoLoadList
+import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
@@ -56,6 +62,11 @@ import com.ryan.xyzcar.ui.components.Swap
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 
+internal class PodcastListState {
+    var order by mutableStateOf("desc")
+    var unplayedOnly by mutableStateOf(false)
+}
+
 internal fun podcastHeaderPhase(hasData: Boolean, loading: Boolean, hasError: Boolean): Int = when {
     hasData -> 0
     loading -> 1
@@ -63,14 +74,103 @@ internal fun podcastHeaderPhase(hasData: Boolean, loading: Boolean, hasError: Bo
     else -> 3
 }
 
+internal fun shouldShowPodcastUnplayedEmpty(
+    unplayedOnly: Boolean,
+    loadedOnce: Boolean,
+    totalItems: Int,
+    shownCount: Int,
+    loading: Boolean,
+    end: Boolean,
+    hasError: Boolean,
+): Boolean {
+    if (!unplayedOnly || !loadedOnce || totalItems == 0 || shownCount > 0 || loading || hasError) return false
+    val willAutoPage = !end && totalItems < Repository.PODCAST_AUTO_FILL_CAP
+    return !willAutoPage
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PodcastFilterBar(
+    order: String,
+    unplayedOnly: Boolean,
+    onSelectOrder: (String) -> Unit,
+    onToggleUnplayed: () -> Unit,
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = Dims.gap),
+    ) {
+        Chip("最新", selected = order == "desc") { onSelectOrder("desc") }
+        Chip("最早", selected = order == "asc") { onSelectOrder("asc") }
+        Chip(
+            "只看未听",
+            selected = unplayedOnly,
+            icon = if (unplayedOnly) Icons.Filled.Check else null,
+            onClick = onToggleUnplayed,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PodcastUnplayedEmptyBox(
+    loadedCount: Int,
+    end: Boolean,
+    onShowAll: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    ) {
+        Text(
+            if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
+            style = MaterialTheme.typography.titleMedium,
+            color = Xyz.sub,
+        )
+        Spacer(Modifier.height(Dims.gap))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BigButton("查看全部", onClick = onShowAll)
+            if (!end) {
+                BigButton("加载更多", secondary = true, onClick = onLoadMore)
+            }
+        }
+    }
+}
+
 @Composable
 fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
+    val st = vm.holder("pod:$pid:state") { PodcastListState() }
     val info = vm.loadHolder("pod:$pid:info") { force -> vm.repo.podcast(pid, force) }
-    val eps = vm.pagedHolder<Episode>("pod:$pid:eps", { it.eid }) { key -> vm.repo.episodes(pid, key) }
-    LaunchedEffect(pid) { info.ensureLoaded(); eps.ensureLoaded() }
+    val eps = vm.pagedHolder<Episode>("pod:$pid:eps:${st.order}", { it.eid }) { key ->
+        vm.repo.episodes(pid, key, st.order)
+    }
+    LaunchedEffect(pid, st.order) { info.ensureLoaded(); eps.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val actions = EpisodeActions(vm)
+
+    val epsWithLive = eps.items.map { it.withLiveProgress(liveProgress) }
+    val shownEps = if (st.unplayedOnly) epsWithLive.filter { it.isTodo() } else epsWithLive
+    // 只看未听时一页可能大半已听完：自动向后补页，最多到 PODCAST_AUTO_FILL_CAP 集
+    LaunchedEffect(st.order, st.unplayedOnly, shownEps.size, eps.items.size, eps.loading, eps.end, eps.error, eps.loadedOnce) {
+        if (st.unplayedOnly && eps.loadedOnce && shownEps.size < 8 && !eps.end && !eps.loading && eps.error == null && eps.items.size < Repository.PODCAST_AUTO_FILL_CAP) {
+            eps.loadMore()
+        }
+    }
+    val showUnplayedEmpty = shouldShowPodcastUnplayedEmpty(
+        unplayedOnly = st.unplayedOnly,
+        loadedOnce = eps.loadedOnce,
+        totalItems = eps.items.size,
+        shownCount = shownEps.size,
+        loading = eps.loading,
+        end = eps.end,
+        hasError = eps.error != null,
+    )
 
     Accented(info.data?.color) { Column {
     ScreenHeader(info.data?.title ?: "节目", onBack)
@@ -85,17 +185,38 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                 }
             }
         }
+        item("filters") {
+            PodcastFilterBar(
+                order = st.order,
+                unplayedOnly = st.unplayedOnly,
+                onSelectOrder = { st.order = it },
+                onToggleUnplayed = { st.unplayedOnly = !st.unplayedOnly },
+            )
+        }
         when {
             !eps.loadedOnce && eps.loading -> item { SkeletonRows() }
             eps.error != null && eps.items.isEmpty() -> item { ErrorBox(eps.error!!) { eps.refresh() } }
             eps.loadedOnce && eps.items.isEmpty() -> item { EmptyBox("还没有单集") }
+            showUnplayedEmpty -> item("unplayed_empty") {
+                PodcastUnplayedEmptyBox(
+                    loadedCount = eps.items.size,
+                    end = eps.end,
+                    onShowAll = { st.unplayedOnly = false },
+                    onLoadMore = { eps.loadMore() },
+                )
+            }
         }
-        items(eps.items, key = { it.eid }) { raw ->
-            val ep = raw.withLiveProgress(liveProgress)
+        items(shownEps, key = { it.eid }) { ep ->
             val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
             EpisodeRow(
-                e, onOpen = { actions.open(e) }, onPlay = { actions.play(e) },
-                onEnqueue = { actions.enqueue(e) }, showPodcast = false, playing = playingEid == e.eid,
+                e,
+                onOpen = { actions.open(e) },
+                onPlay = { actions.play(e) },
+                onEnqueue = { actions.enqueue(e) },
+                onTogglePlayed = { actions.togglePlayed(e) },
+                showPodcast = false,
+                playing = playingEid == e.eid,
+                modifier = Modifier.animateItem(),
             )
         }
         if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
