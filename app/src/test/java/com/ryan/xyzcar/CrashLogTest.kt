@@ -679,6 +679,72 @@ class CrashLogTest {
     }
 
     @Test
+    fun redactsNestedEscapedQuotesAndHandlesRepeatedQuotedCookiesLinearly() {
+        val internalDir = tempFolder.newFolder("internal-cookie-r6")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val nestedEscapedJson =
+            "{\"message\":\"Cookie: sid=\\\"NESTED_A\\\\\\\" | auth=NESTED_B\\\"; pref=NESTED_C\",\"host\":\"r6.example.com\"}"
+        val error = RuntimeException(nestedEscapedJson)
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread("cookie-r6-worker"), error)
+
+        val crashContent = File(internalDir, "crash").listFiles().orEmpty().single().readText()
+        val debugLogContent = DebugLog.read()
+        for (secret in listOf("NESTED_A", "NESTED_B", "NESTED_C")) {
+            assertFalse("Crash file leaked $secret:\n$crashContent", crashContent.contains(secret))
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+        assertTrue("Crash file should preserve host:\n$crashContent", crashContent.contains("\"host\":\"r6.example.com\""))
+
+        // Direct DebugLog.redact exact-shape checks for nested escaped quotes (\\\"),
+        // escaped backslash before closing quote (\\\\\"), and unclosed escaped quote ending in \\".
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A\\\\\\\" | auth=B\\\"; pref=C\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "{\"message\":\"Cookie: *** | stack=ok\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A\\\\\\\\\\\" | stack=ok\",\"host\":\"ok\"}"),
+        )
+        assertEquals(
+            "{\"message\":\"Cookie: ***\",\"host\":\"ok\"}",
+            DebugLog.redact("{\"message\":\"Cookie: sid=\\\"A\\\\\",\"host\":\"ok\"}"),
+        )
+
+        // Repeated quoted Cookie segments with trailing "; pref=C" must run in O(n), not O(n^2).
+        val segmentCount = 4_000
+        val repeatedQuotedWithSemi = List(segmentCount) { """Cookie=sid="A"""" }.joinToString(" | ") + "; pref=C"
+        val startNs = System.nanoTime()
+        val redactedQuotedWithSemi = DebugLog.redact(repeatedQuotedWithSemi)
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+        assertEquals("Cookie=***", redactedQuotedWithSemi)
+        assertTrue(
+            "Repeated quoted Cookie=sid=\"A\" with trailing semicolon took ${elapsedMs}ms (expected linear O(n))",
+            elapsedMs < 2_000L,
+        )
+
+        // Repeated quoted Cookie segments inside JSON followed by a trailing ';' in another field must also run in O(n).
+        val repeatedEscapedQuotedJson =
+            "{\"a\":\"" + List(segmentCount) { "Cookie=sid=\\\"A\\\"" }.joinToString(" | ") + "\",\"z\":\"x;y\"}"
+        val jsonStartNs = System.nanoTime()
+        val redactedEscapedQuotedJson = DebugLog.redact(repeatedEscapedQuotedJson)
+        val jsonElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jsonStartNs)
+        assertFalse("Repeated escaped-quote JSON Cookie leaked value", redactedEscapedQuotedJson.contains("sid="))
+        assertTrue(
+            "Repeated escaped-quote JSON Cookie should preserve trailing field",
+            redactedEscapedQuotedJson.endsWith("\",\"z\":\"x;y\"}"),
+        )
+        assertTrue(
+            "Repeated escaped-quote JSON Cookie took ${jsonElapsedMs}ms (expected linear O(n))",
+            jsonElapsedMs < 2_000L,
+        )
+    }
+
+    @Test
     fun writeFailureStillForwardsToPreviousHandlerAndLogsToDebugLog() {
         val internalDir = tempFolder.newFolder("internal-write-fail")
         // Place a regular file where the crash directory should be so crash file writes fail naturally.

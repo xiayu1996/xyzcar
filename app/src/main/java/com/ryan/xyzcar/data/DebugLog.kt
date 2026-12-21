@@ -363,6 +363,22 @@ object DebugLog {
         }
     }
 
+    private fun countBackslashes(s: String, start: Int, end: Int): Int {
+        var pos = start
+        while (pos < end && s[pos] == '\\') pos++
+        return pos - start
+    }
+
+    private fun isCookieQuoteOpener(s: String, pos: Int, valStart: Int, end: Int): Boolean {
+        val ch = s[pos]
+        if (ch != '"' && ch != '\'') return false
+        if (pos == valStart) return true
+        val prev = s[pos - 1]
+        if (prev == '=' || prev == ':') return true
+        if (!isHorizontalSpace(prev)) return false
+        return !(ch == '"' && (pos + 1 == end || s[pos + 1] == ',' || s[pos + 1] == '}' || s[pos + 1] == ']'))
+    }
+
     /**
      * Linear O(n) scanner for Cookie / Set-Cookie values (both quoted JSON/kv values and HTTP headers).
      * Avoids regex backtracking and JVM StackOverflowError on long quoted cookie strings.
@@ -374,11 +390,11 @@ object DebugLog {
         var i = 0
         var cachedLineEnd = -1
         var cachedLineLastSemi = -1
-        var cachedNoSemiStart = -1
-        var cachedNoSemiFirstQuote = -1
-        var cachedNextSemiScanStart = -1
-        var cachedNextSemiPos = -1
-        var cachedNextSemiFirstQuote = -1
+        var cachedSemiEnd = -1
+        var cachedSemiFound = false
+        var semiTrackPos = -1
+        var semiTrackQuote = '\u0000'
+        var semiTrackEscapedQuote = false
 
         while (i < len) {
             val c = s[i]
@@ -493,6 +509,102 @@ object DebugLog {
                 }
             }
 
+            if (cachedSemiEnd > valStart && semiTrackPos >= 0 && semiTrackPos <= valStart) {
+                var gap = semiTrackPos
+                var gQuote = semiTrackQuote
+                var gEscaped = semiTrackEscapedQuote
+                var gapInvalidated = false
+                while (gap < valStart) {
+                    val gc = s[gap]
+                    if (gc == '\r' || gc == '\n') {
+                        gapInvalidated = true
+                        break
+                    }
+                    if (gQuote != '\u0000') {
+                        if (gEscaped) {
+                            if (gc == '\\') {
+                                val bs = countBackslashes(s, gap, cachedLineEnd)
+                                val after = gap + bs
+                                if (after < cachedLineEnd && s[after] == gQuote) {
+                                    if (bs % 2 == 0) {
+                                        if (gQuote == '"') {
+                                            gapInvalidated = true
+                                            break
+                                        }
+                                        gap = after + 1
+                                        continue
+                                    }
+                                    if (bs % 4 == 1) {
+                                        gQuote = '\u0000'
+                                        gEscaped = false
+                                    }
+                                    gap = after + 1
+                                    continue
+                                }
+                                if (after < cachedLineEnd && bs % 2 == 0 && s[after] == '"') {
+                                    gapInvalidated = true
+                                    break
+                                }
+                                gap = if (after < cachedLineEnd && bs % 2 == 1) after + 1 else after
+                                continue
+                            }
+                            if (gc == '"') {
+                                gapInvalidated = true
+                                break
+                            }
+                            gap++
+                            continue
+                        }
+                        if (gc == '\\') {
+                            val bs = countBackslashes(s, gap, cachedLineEnd)
+                            val after = gap + bs
+                            gap = if (after < cachedLineEnd && bs % 2 == 1) after + 1 else after
+                            continue
+                        }
+                        if (gc == gQuote) gQuote = '\u0000'
+                        gap++
+                        continue
+                    }
+                    if (gc == '\\') {
+                        val bs = countBackslashes(s, gap, cachedLineEnd)
+                        val after = gap + bs
+                        if (after < cachedLineEnd && bs % 2 == 1) {
+                            val next = s[after]
+                            if ((next == '"' || next == '\'') && bs % 4 == 1) {
+                                gQuote = next
+                                gEscaped = true
+                            }
+                            gap = after + 1
+                        } else {
+                            gap = after
+                        }
+                        continue
+                    }
+                    if (isCookieQuoteOpener(s, gap, -1, cachedLineEnd)) {
+                        gQuote = gc
+                        gEscaped = false
+                        gap++
+                        continue
+                    }
+                    if (gc == '"') {
+                        gapInvalidated = true
+                        break
+                    }
+                    gap++
+                }
+                if (gapInvalidated || gQuote != '\u0000') {
+                    cachedSemiEnd = -1
+                    semiTrackPos = -1
+                } else {
+                    semiTrackPos = valStart
+                    semiTrackQuote = '\u0000'
+                    semiTrackEscapedQuote = false
+                }
+            } else if (cachedSemiEnd <= valStart) {
+                cachedSemiEnd = -1
+                semiTrackPos = -1
+            }
+
             var k = valStart
             var inQuote = '\u0000'
             var inEscapedQuote = false
@@ -505,12 +617,34 @@ object DebugLog {
                 }
                 if (inQuote != '\u0000') {
                     if (inEscapedQuote) {
-                        if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
-                            if (s[k + 1] == inQuote) {
-                                inQuote = '\u0000'
-                                inEscapedQuote = false
+                        if (ch == '\\') {
+                            val bs = countBackslashes(s, k, len)
+                            val after = k + bs
+                            if (after < len && s[after] == inQuote) {
+                                if (bs % 2 == 0) {
+                                    if (inQuote == '"') {
+                                        valEnd = after
+                                        break
+                                    }
+                                    k = after + 1
+                                    continue
+                                }
+                                if (bs % 4 == 1) {
+                                    inQuote = '\u0000'
+                                    inEscapedQuote = false
+                                }
+                                k = after + 1
+                                continue
                             }
-                            k += 2
+                            if (after < len && bs % 2 == 0 && s[after] == '"') {
+                                valEnd = after
+                                break
+                            }
+                            k = if (after < len && bs % 2 == 1 && s[after] != '\r' && s[after] != '\n') {
+                                after + 1
+                            } else {
+                                after
+                            }
                             continue
                         }
                         if (ch == '"') {
@@ -520,8 +654,14 @@ object DebugLog {
                         k++
                         continue
                     }
-                    if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
-                        k += 2
+                    if (ch == '\\') {
+                        val bs = countBackslashes(s, k, len)
+                        val after = k + bs
+                        k = if (after < len && bs % 2 == 1 && s[after] != '\r' && s[after] != '\n') {
+                            after + 1
+                        } else {
+                            after
+                        }
                         continue
                     }
                     if (ch == inQuote) {
@@ -530,26 +670,22 @@ object DebugLog {
                     k++
                     continue
                 }
-                if (ch == '\\' && k + 1 < len && s[k + 1] != '\r' && s[k + 1] != '\n') {
-                    val next = s[k + 1]
-                    if (next == '"' || next == '\'') {
-                        inQuote = next
-                        inEscapedQuote = true
+                if (ch == '\\') {
+                    val bs = countBackslashes(s, k, len)
+                    val after = k + bs
+                    if (after < len && bs % 2 == 1 && s[after] != '\r' && s[after] != '\n') {
+                        val next = s[after]
+                        if ((next == '"' || next == '\'') && bs % 4 == 1) {
+                            inQuote = next
+                            inEscapedQuote = true
+                        }
+                        k = after + 1
+                    } else {
+                        k = after
                     }
-                    k += 2
                     continue
                 }
-                if ((ch == '"' || ch == '\'') &&
-                    (
-                        k == valStart ||
-                            s[k - 1] == '=' ||
-                            s[k - 1] == ':' ||
-                            (
-                                isHorizontalSpace(s[k - 1]) &&
-                                    !(ch == '"' && (k + 1 == len || s[k + 1] == ',' || s[k + 1] == '}' || s[k + 1] == ']'))
-                                )
-                        )
-                ) {
+                if (isCookieQuoteOpener(s, k, valStart, len)) {
                     inQuote = ch
                     inEscapedQuote = false
                     k++
@@ -576,67 +712,77 @@ object DebugLog {
                         }
                         cachedLineEnd = lineScan
                         cachedLineLastSemi = lastSemi
-                        cachedNoSemiStart = -1
-                        cachedNoSemiFirstQuote = -1
-                        cachedNextSemiScanStart = -1
-                        cachedNextSemiPos = -1
-                        cachedNextSemiFirstQuote = -1
+                        cachedSemiEnd = -1
+                        semiTrackPos = -1
                     }
                     val hasSemiAhead = when {
                         cachedLineLastSemi < k -> false
-                        k >= cachedNoSemiStart && k < cachedNoSemiFirstQuote -> false
-                        k >= cachedNextSemiScanStart && k < cachedNextSemiPos && k < cachedNextSemiFirstQuote -> true
+                        k < cachedSemiEnd -> cachedSemiFound
                         else -> {
                             var scan = k + 1
                             var scanQuote = '\u0000'
                             var scanEscapedQuote = false
-                            var firstQuotePos = cachedLineEnd
                             var foundSemi = false
                             while (scan < cachedLineEnd) {
                                 val sc = s[scan]
                                 if (scanQuote != '\u0000') {
                                     if (scanEscapedQuote) {
-                                        if (sc == '\\' && scan + 1 < cachedLineEnd) {
-                                            if (s[scan + 1] == scanQuote) {
-                                                scanQuote = '\u0000'
-                                                scanEscapedQuote = false
+                                        if (sc == '\\') {
+                                            val bs = countBackslashes(s, scan, cachedLineEnd)
+                                            val after = scan + bs
+                                            if (after < cachedLineEnd && s[after] == scanQuote) {
+                                                if (bs % 2 == 0) {
+                                                    if (scanQuote == '"') {
+                                                        scan = after
+                                                        break
+                                                    }
+                                                    scan = after + 1
+                                                    continue
+                                                }
+                                                if (bs % 4 == 1) {
+                                                    scanQuote = '\u0000'
+                                                    scanEscapedQuote = false
+                                                }
+                                                scan = after + 1
+                                                continue
                                             }
-                                            scan += 2
+                                            if (after < cachedLineEnd && bs % 2 == 0 && s[after] == '"') {
+                                                scan = after
+                                                break
+                                            }
+                                            scan = if (after < cachedLineEnd && bs % 2 == 1) after + 1 else after
                                             continue
                                         }
                                         if (sc == '"') break
                                         scan++
                                         continue
                                     }
-                                    if (sc == '\\' && scan + 1 < cachedLineEnd) {
-                                        scan += 2
+                                    if (sc == '\\') {
+                                        val bs = countBackslashes(s, scan, cachedLineEnd)
+                                        val after = scan + bs
+                                        scan = if (after < cachedLineEnd && bs % 2 == 1) after + 1 else after
                                         continue
                                     }
                                     if (sc == scanQuote) scanQuote = '\u0000'
                                     scan++
                                     continue
                                 }
-                                if (sc == '\\' && scan + 1 < cachedLineEnd) {
-                                    val next = s[scan + 1]
-                                    if (next == '"' || next == '\'') {
-                                        if (firstQuotePos == cachedLineEnd) firstQuotePos = scan
-                                        scanQuote = next
-                                        scanEscapedQuote = true
+                                if (sc == '\\') {
+                                    val bs = countBackslashes(s, scan, cachedLineEnd)
+                                    val after = scan + bs
+                                    if (after < cachedLineEnd && bs % 2 == 1) {
+                                        val next = s[after]
+                                        if ((next == '"' || next == '\'') && bs % 4 == 1) {
+                                            scanQuote = next
+                                            scanEscapedQuote = true
+                                        }
+                                        scan = after + 1
+                                    } else {
+                                        scan = after
                                     }
-                                    scan += 2
                                     continue
                                 }
-                                if ((sc == '"' || sc == '\'') &&
-                                    (
-                                        s[scan - 1] == '=' ||
-                                            s[scan - 1] == ':' ||
-                                            (
-                                                isHorizontalSpace(s[scan - 1]) &&
-                                                    !(sc == '"' && (scan + 1 == cachedLineEnd || s[scan + 1] == ',' || s[scan + 1] == '}' || s[scan + 1] == ']'))
-                                                )
-                                        )
-                                ) {
-                                    if (firstQuotePos == cachedLineEnd) firstQuotePos = scan
+                                if (isCookieQuoteOpener(s, scan, -1, cachedLineEnd)) {
                                     scanQuote = sc
                                     scanEscapedQuote = false
                                     scan++
@@ -645,17 +791,12 @@ object DebugLog {
                                 if (sc == '"') break
                                 if (sc == ';') {
                                     foundSemi = true
-                                    cachedNextSemiScanStart = k + 1
-                                    cachedNextSemiPos = scan
-                                    cachedNextSemiFirstQuote = firstQuotePos
                                     break
                                 }
                                 scan++
                             }
-                            if (!foundSemi) {
-                                cachedNoSemiStart = k + 1
-                                cachedNoSemiFirstQuote = firstQuotePos
-                            }
+                            cachedSemiEnd = scan
+                            cachedSemiFound = foundSemi
                             foundSemi
                         }
                     }
@@ -673,6 +814,14 @@ object DebugLog {
                     }
                 }
                 k++
+            }
+            if (valEnd < cachedSemiEnd) {
+                semiTrackPos = valEnd
+                semiTrackQuote = '\u0000'
+                semiTrackEscapedQuote = false
+            } else {
+                cachedSemiEnd = -1
+                semiTrackPos = -1
             }
             if (valEnd > valStart) {
                 val sb = out ?: StringBuilder(len).also { out = it }
