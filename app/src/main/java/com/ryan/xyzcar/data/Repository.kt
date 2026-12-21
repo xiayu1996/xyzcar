@@ -172,7 +172,9 @@ class Repository(
 
     suspend fun withProgress(eps: List<Episode>): List<Episode> {
         if (eps.isEmpty()) return eps
-        val map = runCatching { eps.chunked(50).flatMap { api.progress(it.map { e -> e.eid }).entries }.associate { it.key to it.value } }.getOrDefault(emptyMap())
+        val map = runCatching { eps.chunked(50).flatMap { api.progress(it.map { e -> e.eid }).entries }.associate { it.key to it.value } }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyMap())
         publishProgress(map, eps)
         return eps.map { e -> map[e.eid]?.let { e.copy(progressSec = it) } ?: e }
     }
@@ -597,10 +599,21 @@ class Repository(
     val recentSearches: List<String> get() = local.recentSearches
     fun clearRecentSearches() { local.recentSearches = emptyList() }
 
-    /** 不走缓存：刚听完的进度可能还没上报完，靠 [exclude] 排除 */
+    /** 不走缓存：刚听完的进度可能还没上报完，靠 [exclude] 排除；按优先级逐层短路由，命中即返回 */
     suspend fun pickNext(finished: Episode, exclude: Set<String>): NextPicker.Pick? {
         if (demo) return DemoData.allEpisodes().firstOrNull { it.eid != finished.eid && it.eid !in exclude }?.let { NextPicker.Pick(it, NextPicker.Reason.InProgress) }
-        val sameShow = runCatching { neighborsInShow(finished) }.getOrDefault(emptyList())
+        val nowMs = System.currentTimeMillis()
+        val rejected = local.autoRejected.toSet()
+        val includeFresh = local.autoFresh
+
+        val sameShow = runCatching { neighborsInShow(finished) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
+        NextPicker.choose(
+            finished, sameShow, emptyList(), emptyList(), nowMs,
+            rejected, exclude, includeFresh = false,
+        )?.let { return it }
+
         val history = runCatching {
             val eps = api.history(null).items
             val prog = api.progressWithTime(eps.map { it.eid })
@@ -608,11 +621,20 @@ class Repository(
                 val (sec, at) = prog[e.eid] ?: return@mapNotNull null
                 NextPicker.parseTime(at)?.let { NextPicker.Played(e.copy(progressSec = sec), it) }
             }
-        }.getOrDefault(emptyList())
-        val fresh = if (!local.autoFresh) emptyList() else runCatching { withProgress(api.inbox(null).items) }.getOrDefault(emptyList())
+        }.onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
+        NextPicker.choose(
+            finished, emptyList(), history, emptyList(), nowMs,
+            rejected, exclude, includeFresh = false,
+        )?.let { return it }
+
+        if (!includeFresh) return null
+        val fresh = runCatching { withProgress(api.inbox(null).items) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
         return NextPicker.choose(
-            finished, sameShow, history, fresh, System.currentTimeMillis(),
-            local.autoRejected.toSet(), exclude, local.autoFresh,
+            finished, emptyList(), emptyList(), fresh, nowMs,
+            rejected, exclude, includeFresh = true,
         )
     }
 
