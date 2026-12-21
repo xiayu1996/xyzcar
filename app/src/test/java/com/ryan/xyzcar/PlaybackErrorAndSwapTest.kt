@@ -350,4 +350,30 @@ class PlaybackErrorAndSwapTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun dismissRetryPlaybackNotice_doesNotPromoteUnverifiedSessionToUserOverride() = runBlocking {
+        val store = FakeStore()
+        val engine = FakeEngine()
+        val ep1 = ep("e1")
+        val (coord, scope) = newCoordinator(store)
+        try {
+            coord.attachEngine(engine)
+            coord.bindUnverifiedSession(ep1, PlaybackSync.PlayOrigin.Resume)
+            engine.loadSilent(ep1, 45_000L)
+            engine.hasError = true
+
+            coord.postPlaybackError("网络异常，播放已中断")
+            val notice = coord.notice.value
+            assertNotNull(notice)
+            assertEquals(coord.activeSession?.writeEpoch, notice!!.writeEpoch)
+
+            // User-initiated dismissal of a playback error notice must NOT grant UserOverride
+            coord.dismissNotice(notice.id, userInitiated = true)
+            assertNull(coord.notice.value)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

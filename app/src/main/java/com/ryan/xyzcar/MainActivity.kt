@@ -24,15 +24,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (vm.loggedIn) vm.player.onForeground()
+        vm.player.onForeground()
         // 车机进程常几天不退出，所以每次回前台都查（成功后 24 小时、失败后 1 小时内不重复）
         if (vm.loggedIn) vm.checkUpdate(silent = true)
     }
 
     override fun onStop() {
         super.onStop()
+        vm.player.onBackground()
         if (vm.loggedIn) {
-            vm.player.onBackground()
             com.ryan.xyzcar.player.PlaybackService.current?.flushIfDirty()
         }
     }

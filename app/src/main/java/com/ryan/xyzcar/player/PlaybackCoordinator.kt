@@ -54,7 +54,7 @@ data class PlaybackSession(
     val writeEpoch: Long = 0L,
 )
 
-/** 顶层轻提示事件（底栏与全屏播放页共用，不被遮挡，绑定账号代次与会话防错触） */
+/** 顶层轻提示事件（底栏与全屏播放页共用，不被遮挡，绑定账号代次、会话与写授权代次防错触） */
 data class SyncNotice(
     val id: Long,
     val accountEpoch: Long,
@@ -63,6 +63,10 @@ data class SyncNotice(
     val actionLabel: String? = null,
     val action: Action? = null,
     val durationMs: Long = 4_000L,
+    val writeEpoch: Long = 0L,
+    val currentRemotePlayedAtMs: Long = 0L,
+    val currentRemoteProgressSec: Int = -1,
+    val currentRemoteConfirmedEmpty: Boolean = false,
 ) {
     sealed interface Action {
         data class SwitchEpisode(val episode: Episode, val positionMs: Long, val playedAtMs: Long) : Action
@@ -219,10 +223,24 @@ class PlaybackCoordinator(
     private val inFlightWrites = java.util.concurrent.ConcurrentHashMap<Long, InFlightWriteMeta>()
     private var nextNoticeId = 0L
 
-    /** 当前播放会话及其写权限（权威来源） */
     @Volatile
-    var activeSession: PlaybackSession? = null
-        private set
+    private var _activeSession: PlaybackSession? = null
+
+    /** 当前播放会话及其写权限（权威来源） */
+    val activeSession: PlaybackSession?
+        get() = _activeSession
+
+    /** 统一更新活跃会话：一旦会话、写授权代次或写权限发生变化，立即清理已失效的冲突提示 */
+    private fun setActiveSession(next: PlaybackSession?) {
+        val prev = _activeSession
+        _activeSession = next
+        if (prev?.sessionId != next?.sessionId || prev?.writeEpoch != next?.writeEpoch || prev?.authority != next?.authority) {
+            val cur = _notice.value
+            if (cur != null && cur.action != null && (next == null || cur.accountEpoch != next.accountEpoch || cur.sessionId != next.sessionId || cur.writeEpoch != next.writeEpoch)) {
+                _notice.value = null
+            }
+        }
+    }
 
     /** 本账号代次是否已完成至少一次完整云端对账及其单调时间 */
     private var fullSyncedEpoch = 0L
@@ -280,15 +298,17 @@ class PlaybackCoordinator(
         val last = store.lastPlayed
         if (last != null) {
             e.loadSilent(last.episode, last.positionMs)
-            activeSession = newSession(
-                ep = last.episode,
-                origin = PlayOrigin.Resume,
-                authority = WriteAuthority.Unverified,
-                remotePlayedAtMs = last.remotePlayedAtMs,
-                remoteProgressSec = last.remoteProgressSec,
+            setActiveSession(
+                newSession(
+                    ep = last.episode,
+                    origin = PlayOrigin.Resume,
+                    authority = WriteAuthority.Unverified,
+                    remotePlayedAtMs = last.remotePlayedAtMs,
+                    remoteProgressSec = last.remoteProgressSec,
+                ),
             )
         } else {
-            activeSession = null
+            setActiveSession(null)
         }
         val pending = deferredPlayAction
         deferredPlayAction = null
@@ -352,7 +372,7 @@ class PlaybackCoordinator(
             // B2: 含零基线场景（首次播放时云端无记录，cur.remotePlayedAtMs == 0L），只要远端新出现有效时间戳即视为远端已更新
             val remoteAhead = remoteEntry != null && remoteEntry.second > 0L && remoteEntry.second > cur.remotePlayedAtMs
             if (hitConflict || remoteAhead) {
-                activeSession = revokeSessionWriteEpoch(cur)
+                setActiveSession(revokeSessionWriteEpoch(cur))
                 DebugLog.kv("sync", "revoke_active_write", "eid" to cur.eid.take(8), "conflict" to hitConflict, "remoteAhead" to remoteAhead)
             }
         }
@@ -435,7 +455,7 @@ class PlaybackCoordinator(
         retryLoopJob = null
         _notice.value = null
         activeSession?.let { if (it.writeEpoch > 0L) revokedWriteEpochs.add(it.writeEpoch) }
-        activeSession = null
+        setActiveSession(null)
     }
 
     /** 新账号挂载完毕：再次递增代次解除切换护栏，冷启动式刷新 */
@@ -456,16 +476,18 @@ class PlaybackCoordinator(
         if (e != null) {
             if (last != null) {
                 e.loadSilent(last.episode, last.positionMs)
-                activeSession = newSession(
-                    ep = last.episode,
-                    origin = PlayOrigin.Resume,
-                    authority = WriteAuthority.Unverified,
-                    remotePlayedAtMs = last.remotePlayedAtMs,
-                    remoteProgressSec = last.remoteProgressSec,
+                setActiveSession(
+                    newSession(
+                        ep = last.episode,
+                        origin = PlayOrigin.Resume,
+                        authority = WriteAuthority.Unverified,
+                        remotePlayedAtMs = last.remotePlayedAtMs,
+                        remoteProgressSec = last.remoteProgressSec,
+                    ),
                 )
             } else {
                 e.clearInternal()
-                activeSession = null
+                setActiveSession(null)
             }
         }
         if (store.isLoggedIn && !store.isDemo) {
@@ -505,7 +527,7 @@ class PlaybackCoordinator(
         }
         activeSession?.let { s ->
             if (s.authority == WriteAuthority.Verified) {
-                activeSession = revokeSessionWriteEpoch(s)
+                setActiveSession(revokeSessionWriteEpoch(s))
             }
         }
     }
@@ -549,7 +571,7 @@ class PlaybackCoordinator(
             remoteConfirmedEmpty = false,
             writeEpoch = ++nextWriteEpoch,
         )
-        activeSession = updated
+        setActiveSession(updated)
         saveVerifiedLocal(updated, positionMs, engine?.currentSpeed ?: store.speed)
         if (_notice.value?.sessionId == s.sessionId) _notice.value = null
         DebugLog.kv("sync", "user_override_seek", "eid" to eid.take(8), "sec" to (positionMs / 1000))
@@ -570,19 +592,62 @@ class PlaybackCoordinator(
             remoteProgressSec = remoteProgressSec,
             remoteConfirmedEmpty = remoteConfirmedEmpty && remotePlayedAtMs == 0L,
         )
-        activeSession = s
+        setActiveSession(s)
         return s
     }
 
     fun bindUnverifiedSession(ep: Episode, origin: PlayOrigin, remotePlayedAtMs: Long = 0L, remoteProgressSec: Int = -1): PlaybackSession {
         val s = newSession(ep, origin, WriteAuthority.Unverified, remotePlayedAtMs, remoteProgressSec)
-        activeSession = s
+        setActiveSession(s)
         return s
     }
 
-    fun dismissNotice(id: Long? = null) {
+    fun dismissNotice(id: Long? = null, userInitiated: Boolean = true) {
         val cur = _notice.value ?: return
-        if (id == null || cur.id == id) _notice.value = null
+        if (id != null && cur.id != id) return
+        _notice.value = null
+        // 仅冲突类提示（含纠偏动作）在关闭/超时后视为用户选择保留车机当前进度；普通信息与播放重试提示不改变写权限
+        val action = cur.action ?: return
+        if (action is SyncNotice.Action.RetryPlayback) return
+        if (accountSwitching || cur.accountEpoch != accountEpoch) return
+        val s = activeSession ?: return
+        if (s.accountEpoch != accountEpoch || s.sessionId != cur.sessionId || s.writeEpoch != cur.writeEpoch || s.authority != WriteAuthority.Unverified) {
+            return
+        }
+        // 自动超时仅在前台且当前集真正出声时才自动授予 UserOverride，防止暂停/缓冲未出声/后台态静默覆写可信 LastPlayed
+        if (!userInitiated && (!inForeground || engine?.isPlaying != true || engine?.currentEid != s.eid)) {
+            notifiedConflictKey = null
+            DebugLog.kv("sync", "notice_timeout_skip_override", "eid" to s.eid.take(8), "fg" to inForeground, "playing" to (engine?.isPlaying == true))
+            return
+        }
+        val (observedTs, observedSec) = when (action) {
+            is SyncNotice.Action.SeekEarlier ->
+                maxOf(cur.currentRemotePlayedAtMs, action.playedAtMs) to
+                    if (cur.currentRemoteProgressSec >= 0) cur.currentRemoteProgressSec else action.serverSec
+            is SyncNotice.Action.SwitchEpisode ->
+                cur.currentRemotePlayedAtMs to cur.currentRemoteProgressSec
+            SyncNotice.Action.RetryPlayback -> return
+        }
+        val nextRemoteTs = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs) observedTs else s.remotePlayedAtMs
+        val nextRemoteSec = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs && observedSec >= 0) observedSec else s.remoteProgressSec
+        val nextConfirmedEmpty = nextRemoteTs == 0L && (cur.currentRemoteConfirmedEmpty || s.remoteConfirmedEmpty)
+        userMutationSeq++
+        val updated = s.copy(
+            authority = WriteAuthority.UserOverride,
+            remotePlayedAtMs = nextRemoteTs,
+            remoteProgressSec = nextRemoteSec,
+            remoteConfirmedEmpty = nextConfirmedEmpty,
+            writeEpoch = ++nextWriteEpoch,
+        )
+        setActiveSession(updated)
+        retryLoopJob?.cancel()
+        retryLoopJob = null
+        val posMs = (engine?.currentPositionMs ?: store.lastPlayed?.takeIf { it.episode.eid == s.eid }?.positionMs ?: 0L).coerceAtLeast(0L)
+        saveVerifiedLocal(updated, posMs, engine?.currentSpeed ?: store.speed)
+        if (engine?.isPlaying == true) {
+            markVerifiedPlayed(updated, store.activeAccountId)
+        }
+        DebugLog.kv("sync", "user_override_dismiss", "eid" to s.eid.take(8), "sec" to (posMs / 1000), "user" to userInitiated)
     }
 
     fun postMessage(text: String) {
@@ -592,10 +657,11 @@ class PlaybackCoordinator(
             sessionId = activeSession?.sessionId ?: 0L,
             message = text,
             durationMs = 3_500L,
+            writeEpoch = activeSession?.writeEpoch ?: 0L,
         )
     }
 
-    /** 播放出错提示：带一键重试按钮，绑定当前账号代次与会话防跨账号错触 */
+    /** 播放出错提示：带一键重试按钮，绑定当前账号代次、会话与写授权代次防跨账号/过期错触 */
     fun postPlaybackError(message: String) {
         if (accountSwitching) return
         _notice.value = SyncNotice(
@@ -606,6 +672,7 @@ class PlaybackCoordinator(
             actionLabel = "重试",
             action = SyncNotice.Action.RetryPlayback,
             durationMs = 6_000L,
+            writeEpoch = activeSession?.writeEpoch ?: 0L,
         )
     }
 
@@ -616,12 +683,12 @@ class PlaybackCoordinator(
         }
     }
 
-    /** 用户点击顶层轻提示条里的「切换 / 跳转」按钮：严格校验 accountEpoch 与 sessionId */
+    /** 用户点击顶层轻提示条里的「切换 / 跳转 / 重试」按钮：严格校验 accountEpoch、sessionId 与 writeEpoch */
     fun applyNoticeAction(noticeId: Long) {
         if (accountSwitching) return
         val cur = _notice.value ?: return
         val curSession = activeSession
-        if (cur.id != noticeId || cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId) {
+        if (cur.id != noticeId || cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId || curSession.writeEpoch != cur.writeEpoch) {
             _notice.value = null
             return
         }
@@ -647,6 +714,8 @@ class PlaybackCoordinator(
                         }
                         e.flushBeforeSwitch(full.eid)
                         val s = bindVerifiedSession(full, PlayOrigin.Resume, action.playedAtMs, (action.positionMs / 1000).toInt())
+                        retryLoopJob?.cancel()
+                        retryLoopJob = null
                         saveVerifiedLocal(s, action.positionMs, e.currentSpeed)
                         e.playEpisode(full, action.positionMs)
                     } finally {
@@ -664,7 +733,9 @@ class PlaybackCoordinator(
                     remoteProgressSec = action.serverSec,
                     writeEpoch = ++nextWriteEpoch,
                 )
-                activeSession = updated
+                setActiveSession(updated)
+                retryLoopJob?.cancel()
+                retryLoopJob = null
                 e.seekSilent(action.positionMs)
                 saveVerifiedLocal(updated, action.positionMs, e.currentSpeed)
                 if (e.isPlaying) {
@@ -756,7 +827,7 @@ class PlaybackCoordinator(
 
         // B3: 既然需要重新验证，先撤销过期的静态 Verified 授权，绝不因同步跳过赋值而沿用旧权限
         if (curSession != null && curSession.accountEpoch == epoch && curSession.authority == WriteAuthority.Verified) {
-            activeSession = revokeSessionWriteEpoch(curSession)
+            setActiveSession(revokeSessionWriteEpoch(curSession))
         }
 
         val intent = bumpIntent(clearResolving = false)
@@ -1004,7 +1075,7 @@ class PlaybackCoordinator(
                 remotePlayedAtMs = prev?.remotePlayedAtMs ?: 0L,
                 remoteProgressSec = prev?.remoteProgressSec ?: -1,
             )
-            activeSession = s
+            setActiveSession(s)
             e.seekSilent(targetMs)
             saveVerifiedLocal(s, targetMs, e.currentSpeed)
             e.playCurrent(resetToZero = false)
@@ -1022,7 +1093,7 @@ class PlaybackCoordinator(
                 }
                 e.flushBeforeSwitch(full.eid)
                 val s = newSession(full, PlayOrigin.ExplicitPosition, WriteAuthority.UserOverride)
-                activeSession = s
+                setActiveSession(s)
                 saveVerifiedLocal(s, targetMs, e.currentSpeed)
                 e.playEpisode(full, targetMs)
                 if (full.pid.isEmpty()) scheduleBackgroundPidFill(s)
@@ -1156,10 +1227,12 @@ class PlaybackCoordinator(
         val cur = activeSession
         if (cur != null && cur.accountEpoch == epoch && cur.eid == eid && (targetSessionId == null || cur.sessionId == targetSessionId)) {
             if (remoteTs > cur.remotePlayedAtMs) {
-                activeSession = cur.copy(
-                    remotePlayedAtMs = remoteTs,
-                    remoteProgressSec = remoteSec,
-                    remoteConfirmedEmpty = false,
+                setActiveSession(
+                    cur.copy(
+                        remotePlayedAtMs = remoteTs,
+                        remoteProgressSec = remoteSec,
+                        remoteConfirmedEmpty = false,
+                    ),
                 )
             }
         }
@@ -1245,7 +1318,7 @@ class PlaybackCoordinator(
                     podcastTitle = cur.episode.podcastTitle.ifEmpty { resolved.podcastTitle },
                     coverUrl = cur.episode.coverUrl.ifEmpty { resolved.coverUrl },
                 )
-                activeSession = cur.copy(episode = patched)
+                setActiveSession(cur.copy(episode = patched))
             }
             store.lastPlayed?.takeIf { it.episode.eid == targetEid && it.episode.pid.isEmpty() }?.let { lp ->
                 store.lastPlayed = lp.copy(
@@ -1455,7 +1528,7 @@ class PlaybackCoordinator(
                             DebugLog.kv("sync", "apply_switch", "eid" to full.eid.take(8), "sec" to (decision.positionMs / 1000), "auth" to auth)
                         } else {
                             if (curSession != null && curSession.accountEpoch == epoch) {
-                                activeSession = revokeSessionWriteEpoch(curSession)
+                                setActiveSession(revokeSessionWriteEpoch(curSession))
                             }
                             DebugLog.kv("sync", "switch_unplayable", "eid" to decision.episode.eid.take(8))
                         }
@@ -1516,7 +1589,7 @@ class PlaybackCoordinator(
                                     )
                                 }
                             }
-                            activeSession = s
+                            setActiveSession(s)
                         }
                     }
                 }
@@ -1567,7 +1640,7 @@ class PlaybackCoordinator(
                         remoteConfirmedEmpty = curRemoteForSession == null && nextRemoteTs == 0L,
                         writeEpoch = ++nextWriteEpoch,
                     )
-                    activeSession = unlocked
+                    setActiveSession(unlocked)
                     // M3: 仅在真正出声时落盘与顶置历史；进度上报交给 PlaybackService 严格按单调时钟 3 秒首报，不提前旁路上报
                     if (e.isPlaying) {
                         saveVerifiedLocal(unlocked, curPosMs, e.currentSpeed)
@@ -1582,7 +1655,7 @@ class PlaybackCoordinator(
                         remoteProgressSec = action.serverSec,
                         writeEpoch = ++nextWriteEpoch,
                     )
-                    activeSession = unlocked
+                    setActiveSession(unlocked)
                     e.seekSilent(action.positionMs)
                     store.recordLocalProgress(unlocked.eid, (action.positionMs / 1000).toInt(), unlocked.episode.durationSec)
                     // M3: 缓冲未出声前不覆写可信 LastPlayed 也不提前顶置历史
@@ -1596,6 +1669,7 @@ class PlaybackCoordinator(
                         sessionId = unlocked.sessionId,
                         message = "已同步至最新进度 ${Fmt.clock(action.positionMs)}",
                         durationMs = 3_500L,
+                        writeEpoch = unlocked.writeEpoch,
                     )
                     DebugLog.kv("sync", "reconcile_autoseek", "eid" to unlocked.eid.take(8), "sec" to (action.positionMs / 1000))
                 }
@@ -1610,7 +1684,10 @@ class PlaybackCoordinator(
                             message = "其他端进度在 ${Fmt.clock(action.positionMs)}",
                             actionLabel = "跳转",
                             action = SyncNotice.Action.SeekEarlier(curSession.eid, action.positionMs, action.playedAtMs, action.serverSec),
-                            durationMs = 6_000L,
+                            durationMs = CONFLICT_NOTICE_DURATION_MS,
+                            writeEpoch = curSession.writeEpoch,
+                            currentRemotePlayedAtMs = action.playedAtMs,
+                            currentRemoteProgressSec = action.serverSec,
                         )
                         DebugLog.kv("sync", "reconcile_suggest_earlier", "eid" to curSession.eid.take(8), "sec" to (action.positionMs / 1000))
                     }
@@ -1628,7 +1705,11 @@ class PlaybackCoordinator(
                             message = "手机上次听到《$title》$posText",
                             actionLabel = "切换",
                             action = SyncNotice.Action.SwitchEpisode(action.episode, action.positionMs, action.playedAtMs),
-                            durationMs = 6_500L,
+                            durationMs = CONFLICT_NOTICE_DURATION_MS,
+                            writeEpoch = curSession.writeEpoch,
+                            currentRemotePlayedAtMs = curRemoteForSession?.second ?: 0L,
+                            currentRemoteProgressSec = curRemoteForSession?.first ?: -1,
+                            currentRemoteConfirmedEmpty = queriedForSession && curRemoteForSession == null,
                         )
                         DebugLog.kv("sync", "reconcile_suggest_switch", "to" to action.episode.eid.take(8))
                     }
@@ -1684,7 +1765,7 @@ class PlaybackCoordinator(
             remoteConfirmedEmpty = remoteEntry == null,
             writeEpoch = ++nextWriteEpoch,
         )
-        activeSession = unlocked
+        setActiveSession(unlocked)
         if (remoteEntry != null && e != null && kotlin.math.abs(targetMs - e.currentPositionMs) > PlaybackSync.POSITION_TOLERANCE_MS) {
             e.seekSilent(targetMs)
         }
@@ -1733,6 +1814,7 @@ class PlaybackCoordinator(
         const val SYNC_FRESH_MS = 5 * 60 * 1_000L
         const val SKELETON_SHOW_DELAY_MS = 180L
         const val SKELETON_MAX_MS = 1_500L
+        const val CONFLICT_NOTICE_DURATION_MS = 9_000L
         private val DEFAULT_RETRY_LOOP_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L, 30_000L, 30_000L)
     }
 }
