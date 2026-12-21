@@ -52,6 +52,10 @@ data class XyzColors(
     val accentText: Color,
     val accentFill: Color,
     val accentBorder: Color,
+    val accentSurface: Color,
+    val overlayCard: Color,
+    val overlayBorder: Color,
+    val tabInactive: Color,
     val shadow: Color,
 )
 
@@ -60,6 +64,7 @@ val LightColors = XyzColors(
     bg = Color(0xFFFFFFFF), card = Color(0xFFFFFFFF), text = Color(0xFF1A1A1C), sub = Color(0xFF75757B),
     fill = Color(0xFFF2F3F5), line = Color(0xFFEFEFF2), border = Color(0xFFE6E6EA),
     accent = Color(0xFF2E9BCF), accentText = Color(0xFF17719F), accentFill = Color(0xFFE8F5FC), accentBorder = Color(0xFFCDE8F6),
+    accentSurface = Color(0xFFE4F4FC), overlayCard = Color(0xFFFFFFFF), overlayBorder = Color(0xFFC4E4F5), tabInactive = Color(0xFF66666D),
     shadow = Color(0x12182738),
 )
 
@@ -68,20 +73,24 @@ val DarkColors = XyzColors(
     bg = Color(0xFF121214), card = Color(0xFF1B1C1F), text = Color(0xFFF2F2F4), sub = Color(0xFFA0A0A7),
     fill = Color(0xFF1F2024), line = Color(0xFF2A2B2F), border = Color(0xFF2E2F34),
     accent = Color(0xFF56BBE8), accentText = Color(0xFF6CC6EE), accentFill = Color(0x2956BBE8), accentBorder = Color(0x6156BBE8),
+    accentSurface = Color(0xFF1B3444), overlayCard = Color(0xFF1C2026), overlayBorder = Color(0xFF334959), tabInactive = Color(0xFF94949C),
     shadow = Color(0x00000000),
 )
 
 /** 主题切换动画每帧改色：用 compositionLocalOf 只重组读取处 */
 val LocalXyz = compositionLocalOf { LightColors }
 
+/** 全屏播放页等常暗氛围底上的叠加层可据此自动切到不透明深色语义 token */
+val LocalOnDarkBackdrop = compositionLocalOf { false }
+
 val Xyz: XyzColors @Composable get() = LocalXyz.current
 
-private fun scheme(c: XyzColors): ColorScheme {
+internal fun scheme(c: XyzColors): ColorScheme {
     val base = if (c.dark) darkColorScheme() else lightColorScheme()
     return base.copy(
         primary = c.accent,
         onPrimary = if (c.dark) Color(0xFF06212E) else Color.White,
-        primaryContainer = c.accentFill.compositeOver(c.bg),
+        primaryContainer = c.accentSurface,
         onPrimaryContainer = c.accentText,
         secondary = c.text,
         onSecondary = c.bg,
@@ -142,6 +151,10 @@ private fun animate(t: XyzColors): XyzColors = XyzColors(
     fill = animated(t.fill, "fill"), line = animated(t.line, "line"), border = animated(t.border, "border"),
     accent = animated(t.accent, "accent"), accentText = animated(t.accentText, "accentText"),
     accentFill = animated(t.accentFill, "accentFill"), accentBorder = animated(t.accentBorder, "accentBorder"),
+    accentSurface = animated(t.accentSurface, "accentSurface"),
+    overlayCard = animated(t.overlayCard, "overlayCard"),
+    overlayBorder = animated(t.overlayBorder, "overlayBorder"),
+    tabInactive = animated(t.tabInactive, "tabInactive"),
     shadow = animated(t.shadow, "shadow"),
 )
 
@@ -153,28 +166,36 @@ fun XyzCarTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () -> U
     }
 }
 
-fun parseHex(hex: String): Color? = runCatching {
+fun parseHex(hex: String): Color? {
     val h = hex.trim().removePrefix("#")
-    when (h.length) {
+    if (h.any { it.digitToIntOrNull(16) == null }) return null
+    return when (h.length) {
         6 -> Color(("FF$h").toLong(16))
-        8 -> Color(h.toLong(16))
+        8 -> Color(h.toLong(16)).takeIf { it.alpha == 1f }
         else -> null
     }
-}.getOrNull()
+}
 
-private fun contrast(a: Color, b: Color): Float {
+internal fun contrastRatio(a: Color, b: Color): Float {
     val la = a.luminance() + 0.05f
     val lb = b.luminance() + 0.05f
     return if (la > lb) la / lb else lb / la
 }
 
-/** 对比度都不足 3:1 时返回 null，沿用品牌色 */
+internal fun accentContainer(accent: Color, surface: Color, dark: Boolean): Color =
+    accent.copy(alpha = if (dark) 0.22f else 0.12f).compositeOver(surface)
+
+/** 对比度不足 3:1（含前景与容器之间）时返回 null，沿用品牌色 */
 fun pickAccent(c: ThemeColor?, scheme: ColorScheme): Color? {
     if (c == null) return null
     val darkBg = scheme.background.luminance() < 0.5f
     val order = if (darkBg) listOf(c.original, c.light) else listOf(c.original, c.dark)
-    return order.mapNotNull { parseHex(it) }.firstOrNull {
-        contrast(it, scheme.surface) >= 3f && contrast(it, scheme.background) >= 3f
+    return order.mapNotNull { parseHex(it) }.firstOrNull { candidate ->
+        if (candidate.alpha < 1f) return@firstOrNull false
+        val container = accentContainer(candidate, scheme.surface, darkBg)
+        contrastRatio(candidate, scheme.surface) >= 3f &&
+            contrastRatio(candidate, scheme.background) >= 3f &&
+            contrastRatio(candidate, container) >= 3f
     }
 }
 
@@ -183,19 +204,28 @@ fun tintOf(c: ThemeColor?, x: XyzColors): Color {
     return base.copy(alpha = if (x.dark) 0.20f else 0.22f).compositeOver(x.card)
 }
 
+internal fun accentedScheme(color: ThemeColor?, base: ColorScheme, x: XyzColors): ColorScheme {
+    val accent = pickAccent(color, base)
+    if (accent != null) {
+        val container = accentContainer(accent, base.surface, x.dark)
+        return base.copy(
+            primary = accent,
+            onPrimary = if (accent.luminance() > 0.45f) Color(0xFF111111) else Color.White,
+            primaryContainer = container,
+            onPrimaryContainer = base.onSurface,
+        )
+    }
+    return if (contrastRatio(base.primary, base.primaryContainer) >= 3f) {
+        base
+    } else {
+        base.copy(primary = x.accentText, primaryContainer = x.accentSurface)
+    }
+}
+
 @Composable
 fun Accented(color: ThemeColor?, content: @Composable () -> Unit) {
     val base = MaterialTheme.colorScheme
     val x = LocalXyz.current
-    val accent = remember(color, base) { pickAccent(color, base) }
-    if (accent == null) { content(); return }
-    val scheme = remember(accent, base) {
-        base.copy(
-            primary = accent,
-            onPrimary = if (accent.luminance() > 0.45f) Color(0xFF111111) else Color.White,
-            primaryContainer = accent.copy(alpha = if (x.dark) 0.22f else 0.12f).compositeOver(base.surface),
-            onPrimaryContainer = base.onSurface,
-        )
-    }
+    val scheme = remember(color, base, x.dark, x.accentText, x.accentSurface) { accentedScheme(color, base, x) }
     MaterialTheme(colorScheme = scheme, typography = MaterialTheme.typography, content = content)
 }
