@@ -222,6 +222,7 @@ private fun LazyListScope.searchPodcastSection(
 private fun LazyListScope.searchEpisodeSection(
     episodes: List<Episode>,
     playingEid: String?,
+    currentEid: String?,
     queuedEids: Set<String>,
     words: List<String>,
     actions: EpisodeActions,
@@ -236,6 +237,7 @@ private fun LazyListScope.searchEpisodeSection(
             onPlay = { actions.play(ep) },
             onEnqueue = { actions.enqueue(ep) },
             playing = playingEid == ep.eid,
+            currentEid = currentEid,
             highlightWords = words,
             queued = ep.eid in queuedEids,
             onPlayNext = { actions.playNext(ep) },
@@ -246,6 +248,7 @@ private fun LazyListScope.searchEpisodeSection(
 @Composable
 private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResult) {
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
     val queue by vm.repo.queueFlow.collectAsState()
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
@@ -267,7 +270,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 }
                                 LazyColumn(Modifier.weight(0.62f), contentPadding = PaddingValues(bottom = 24.dp)) {
                                     if (result.episodes.isNotEmpty()) {
-                                        searchEpisodeSection(result.episodes, playingEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
+                                        searchEpisodeSection(result.episodes, playingEid, currentEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
                                     }
                                 }
                             }
@@ -277,7 +280,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                     searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
                                 if (result.episodes.isNotEmpty()) {
-                                    searchEpisodeSection(result.episodes, playingEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
+                                    searchEpisodeSection(result.episodes, playingEid, currentEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
                                 }
                             }
                         }
@@ -305,6 +308,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 onPlay = { actions.play(ep) },
                                 onEnqueue = { actions.enqueue(ep) },
                                 playing = playingEid == ep.eid,
+                                currentEid = currentEid,
                                 highlightWords = words,
                                 queued = ep.eid in queuedEids,
                                 onPlayNext = { actions.playNext(ep) },
@@ -382,6 +386,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     LaunchedEffect(Unit) { h.ensureLoaded() }
     LaunchedEffect(historyRevision) { if (historyRevision > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
     val queue by vm.repo.queueFlow.collectAsState()
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
@@ -429,6 +434,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                         onPlay = { actions.play(ep) },
                         onEnqueue = { actions.enqueue(ep) },
                         playing = playingEid == ep.eid,
+                        currentEid = currentEid,
                         queued = ep.eid in queuedEids,
                         onPlayNext = { actions.playNext(ep) },
                         modifier = Modifier.animateItem(),

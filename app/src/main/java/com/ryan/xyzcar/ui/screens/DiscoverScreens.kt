@@ -422,6 +422,7 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
     val h = vm.loadHolder(holderKey, load)
     LaunchedEffect(holderKey) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
     val queue by vm.repo.queueFlow.collectAsState()
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
@@ -456,6 +457,7 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
                             onPlay = { actions.play(ep) },
                             onEnqueue = { actions.enqueue(ep) },
                             playing = playingEid == ep.eid,
+                            currentEid = currentEid,
                             queued = ep.eid in queuedEids,
                             onPlayNext = { actions.playNext(ep) },
                         )
@@ -475,6 +477,7 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("picks:data", { it.eid }) { key -> vm.repo.editorPicks(key) }
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
     val queue by vm.repo.queueFlow.collectAsState()
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
@@ -487,6 +490,7 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                 onPlay = { actions.play(ep) },
                 onEnqueue = { actions.enqueue(ep) },
                 playing = playingEid == ep.eid,
+                currentEid = currentEid,
                 queued = ep.eid in queuedEids,
                 onPlayNext = { actions.playNext(ep) },
                 modifier = Modifier.animateItem(),

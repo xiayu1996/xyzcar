@@ -1777,6 +1777,9 @@ private fun QueueCard(
             } else {
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val stackedActions = maxWidth < 560.dp
+                    // LazyColumn horizontal padding (16dp * 2) + card horizontal padding (12dp * 2) = 56dp;
+                    // single row of 4 * 64dp buttons with 3 * 4dp gaps needs 268dp.
+                    val twoRowActions = (maxWidth - 56.dp) < 268.dp
                     LazyColumn(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1784,24 +1787,49 @@ private fun QueueCard(
                     ) {
                         itemsIndexed(queue, key = { _, ep -> ep.eid }) { i, ep ->
                             val nextUp = i == 0
+                            val upSlot: @Composable () -> Unit = {
+                                Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                    androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                        QueueCardActionButton(Icons.Filled.KeyboardArrowUp, "上移") { onMoveBy(ep, -1) }
+                                    }
+                                }
+                            }
+                            val downSlot: @Composable () -> Unit = {
+                                Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                    androidx.compose.animation.AnimatedVisibility(i < queue.lastIndex, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                        QueueCardActionButton(Icons.Filled.KeyboardArrowDown, "下移") { onMoveBy(ep, 1) }
+                                    }
+                                }
+                            }
+                            val topSlot: @Composable () -> Unit = {
+                                Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                    androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+                                        QueueCardActionButton(Icons.Filled.VerticalAlignTop, "移到最前") { onTop(ep, i) }
+                                    }
+                                }
+                            }
+                            val removeButton: @Composable () -> Unit = {
+                                QueueCardActionButton(Icons.Filled.Close, "移出播放列表", tint = Color.White.copy(alpha = 0.72f)) { onRemove(ep) }
+                            }
                             val controls: @Composable () -> Unit = {
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-                                        androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
-                                            QueueCardActionButton(Icons.Filled.KeyboardArrowUp, "上移") { onMoveBy(ep, -1) }
+                                if (twoRowActions) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.End) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            upSlot()
+                                            downSlot()
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            topSlot()
+                                            removeButton()
                                         }
                                     }
-                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-                                        androidx.compose.animation.AnimatedVisibility(i < queue.lastIndex, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
-                                            QueueCardActionButton(Icons.Filled.KeyboardArrowDown, "下移") { onMoveBy(ep, 1) }
-                                        }
+                                } else {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        upSlot()
+                                        downSlot()
+                                        topSlot()
+                                        removeButton()
                                     }
-                                    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-                                        androidx.compose.animation.AnimatedVisibility(i > 0, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
-                                            QueueCardActionButton(Icons.Filled.VerticalAlignTop, "移到最前") { onTop(ep, i) }
-                                        }
-                                    }
-                                    QueueCardActionButton(Icons.Filled.Close, "移出播放列表", tint = Color.White.copy(alpha = 0.72f)) { onRemove(ep) }
                                 }
                             }
                             val cardModifier = Modifier

@@ -305,6 +305,7 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     }
     val syncVersion by vm.player.syncVersion.collectAsState()
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
 
     fun maybeAutoRefresh() {
         val now = SystemClock.elapsedRealtime()
@@ -485,6 +486,7 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                                     onPlay = { actions.play(ep) },
                                     onEnqueue = { actions.enqueue(ep) },
                                     playing = playingEid == ep.eid,
+                                    currentEid = currentEid,
                                     queued = ep.eid in queuedEids,
                                     onPlayNext = { actions.playNext(ep) },
                                     modifier = Modifier.animateItem(),

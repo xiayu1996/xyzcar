@@ -580,6 +580,7 @@ fun EpisodeRow(
     onTogglePlayed: (() -> Unit)? = null,
     showPodcast: Boolean = true,
     playing: Boolean = false,
+    currentEid: String? = null,
     highlightWords: List<String> = emptyList(),
     queued: Boolean = false,
     onPlayNext: (() -> Unit)? = null,
@@ -682,7 +683,8 @@ fun EpisodeRow(
                         }
                     }
                 }
-                if (onPlayNext != null && !ep.paid && !playing) {
+                val isCurrentEpisode = playing || currentEid == ep.eid
+                if (onPlayNext != null && !ep.paid && !isCurrentEpisode) {
                     Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
                     RoundIconButton(Icons.Filled.QueuePlayNext, "下一集播放", size = iconBtnSize, minTouch = touch, plain = true, tint = x.sub, onClick = onPlayNext)
                 }
