@@ -52,7 +52,8 @@ object CarLab {
         // 3 分屏常驻列表重启就丢，所以每次进程启动都加一次
         BydBridge.addPersistentSplitApp(ctx)
         if (store.labMusicRole && BydBridge.readSwitch(ctx, BydBridge.MUSIC_SWITCH).let { it != null && it != ctx.packageName }) {
-            DebugLog.kv("voice", "music_switch_reset_by_system", "reapply" to BydBridge.takeMusicRole(ctx, store))
+            val res = BydBridge.takeMusicRole(ctx, store)
+            DebugLog.kv("voice", "music_switch_reset_by_system", "reapply" to res.logReason, "confirmed" to res.confirmed, "pkg" to res.currentPkg)
         }
     }
 

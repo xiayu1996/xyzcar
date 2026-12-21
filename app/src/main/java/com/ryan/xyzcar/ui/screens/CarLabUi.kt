@@ -2,6 +2,8 @@ package com.ryan.xyzcar.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -9,7 +11,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -17,18 +21,19 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -40,10 +45,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -55,60 +62,240 @@ import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.LanShare
 import com.ryan.xyzcar.data.PublicFiles
-import com.ryan.xyzcar.ui.components.Hairline
+import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-private fun ResultBox(text: String) {
+private fun ResultBox(text: String, isError: Boolean = false) {
     val x = Xyz
+    val errColor = MaterialTheme.colorScheme.error
+    val bg = if (isError) errColor.copy(alpha = if (x.dark) 0.18f else 0.10f) else x.accentFill
+    val fg = if (isError) errColor else x.accentText
     AnimatedVisibility(text.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
         AnimatedContent(text, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) }, label = "labResult") { r ->
-            Text(r, style = MaterialTheme.typography.bodyMedium, color = x.accentText, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(12.dp)).background(x.accentFill).padding(14.dp))
+            Text(
+                r,
+                style = MaterialTheme.typography.bodyMedium,
+                color = fg,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(bg)
+                    .padding(14.dp),
+            )
         }
     }
 }
+
+internal data class CarLabMusicRoleState(
+    val loading: Boolean = true,
+    val busy: Boolean = false,
+    val currentPkg: String? = null,
+    val currentLabel: String? = null,
+    val isSelf: Boolean = false,
+    val feedback: String = "",
+    val isError: Boolean = false,
+)
+
+internal fun applyMusicRoleResult(
+    prev: CarLabMusicRoleState,
+    result: BydBridge.MusicRoleResult,
+): CarLabMusicRoleState {
+    if (result.confirmed) {
+        return prev.copy(
+            busy = false,
+            currentPkg = result.currentPkg,
+            currentLabel = result.currentLabel,
+            isSelf = result.isSelf,
+            feedback = result.message,
+            isError = false,
+        )
+    }
+    return prev.copy(
+        busy = false,
+        feedback = result.message,
+        isError = true,
+    )
+}
+
+/**
+ * 将 BYD 系统写入与确认后的 [persistRole] 绑定在进程级 [ioScope] 事务中执行，
+ * 即使调用方 Compose 作用域因折叠或离开页面被取消，也不会出现系统开关与本地偏好分叉。
+ */
+internal suspend fun executeMusicRoleChange(
+    prevState: CarLabMusicRoleState,
+    ioScope: CoroutineScope,
+    execute: () -> BydBridge.MusicRoleResult,
+    persistRole: (Boolean) -> Unit,
+    onErrorLog: (Throwable) -> Unit = {},
+    onResultLog: (BydBridge.MusicRoleResult) -> Unit = {},
+): BydBridge.MusicRoleResult = ioScope.async {
+    runCatching { execute() }.getOrElse {
+        onErrorLog(it)
+        BydBridge.MusicRoleResult(
+            confirmed = false,
+            isSelf = prevState.isSelf,
+            currentPkg = prevState.currentPkg,
+            currentLabel = prevState.currentLabel,
+            message = "操作失败，请稍后重试",
+            logReason = "exception:${it.javaClass.simpleName}",
+        )
+    }.also { res ->
+        if (res.confirmed) persistRole(res.isSelf)
+        onResultLog(res)
+    }
+}.await()
 
 /** 临时测试用，默认关闭 */
 @Composable
 internal fun CarLabSection(store: com.ryan.xyzcar.data.LocalStore = App.instance.local) {
     val ctx = LocalContext.current
+    val appCtx = remember(ctx) { ctx.applicationContext }
     val scope = rememberCoroutineScope()
-    var music by remember { mutableStateOf(store.labMusicRole) }
-    var result by remember { mutableStateOf("") }
-    fun run(toggle: String, on: Any?, block: () -> String) = scope.launch {
-        result = withContext(Dispatchers.IO) {
-            runCatching(block).getOrElse { "出错：${it.javaClass.simpleName}" }.also { DebugLog.kv("lab", "toggle", "name" to toggle, "value" to on, "ui" to it) }
-        }
+    var state by remember { mutableStateOf(CarLabMusicRoleState()) }
+
+    LaunchedEffect(Unit) {
+        val pkg = withContext(Dispatchers.IO) { BydBridge.readSwitch(appCtx, BydBridge.MUSIC_SWITCH) }
+        val label = pkg?.let { withContext(Dispatchers.IO) { BydBridge.resolveAppLabel(appCtx, it) } }
+        state = state.copy(
+            loading = false,
+            currentPkg = pkg,
+            currentLabel = label,
+            isSelf = pkg == appCtx.packageName,
+        )
     }
 
-    LabSwitch("小迪默认音乐", "设为小迪语音默认音乐应用", music) { on ->
-        music = on; store.labMusicRole = on
-        run("music", on) { if (on) BydBridge.takeMusicRole(ctx, store) else BydBridge.restoreMusicRole(ctx, store) }
-    }
-    ResultBox(result)
+    CarLabMusicRoleCard(
+        state = state,
+        onAction = {
+            if (state.loading || state.busy) return@CarLabMusicRoleCard
+            val restoring = state.isSelf
+            val prevState = state
+            state = state.copy(busy = true)
+            scope.launch {
+                val res = executeMusicRoleChange(
+                    prevState = prevState,
+                    ioScope = App.instance.ioScope,
+                    execute = {
+                        if (restoring) BydBridge.restoreMusicRole(appCtx, store)
+                        else BydBridge.takeMusicRole(appCtx, store)
+                    },
+                    persistRole = { store.labMusicRole = it },
+                    onErrorLog = {
+                        DebugLog.kv("lab", "music_role_error", "action" to if (restoring) "restore" else "take", "error" to it.javaClass.simpleName)
+                    },
+                    onResultLog = {
+                        DebugLog.kv(
+                            "lab", "music_role",
+                            "action" to if (restoring) "restore" else "take",
+                            "confirmed" to it.confirmed,
+                            "pkg" to it.currentPkg,
+                            "reason" to it.logReason,
+                        )
+                    },
+                )
+                state = applyMusicRoleResult(state, res)
+            }
+        },
+    )
 }
 
 @Composable
-internal fun LabSwitch(title: String, hint: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun CarLabMusicRoleCard(
+    state: CarLabMusicRoleState,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val x = Xyz
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 84.dp).padding(vertical = 6.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = x.text)
-            Text(hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
-        }
-        Spacer(Modifier.width(16.dp))
-        Switch(
-            checked, onChange,
-            colors = SwitchDefaults.colors(checkedTrackColor = x.accent, checkedThumbColor = Color.White),
-            modifier = Modifier.size(width = 72.dp, height = 48.dp),
-        )
+    val shape = RoundedCornerShape(18.dp)
+    val border by animateColorAsState(if (state.isSelf) x.accent else x.border, tween(250), label = "carLabBorder")
+    val bg by animateColorAsState(if (state.isSelf) x.accentFill.copy(alpha = 0.55f) else x.card, tween(250), label = "carLabBg")
+    val stroke by animateDpAsState(if (state.isSelf) 2.5.dp else 1.dp, tween(250), label = "carLabStroke")
+    val statusText = when {
+        state.loading -> "正在读取当前默认音乐应用…"
+        state.currentLabel != null -> "当前默认音乐：${state.currentLabel}"
+        else -> "未检测到小迪默认音乐设置"
     }
-    Hairline()
+    val actionEnabled = !state.loading && !state.busy
+    val actionLabel = when {
+        state.busy && state.isSelf -> "正在恢复…"
+        state.busy -> "正在设置…"
+        state.isSelf -> "恢复原默认音乐"
+        else -> "设为小迪默认音乐"
+    }
+    val btnBg = if (state.isSelf) x.fill else MaterialTheme.colorScheme.primary
+    val btnFg = if (state.isSelf) x.text else MaterialTheme.colorScheme.onPrimary
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(bg)
+                .border(stroke, border, shape)
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(if (state.isSelf) x.accent else x.border),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "小迪默认音乐",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = x.text,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.isSelf) x.accentText else x.sub,
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = Dims.touch)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(btnBg)
+                    .pressable(enabled = actionEnabled, pressedScale = 0.985f) { onAction() }
+                    .alpha(if (actionEnabled) 1f else 0.55f)
+                    .padding(horizontal = 20.dp),
+            ) {
+                if (state.busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.5.dp,
+                        color = btnFg,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
+                Text(
+                    actionLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = btnFg,
+                    maxLines = 1,
+                )
+            }
+        }
+        ResultBox(state.feedback, isError = state.isError)
+    }
 }
 
 /** 扫码下载由车机临时开只读网页，不经第三方服务器；媒体中心安装包供离线分析音乐源名单 */

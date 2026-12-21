@@ -1,6 +1,5 @@
 package com.ryan.xyzcar.ui.screens
 
-import com.ryan.xyzcar.data.getApplicationInfoCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -17,7 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -50,9 +48,12 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.animation.animateContentSize
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -65,23 +66,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -96,6 +93,7 @@ import com.ryan.xyzcar.data.SIZE_LABELS
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.findActivity
+import com.ryan.xyzcar.ui.components.CarToggleCard
 import com.ryan.xyzcar.ui.components.Hairline
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.card
@@ -699,13 +697,25 @@ private fun PlaybackSettings(vm: AppViewModel) {
     val local = vm.app.local
     var auto by remember { mutableStateOf(local.autoContinue) }
     var fresh by remember { mutableStateOf(local.autoFresh) }
-    Text("播放", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp))
-    LabSwitch("播完自动连播", "听完后自动接着播下一集或未听完的单集", auto) {
-        auto = it; local.autoContinue = it
-        if (!it) com.ryan.xyzcar.player.AutoNext.plan.value = null
-    }
+    Text("播放", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 12.dp))
+    CarToggleCard(
+        title = "播完自动连播",
+        hint = "听完后自动接着播下一集或未听完的单集",
+        checked = auto,
+        onCheckedChange = {
+            auto = it; local.autoContinue = it
+            if (!it) com.ryan.xyzcar.player.AutoNext.plan.value = null
+        },
+    )
     AnimatedVisibility(auto, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column { LabSwitch("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", fresh) { fresh = it; local.autoFresh = it } }
+        Column(Modifier.padding(top = 12.dp)) {
+            CarToggleCard(
+                title = "连播近期新更新",
+                hint = "没有未听完单集时，自动播最近 3 天订阅的新单集",
+                checked = fresh,
+                onCheckedChange = { fresh = it; local.autoFresh = it },
+            )
+        }
     }
 }
 
@@ -812,7 +822,7 @@ private data class DiagItem(val label: String, val value: String, val blurDefaul
 
 /**
  * 车机信息页：只展示对排查播客 App 有意义的信息；
- * 涉及设备与固件标识的行默认柔和模糊，直接点击文字本身切换清晰/模糊，零多余按钮与说明废话。
+ * 涉及设备与固件标识的行默认柔和模糊，提供顶部一键显示/隐藏全部敏感信息按钮，单行 72dp 全行点击也可单独切换。
  */
 @Composable
 fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.data.SIZE_DEFAULT) {
@@ -823,7 +833,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
     val music by androidx.compose.runtime.produceState<String?>(null) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
-                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfoCompat(pkg, 0)).toString() }.getOrDefault(pkg)
+                com.ryan.xyzcar.data.BydBridge.resolveAppLabel(ctx, pkg)
             }
         }
     }
@@ -838,23 +848,33 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
         add(DiagItem("系统版本", android.os.Build.DISPLAY.ifEmpty { "未知" }, blurDefault = true))
         music?.let { add(DiagItem("小迪默认音乐", it, blurDefault = true)) }
     }
+    val sensitiveLabels = rows.filter { it.blurDefault }.map { it.label }.toSet()
     var revealed by remember { mutableStateOf(emptySet<String>()) }
+    val allRevealed = sensitiveLabels.isNotEmpty() && sensitiveLabels.all { it in revealed }
     var toolsExpanded by remember { mutableStateOf(false) }
 
     ScreenHeader("车机信息", onBack)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        if (sensitiveLabels.isNotEmpty()) {
+            DiagnosticsPrivacyToggle(
+                allRevealed = allRevealed,
+                onToggleAll = { revealed = if (allRevealed) emptySet() else sensitiveLabels },
+            )
+            Spacer(Modifier.height(12.dp))
+        }
         rows.forEach { item ->
             val shown = !item.blurDefault || item.label in revealed
-            DiagRow(item.label) {
-                if (item.blurDefault) {
-                    BlurredTextValue(
-                        value = item.value,
-                        revealed = shown,
-                        onToggle = {
-                            revealed = if (item.label in revealed) revealed - item.label else revealed + item.label
-                        },
-                    )
-                } else {
+            if (item.blurDefault) {
+                SensitiveDiagRow(
+                    label = item.label,
+                    value = item.value,
+                    revealed = shown,
+                    onToggle = {
+                        revealed = if (item.label in revealed) revealed - item.label else revealed + item.label
+                    },
+                )
+            } else {
+                DiagRow(item.label) {
                     Text(item.value, style = MaterialTheme.typography.bodyLarge, color = x.text)
                 }
             }
@@ -869,6 +889,44 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
 }
 
 @Composable
+private fun DiagnosticsPrivacyToggle(allRevealed: Boolean, onToggleAll: () -> Unit) {
+    val x = Xyz
+    val shape = RoundedCornerShape(18.dp)
+    val bg by animateColorAsState(if (allRevealed) x.accentFill.copy(alpha = 0.65f) else x.fill, tween(220), label = "privacyBg")
+    val border by animateColorAsState(if (allRevealed) x.accent else x.border, tween(220), label = "privacyBorder")
+    val fg by animateColorAsState(if (allRevealed) x.accentText else x.text, tween(220), label = "privacyFg")
+    val label = if (allRevealed) "隐藏全部敏感信息" else "显示全部敏感信息"
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = Dims.touch)
+            .clip(shape)
+            .background(bg)
+            .border(if (allRevealed) 2.dp else 1.dp, border, shape)
+            .semantics { contentDescription = label }
+            .pressable(pressedScale = 0.985f) { onToggleAll() }
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+    ) {
+        Icon(
+            imageVector = if (allRevealed) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+            contentDescription = null,
+            tint = x.accentText,
+            modifier = Modifier.size(26.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleMedium,
+            color = fg,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun DiagRow(label: String, valueContent: @Composable () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = Xyz.sub, modifier = Modifier.weight(0.32f))
@@ -877,54 +935,81 @@ private fun DiagRow(label: String, valueContent: @Composable () -> Unit) {
     Hairline()
 }
 
-/**
- * 柔和文字模糊：默认对文本自身做高斯模糊遮盖，直接点击文字平滑变清晰，再点恢复模糊。
- * API 31+ 走原生 Modifier.blur；API 24–30 及截图环境用 Paint BlurMaskFilter 呈现一致的柔焦文字效果。
- */
+private const val MASKED_DIAG_VALUE = "••••••••"
+
 @Composable
-private fun BlurredTextValue(value: String, revealed: Boolean, onToggle: () -> Unit) {
-    val x = Xyz
-    val style = MaterialTheme.typography.bodyLarge
-    val blurFrac by animateFloatAsState(if (revealed) 0f else 1f, tween(240), label = "blurFrac")
-    val useNativeBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-        android.os.Build.FINGERPRINT != "robolectric" &&
-        !android.os.Build.DISPLAY.contains("test-keys")
-    Box(
-        contentAlignment = Alignment.CenterStart,
+private fun SensitiveDiagRow(label: String, value: String, revealed: Boolean, onToggle: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .semantics { contentDescription = if (revealed) value else "已模糊，点击显示" }
+            .heightIn(min = Dims.touch)
+            .clip(shape)
             .pressable(pressedScale = 0.99f) { onToggle() }
-            .padding(vertical = 4.dp),
-    ) {
-        if (blurFrac <= 0.01f) {
-            Text(value, style = style, color = x.text)
-        } else if (useNativeBlur) {
-            Text(
-                value,
-                style = style,
-                color = x.text.copy(alpha = 0.72f + 0.28f * (1f - blurFrac)),
-                modifier = Modifier.blur((9.5f * blurFrac).dp, BlurredEdgeTreatment.Unbounded),
-            )
-        } else {
-            val density = androidx.compose.ui.platform.LocalDensity.current
-            val textSizePx = with(density) { style.fontSize.toPx() }
-            val blurPx = with(density) { (8.5f * blurFrac).dp.toPx() }.coerceAtLeast(1f)
-            val colorArgb = x.text.copy(alpha = 0.52f).toArgb()
-            val preview = remember(value) { value.take(28) }
-            Canvas(Modifier.fillMaxWidth().height(with(density) { (textSizePx * 1.45f).toDp() })) {
-                drawIntoCanvas { canvas ->
-                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                        color = colorArgb
-                        textSize = textSizePx
-                        maskFilter = android.graphics.BlurMaskFilter(blurPx, android.graphics.BlurMaskFilter.Blur.NORMAL)
-                    }
-                    val baseline = (size.height - (paint.descent() + paint.ascent())) / 2f
-                    canvas.nativeCanvas.drawText(preview, 0f, baseline, paint)
-                }
+            .clearAndSetSemantics {
+                contentDescription = if (revealed) "$label：$value，点击隐藏" else "$label：已隐藏，点击显示"
             }
+            .padding(vertical = 10.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = Xyz.sub, modifier = Modifier.weight(0.32f))
+        Box(Modifier.weight(0.68f)) {
+            MaskedTextValue(value = value, revealed = revealed)
+        }
+    }
+    Hairline()
+}
+
+/**
+ * 敏感诊断值遮盖：未展开时仅渲染固定占位符（••••••••）并附带锁图标提示，绝不将真实敏感字符串传入 Text/Canvas 或无障碍语义树；
+ * 整行 72dp 点击平滑切换明文，再点恢复遮盖。
+ */
+@Composable
+private fun MaskedTextValue(value: String, revealed: Boolean) {
+    val x = Xyz
+    val style = MaterialTheme.typography.bodyLarge
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier.weight(1f),
+        ) {
+            AnimatedContent(
+                targetState = revealed,
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                label = "sensitiveValue",
+            ) { isRevealed ->
+                Text(
+                    text = if (isRevealed) value else MASKED_DIAG_VALUE,
+                    style = style,
+                    color = if (isRevealed) x.text else x.sub,
+                    maxLines = if (isRevealed) Int.MAX_VALUE else 1,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (revealed) x.accentFill else x.fill)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = if (revealed) Icons.Filled.Visibility else Icons.Filled.Lock,
+                contentDescription = null,
+                tint = if (revealed) x.accentText else x.sub,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (revealed) "已显示" else "点按查看",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (revealed) x.accentText else x.sub,
+                maxLines = 1,
+            )
         }
     }
 }

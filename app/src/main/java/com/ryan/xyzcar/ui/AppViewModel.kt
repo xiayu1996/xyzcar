@@ -51,6 +51,7 @@ enum class NavDir { Forward, Back, TabUp, TabDown }
 fun errorText(e: Throwable): String = when (e) {
     is AuthExpiredException -> e.message.orEmpty()
     is com.ryan.xyzcar.data.api.ApiException -> e.message.orEmpty()
+    is com.ryan.xyzcar.data.api.ResponseFormatException -> e.message.orEmpty().ifEmpty { "返回内容格式异常" }
     is IOException -> "网络不可用，请检查车机网络"
     else -> "出错了：${e.message ?: e.javaClass.simpleName}"
 }
@@ -69,6 +70,17 @@ internal fun evaluateLoginCompletion(err: Throwable?, isLoggedIn: Boolean): Logi
     else -> LoginCompletionResult.RestartQr(
         err?.let(::qrErrorText)?.takeIf { it.isNotBlank() } ?: "登录校验失败，请重新扫码登录",
     )
+}
+
+internal fun transcriptErrorUi(e: Throwable): com.ryan.xyzcar.ui.components.TranscriptUi.None = when (e) {
+    is com.ryan.xyzcar.data.api.ApiException ->
+        com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集暂时没有文字稿", retryable = false)
+    is com.ryan.xyzcar.data.api.ResponseFormatException ->
+        com.ryan.xyzcar.ui.components.TranscriptUi.None(
+            if (e.message?.contains("上限") == true) "文字稿体积过大，暂不支持加载" else "文字稿格式异常，暂不支持加载",
+            retryable = false,
+        )
+    else -> com.ryan.xyzcar.ui.components.TranscriptUi.None(errorText(e), retryable = true)
 }
 
 class LoadHolder<T : Any>(
@@ -422,11 +434,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         if (e is AuthExpiredException) onAuthExpired()
-        val apiErr = e is com.ryan.xyzcar.data.api.ApiException
-        com.ryan.xyzcar.ui.components.TranscriptUi.None(
-            if (apiErr) "这一集暂时没有文字稿" else errorText(e),
-            retryable = !apiErr,
-        )
+        transcriptErrorUi(e)
     }
 
     val stack = mutableStateListOf<Route>(Route.Home(Tab.Subscriptions))

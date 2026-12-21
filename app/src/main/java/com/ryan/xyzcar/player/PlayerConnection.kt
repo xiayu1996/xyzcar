@@ -34,6 +34,7 @@ data class PlayerUi(
     val durationMs: Long = 0,
     val speed: Float = 1f,
     val connected: Boolean = false,
+    val errorMessage: String? = null,
 )
 
 /**
@@ -94,6 +95,9 @@ class PlayerConnection(
             coordinator.syncVersion.collect { refresh() }
         }
         scope.launch {
+            coordinator.playbackError.collect { refresh() }
+        }
+        scope.launch {
             val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
             val c = runCatching { MediaController.Builder(context, token).buildAsync().await() }.getOrNull() ?: return@launch
             controller = c
@@ -118,6 +122,11 @@ class PlayerConnection(
             ep != null && app.local.lastPlayed?.episode?.eid == ep.eid -> app.local.lastPlayed?.positionMs ?: 0L
             else -> 0L
         }
+        val errorMsg = if (c.isPlaying || c.playbackState == Player.STATE_BUFFERING || c.playbackState == Player.STATE_READY) {
+            null
+        } else {
+            coordinator.activePlaybackErrorMessage(ep?.eid)
+        }
         _state.value = PlayerUi(
             episode = ep,
             isPlaying = c.isPlaying,
@@ -128,6 +137,7 @@ class PlayerConnection(
             durationMs = dur,
             speed = c.playbackParameters.speed,
             connected = true,
+            errorMessage = errorMsg,
         )
     }
 
@@ -184,7 +194,9 @@ class PlayerConnection(
 
     fun togglePlay() {
         val c = controller
-        val activePlayback = (c != null && (c.isPlaying || (c.playWhenReady && c.playbackState != Player.STATE_ENDED))) || coordinator.resolving.value
+        val ep = c?.currentMediaItem?.let(episodes::read) ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode
+        val hasActiveError = coordinator.hasActivePlaybackError(ep?.eid)
+        val activePlayback = (c != null && !hasActiveError && (c.isPlaying || (c.playWhenReady && c.playbackState != Player.STATE_ENDED))) || coordinator.resolving.value
         if (activePlayback) {
             coordinator.requestPause()
         } else {
