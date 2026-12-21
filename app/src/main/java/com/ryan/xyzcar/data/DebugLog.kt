@@ -11,6 +11,9 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** 不记 token、手机号、IMEI、蓝牙名等私人信息；万一异常信息里带了，写入前由 [redact] 兜底打码 */
 object DebugLog {
@@ -21,7 +24,10 @@ object DebugLog {
     @Volatile
     private var file: File? = null
 
-    private val fileLock = Any()
+    @Volatile
+    internal var onLogAndFlushStartForTest: (() -> Unit)? = null
+
+    private val fileLock = ReentrantLock()
 
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
@@ -40,6 +46,7 @@ object DebugLog {
     }
 
     internal fun initForTest(logFile: File?) {
+        onLogAndFlushStartForTest = null
         flush()
         file = logFile
     }
@@ -51,11 +58,33 @@ object DebugLog {
         false
     }
 
-    private fun writeEntry(timestampMs: Long, tag: String, msg: String) {
+    internal fun holdFileLockForTest(block: () -> Unit) = fileLock.withLock(block)
+
+    private fun remainingMs(deadlineNs: Long): Long =
+        TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).coerceAtLeast(0L)
+
+    private fun acquireFileLock(timeoutMs: Long): Boolean {
+        if (timeoutMs <= 0L) return fileLock.tryLock()
+        return try {
+            fileLock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun writeEntry(timestampMs: Long, tag: String, msg: String, lockTimeoutMs: Long? = null): Boolean {
         val redacted = redact(msg)
         runCatching { Log.i("XyzDebug", "$tag | $redacted") }
-        val f = file ?: return
-        synchronized(fileLock) {
+        val f = file ?: return true
+        val acquired = if (lockTimeoutMs == null) {
+            fileLock.lock()
+            true
+        } else {
+            acquireFileLock(lockTimeoutMs)
+        }
+        if (!acquired) return false
+        return try {
             runCatching {
                 f.appendText("${fmt.format(Date(timestampMs))} [$tag] $redacted\n")
                 if (f.length() > MAX_BYTES) {
@@ -63,11 +92,25 @@ object DebugLog {
                     f.writeText(text.substring(text.indexOf('\n', text.length / 2) + 1))
                 }
             }
+            true
+        } finally {
+            fileLock.unlock()
         }
     }
 
-    private fun readFileText(): String = synchronized(fileLock) {
-        runCatching { file?.readText() }.getOrNull().orEmpty()
+    private fun readFileText(lockTimeoutMs: Long? = null): String {
+        val acquired = if (lockTimeoutMs == null) {
+            fileLock.lock()
+            true
+        } else {
+            acquireFileLock(lockTimeoutMs)
+        }
+        if (!acquired) return ""
+        return try {
+            runCatching { file?.readText() }.getOrNull().orEmpty()
+        } finally {
+            fileLock.unlock()
+        }
     }
 
     private fun formatKv(event: String, pairs: Array<out Pair<String, Any?>>): String =
@@ -88,26 +131,44 @@ object DebugLog {
     /**
      * Enqueues a critical log entry and waits up to [timeoutMs] for it to flush through the writer.
      * If the queue is saturated or the wait times out before execution starts, falls back to writing
-     * directly under [fileLock] so the entry is never silently dropped.
-     * Returns `true` if flushed through the writer queue within [timeoutMs], `false` if fallback ran.
+     * directly under [fileLock] using a bounded `tryLock` so the entry is written at most once and
+     * callers such as [com.ryan.xyzcar.CrashLog] never block indefinitely on slow disk I/O.
+     * Returns `true` if flushed through the writer queue within [timeoutMs], `false` if fallback ran
+     * or the wait timed out.
      */
     fun logAndFlush(tag: String, msg: String, timeoutMs: Long = 500L): Boolean {
         val timestampMs = System.currentTimeMillis()
+        val boundedTimeoutMs = timeoutMs.coerceAtLeast(0L)
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs)
+        val claimed = AtomicBoolean(false)
         val future = try {
-            writer.submit { writeEntry(timestampMs, tag, msg) }
+            writer.submit {
+                if (claimed.compareAndSet(false, true)) {
+                    onLogAndFlushStartForTest?.invoke()
+                    writeEntry(timestampMs, tag, msg)
+                }
+            }
         } catch (_: RejectedExecutionException) {
-            writeEntry(timestampMs, tag, msg)
+            if (claimed.compareAndSet(false, true)) {
+                writeEntry(timestampMs, tag, msg, lockTimeoutMs = remainingMs(deadlineNs))
+            }
             return false
         }
         return try {
-            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            future.get(boundedTimeoutMs, TimeUnit.MILLISECONDS)
             true
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            if (future.cancel(false)) writeEntry(timestampMs, tag, msg)
+            future.cancel(false)
+            if (claimed.compareAndSet(false, true)) {
+                writeEntry(timestampMs, tag, msg, lockTimeoutMs = 0L)
+            }
             false
         } catch (_: Exception) {
-            if (future.cancel(false)) writeEntry(timestampMs, tag, msg)
+            future.cancel(false)
+            if (claimed.compareAndSet(false, true)) {
+                writeEntry(timestampMs, tag, msg, lockTimeoutMs = remainingMs(deadlineNs))
+            }
             false
         }
     }
@@ -177,22 +238,26 @@ object DebugLog {
     }
 
     fun read(): String {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(READ_TIMEOUT_MS)
         val future = try {
             writer.submit(Callable { readFileText() })
         } catch (_: RejectedExecutionException) {
-            return readFileText()
+            return readFileText(remainingMs(deadlineNs))
         }
         return runCatching {
             future.get(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         }.onFailure {
             if (it is InterruptedException) Thread.currentThread().interrupt()
             future.cancel(false)
-        }.getOrElse { readFileText() }
+        }.getOrElse { err ->
+            val lockBudgetMs = if (err is InterruptedException) 0L else remainingMs(deadlineNs)
+            readFileText(lockBudgetMs)
+        }
     }
 
     internal fun clearForTest() {
         val task = Runnable {
-            synchronized(fileLock) {
+            fileLock.withLock {
                 runCatching { file?.writeText("") }
             }
         }
