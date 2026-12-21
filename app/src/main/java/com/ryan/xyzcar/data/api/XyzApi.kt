@@ -252,8 +252,11 @@ class XyzApi(
             }
             throw ApiException(resp.code, message, retryable = resp.code == 408 || resp.code >= 500)
         }
-        val o = json.parseToJsonElement(text) as JsonObject
-        LoginQr(o.str("id"), o.str("url")).also { if (it.id.isEmpty() || it.url.isEmpty()) throw ApiException(resp.code, "登录二维码格式不对") }
+        val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            ?: throw ApiException(resp.code, "登录二维码格式异常，请稍后重试")
+        LoginQr(o.str("id"), o.str("url")).also {
+            if (it.id.isEmpty() || it.url.isEmpty()) throw ApiException(resp.code, "登录二维码格式异常，请稍后重试")
+        }
     }
 
     /** 扫码状态的诊断信息，只记头和 cookie 的名字，不含 token 值 */

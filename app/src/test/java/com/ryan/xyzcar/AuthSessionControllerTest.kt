@@ -5,10 +5,13 @@ import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.AuthSessionController
 import com.ryan.xyzcar.ui.LoadHolder
+import com.ryan.xyzcar.ui.LoginCompletionResult
 import com.ryan.xyzcar.ui.NetworkMonitor
 import com.ryan.xyzcar.ui.NotificationPermissionGate
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.QrLifecycleState
+import com.ryan.xyzcar.ui.evaluateLoginCompletion
+import com.ryan.xyzcar.ui.qrErrorText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -439,5 +442,131 @@ class AuthSessionControllerTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun cancellationBetweenSaveLoginAndPollReturnStillDeliversOnConfirmed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true)
+            val qr = XyzApi.LoginQr("qr-race", "https://h5.example/race")
+            val createCount = AtomicInteger()
+            val savedTokens = AtomicInteger()
+            val confirmedCount = AtomicInteger()
+            val committedOnIo = CompletableDeferred<Unit>()
+            val pollCancelled = CompletableDeferred<Unit>()
+
+            val controller = AuthSessionController(
+                scope = scope,
+                createQr = {
+                    createCount.incrementAndGet()
+                    qr
+                },
+                pollQr = { _, commit ->
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        val ok = commit {
+                            savedTokens.incrementAndGet()
+                            true
+                        }
+                        assertTrue("Expected commit to succeed", ok)
+                        committedOnIo.complete(Unit)
+                        // Simulate suspension window between saveLogin() on IO and returning CONFIRMED to Main
+                        try {
+                            CompletableDeferred<Unit>().await()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            pollCancelled.complete(Unit)
+                            throw e
+                        }
+                        XyzApi.QrState.CONFIRMED
+                    }
+                },
+                onConfirmed = { confirmedCount.incrementAndGet() },
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            committedOnIo.await()
+
+            // Concurrent ON_STOP (stop()) and refresh() arrive before pollQr() returns
+            controller.stop()
+            pollCancelled.await()
+            controller.refresh()
+
+            awaitUntil { confirmedCount.get() == 1 }
+            assertEquals(1, savedTokens.get())
+            assertEquals(1, confirmedCount.get())
+            assertEquals("refresh() during confirming must not fetch a new QR", 1, createCount.get())
+            assertEquals(1, network.unregisterCount)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun finishLoginNetworkFailureRetriesCompletionWithoutRescanning() = runBlocking {
+        // Pure decision checks
+        assertEquals(LoginCompletionResult.Success, evaluateLoginCompletion(null, isLoggedIn = true))
+        val networkRetry = evaluateLoginCompletion(IOException("offline"), isLoggedIn = true)
+        assertTrue(networkRetry is LoginCompletionResult.RetryCompletion)
+        assertEquals("网络不可用，请检查车机网络", (networkRetry as LoginCompletionResult.RetryCompletion).message)
+        val expiredRestart = evaluateLoginCompletion(AuthExpiredException(), isLoggedIn = false)
+        assertTrue(expiredRestart is LoginCompletionResult.RestartQr)
+        val missingTokensRestart = evaluateLoginCompletion(null, isLoggedIn = false)
+        assertTrue(missingTokensRestart is LoginCompletionResult.RestartQr)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true)
+            val createCount = AtomicInteger()
+            val confirmAttempts = AtomicInteger()
+            val qr = XyzApi.LoginQr("qr-1", "https://h5.example/1")
+            lateinit var controller: AuthSessionController
+
+            controller = AuthSessionController(
+                scope = scope,
+                createQr = {
+                    createCount.incrementAndGet()
+                    qr
+                },
+                pollQr = { _, commit ->
+                    if (commit { true }) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                },
+                onConfirmed = {
+                    when (confirmAttempts.incrementAndGet()) {
+                        1 -> controller.failAndRecover("网络不可用，请检查车机网络", retryCompletion = true)
+                        2 -> controller.failAndRecover("网络不可用，请检查车机网络", retryCompletion = true)
+                        else -> controller.reset()
+                    }
+                },
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            awaitUntil { controller.state.value is QrLifecycleState.Failed && confirmAttempts.get() == 1 }
+            assertEquals(1, createCount.get())
+
+            // Manual refresh retries finishLogin() directly instead of creating a new QR
+            controller.refresh()
+            awaitUntil { controller.state.value is QrLifecycleState.Failed && confirmAttempts.get() == 2 }
+            assertEquals("Retry completion must not create a new QR", 1, createCount.get())
+
+            // Connectivity return also retries finishLogin() directly and succeeds on attempt 3
+            network.emitAvailable()
+            awaitUntil { confirmAttempts.get() == 3 }
+            assertEquals("Network recovery retry must not create a new QR", 1, createCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun qrErrorTextNeverForwardsRawExceptionMessage() {
+        val raw = IllegalStateException("Unexpected JSON token at offset 0: <html>SECRET_SNIPPET</html>")
+        val text = qrErrorText(raw)
+        assertEquals("获取登录二维码失败，请稍后重试", text)
+        assertFalse(text.contains("SECRET_SNIPPET"))
+        assertFalse(text.contains("JSON"))
     }
 }

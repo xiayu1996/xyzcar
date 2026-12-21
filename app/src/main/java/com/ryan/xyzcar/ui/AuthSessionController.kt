@@ -75,6 +75,14 @@ object NotificationPermissionGate {
         sdkInt >= 33 && !alreadyRequested && !alreadyGranted
 }
 
+/** 二维码登录流程专用错误映射：始终返回固定中文提示，不透传原始异常或 JSON 片段 */
+internal fun qrErrorText(e: Throwable): String = when (e) {
+    is com.ryan.xyzcar.data.api.AuthExpiredException -> "登录已过期，请重新扫码登录"
+    is com.ryan.xyzcar.data.api.ApiException -> e.message.orEmpty().ifBlank { "获取登录二维码失败，请稍后重试" }
+    is java.io.IOException -> "网络不可用，请检查车机网络"
+    else -> "获取登录二维码失败，请稍后重试"
+}
+
 /**
  * 集中管理扫码登录的二维码获取、轮询与弱网自动恢复：
  * - 离线创建失败时立即停止转圈并进入 [QrLifecycleState.Failed]，联网后按有界退避最多自动重试 3 次；
@@ -87,7 +95,7 @@ class AuthSessionController(
     private val pollQr: suspend (String, (() -> Boolean) -> Boolean) -> XyzApi.QrState,
     private val onConfirmed: () -> Unit,
     private val networkMonitor: NetworkMonitor,
-    private val errorMapper: (Throwable) -> String = ::errorText,
+    private val errorMapper: (Throwable) -> String = ::qrErrorText,
     private val clock: () -> Long = System::currentTimeMillis,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
     private val pollIntervalMs: Long = POLL_MS,
@@ -100,6 +108,8 @@ class AuthSessionController(
     private val stateLock = Any()
     private var uiStarted = false
     private var pollingActive = false
+    private var confirming = false
+    private var pendingCompletion = false
     private var generation = 0L
     private var workJob: Job? = null
     private var networkHandle: AutoCloseable? = null
@@ -108,21 +118,43 @@ class AuthSessionController(
         val gen = synchronized(stateLock) {
             if (uiStarted) return
             uiStarted = true
+            if (confirming) return
             pollingActive = true
-            ++generation
+            if (pendingCompletion) null else ++generation
         }
         registerNetworkIfNeeded()
-        fetchAndPoll(gen)
+        if (gen != null) fetchAndPoll(gen)
     }
 
     fun refresh() {
-        val gen = synchronized(stateLock) {
+        val retryCompletion: Boolean
+        val gen: Long?
+        synchronized(stateLock) {
+            if (confirming) return
             uiStarted = true
-            pollingActive = true
-            ++generation
+            if (pendingCompletion) {
+                pendingCompletion = false
+                confirming = true
+                pollingActive = false
+                ++generation
+                retryCompletion = true
+                gen = null
+            } else {
+                pollingActive = true
+                retryCompletion = false
+                gen = ++generation
+            }
         }
-        registerNetworkIfNeeded()
-        fetchAndPoll(gen)
+        if (retryCompletion) {
+            workJob?.cancel()
+            workJob = null
+            unregisterNetwork()
+            _state.value = QrLifecycleState.Loading
+            scope.launch { onConfirmed() }
+        } else {
+            registerNetworkIfNeeded()
+            fetchAndPoll(gen!!)
+        }
     }
 
     fun stop() {
@@ -136,9 +168,25 @@ class AuthSessionController(
         unregisterNetwork()
     }
 
+    /** 离开登录流程（登录成功、取消添加账号、演示模式、ViewModel 清理）时彻底重置状态 */
+    fun reset() {
+        synchronized(stateLock) {
+            uiStarted = false
+            pollingActive = false
+            confirming = false
+            pendingCompletion = false
+            ++generation
+        }
+        workJob?.cancel()
+        workJob = null
+        unregisterNetwork()
+    }
+
     /** 登录确认后的收尾校验失败时恢复到可重试失败态，避免界面卡在「登录成功，正在进入…」 */
-    fun failAndRecover(message: String) {
+    fun failAndRecover(message: String, retryCompletion: Boolean = false) {
         val shouldListenNetwork = synchronized(stateLock) {
+            confirming = false
+            pendingCompletion = retryCompletion
             pollingActive = uiStarted
             ++generation
             uiStarted
@@ -156,28 +204,67 @@ class AuthSessionController(
         pollingActive && generation == gen
     }
 
-    private fun tryCommit(gen: Long, block: () -> Boolean): Boolean = synchronized(stateLock) {
-        if (!pollingActive || generation != gen) return false
-        block()
+    private fun tryCommit(qr: XyzApi.LoginQr, gen: Long, block: () -> Boolean): Boolean {
+        val handleToClose: AutoCloseable?
+        val committed = synchronized(stateLock) {
+            if (!pollingActive || generation != gen) return false
+            if (!block()) return false
+            pollingActive = false
+            confirming = true
+            pendingCompletion = false
+            ++generation
+            handleToClose = networkHandle
+            networkHandle = null
+            true
+        }
+        if (!committed) return false
+        _state.value = QrLifecycleState.Ready(qr = qr, state = XyzApi.QrState.CONFIRMED, pollError = null)
+        handleToClose?.let { runCatching { it.close() } }
+        scope.launch { onConfirmed() }
+        return true
     }
 
     private fun registerNetworkIfNeeded() {
-        if (networkHandle != null) return
-        networkHandle = networkMonitor.register { onNetworkAvailable() }
+        synchronized(stateLock) {
+            if (networkHandle != null) return
+            networkHandle = networkMonitor.register { onNetworkAvailable() }
+        }
     }
 
     private fun unregisterNetwork() {
-        networkHandle?.let { runCatching { it.close() } }
-        networkHandle = null
+        val handle = synchronized(stateLock) {
+            networkHandle.also { networkHandle = null }
+        }
+        handle?.let { runCatching { it.close() } }
     }
 
     private fun onNetworkAvailable() {
         scope.launch {
-            val gen = synchronized(stateLock) {
-                if (!pollingActive || _state.value !is QrLifecycleState.Failed) return@launch
-                ++generation
+            val retryCompletion: Boolean
+            val gen: Long?
+            synchronized(stateLock) {
+                if (!pollingActive || confirming || _state.value !is QrLifecycleState.Failed) return@launch
+                if (pendingCompletion) {
+                    pendingCompletion = false
+                    confirming = true
+                    pollingActive = false
+                    ++generation
+                    retryCompletion = true
+                    gen = null
+                } else {
+                    retryCompletion = false
+                    gen = ++generation
+                }
             }
-            startAutoRetry(gen)
+            if (retryCompletion) {
+                workJob?.cancel()
+                workJob = null
+                unregisterNetwork()
+                _state.value = QrLifecycleState.Loading
+                onConfirmed()
+            } else {
+                startAutoRetry(gen!!)
+            }
         }
     }
 
@@ -255,7 +342,7 @@ class AuthSessionController(
             delayFn(pollIntervalMs)
             if (!isGenerationActive(gen)) return
             val next = try {
-                pollQr(qr.id) { block -> tryCommit(gen, block) }
+                pollQr(qr.id) { block -> tryCommit(qr, gen, block) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -267,21 +354,8 @@ class AuthSessionController(
             if (!isGenerationActive(gen)) return
             current = next
             if (next == XyzApi.QrState.CONFIRMED) {
-                val shouldNotify = synchronized(stateLock) {
-                    if (!pollingActive || generation != gen) {
-                        false
-                    } else {
-                        pollingActive = false
-                        ++generation
-                        true
-                    }
-                }
-                if (shouldNotify) {
-                    _state.value = QrLifecycleState.Ready(qr = qr, state = next, pollError = null)
-                    workJob = null
-                    unregisterNetwork()
-                    onConfirmed()
-                }
+                // 兜底：若调用方未通过 commit 回调提交，仍原子触发一次确认收尾
+                tryCommit(qr, gen) { true }
                 return
             }
             _state.value = QrLifecycleState.Ready(qr = qr, state = next, pollError = null)

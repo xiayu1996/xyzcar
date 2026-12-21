@@ -45,6 +45,7 @@ class AuthFlowTest {
         MockResponse().setHeader("x-jike-access-token", "new-access").setHeader("x-jike-refresh-token", "new-refresh").setBody("{}")
     }
     private var qrResponses = ArrayDeque<MockResponse>()
+    private var qrCreateResponses = ArrayDeque<MockResponse>()
 
     private val recordedBodies = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -63,7 +64,8 @@ class AuthFlowTest {
                         Thread.sleep(100) // 让并发请求真的撞在一起
                         refreshResponse()
                     }
-                    "/v1/auth/qrcode/create" -> MockResponse().setBody("""{"id":"q1","url":"https://h5.example/oauth?qrcode_id=q1"}""")
+                    "/v1/auth/qrcode/create" -> qrCreateResponses.removeFirstOrNull()
+                        ?: MockResponse().setBody("""{"id":"q1","url":"https://h5.example/oauth?qrcode_id=q1"}""")
                     "/v1/auth/qrcode/login" -> qrResponses.removeFirstOrNull() ?: MockResponse().setBody("""{"status":"WAITTING"}""")
                     "/v1/playback-progress/update" -> MockResponse().setBody("{}")
                     "/v1/episode-played/create" -> MockResponse().setBody("""{"data":{}}""")
@@ -162,6 +164,22 @@ class AuthFlowTest {
         assertEquals(XyzApi.QrState.CONFIRMED, a.pollLoginQr(qr.id))
         assertEquals("qr-access", t.accessToken)
         assertEquals("qr-refresh", t.refreshToken)
+    }
+
+    @Test fun createLoginQrMalformedPayloadUsesFixedChineseMessage() = runBlocking {
+        val t = MemTokens().apply { clear() }
+        qrCreateResponses.addAll(listOf(
+            MockResponse().setBody("<html><body>SECRET_GATEWAY_HTML</body></html>"),
+            MockResponse().setBody("""["SECRET_ARRAY_SNIPPET"]"""),
+            MockResponse().setBody("""{"id":"","url":""}"""),
+        ))
+        val a = api(t)
+        repeat(3) {
+            val err = runCatching { a.createLoginQr() }.exceptionOrNull() as ApiException
+            assertEquals("登录二维码格式异常，请稍后重试", err.message)
+            assertTrue(!err.message.orEmpty().contains("SECRET_GATEWAY_HTML"))
+            assertTrue(!err.message.orEmpty().contains("SECRET_ARRAY_SNIPPET"))
+        }
     }
 
     @Test fun qrExpiredOnlyOnCode21() = runBlocking {

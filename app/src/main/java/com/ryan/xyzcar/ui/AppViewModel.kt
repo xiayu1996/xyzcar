@@ -55,6 +55,22 @@ fun errorText(e: Throwable): String = when (e) {
     else -> "出错了：${e.message ?: e.javaClass.simpleName}"
 }
 
+internal sealed interface LoginCompletionResult {
+    data object Success : LoginCompletionResult
+    data class RetryCompletion(val message: String) : LoginCompletionResult
+    data class RestartQr(val message: String) : LoginCompletionResult
+}
+
+internal fun evaluateLoginCompletion(err: Throwable?, isLoggedIn: Boolean): LoginCompletionResult = when {
+    err == null && isLoggedIn -> LoginCompletionResult.Success
+    err != null && isLoggedIn -> LoginCompletionResult.RetryCompletion(
+        qrErrorText(err).ifBlank { "获取账号信息失败，请点击重试" },
+    )
+    else -> LoginCompletionResult.RestartQr(
+        err?.let(::qrErrorText)?.takeIf { it.isNotBlank() } ?: "登录校验失败，请重新扫码登录",
+    )
+}
+
 class LoadHolder<T : Any>(
     private val scope: CoroutineScope,
     private val onAuthExpired: () -> Unit,
@@ -544,7 +560,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val from = addingFrom ?: return
         loginCompletionJob?.cancel()
         loginCompletionJob = null
-        authController.stop()
+        authController.reset()
         addingFrom = null
         changeAccount(from)
     }
@@ -563,16 +579,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (err != null) {
                 DebugLog.kv("auth", "profile_after_login_failed", "error" to err.javaClass.simpleName)
             }
-            if (repo.isLoggedIn) {
-                authController.stop()
-                app.local.authExpiryNotice = null
-                authExpiryNotice = null
-                addingFrom = null
-                enterAccount()
-            } else {
-                val message = err?.let(::errorText)?.takeIf { it.isNotBlank() }
-                    ?: "登录校验失败，请重新扫码登录"
-                authController.failAndRecover(message)
+            when (val result = evaluateLoginCompletion(err, repo.isLoggedIn)) {
+                LoginCompletionResult.Success -> {
+                    authController.reset()
+                    app.local.authExpiryNotice = null
+                    authExpiryNotice = null
+                    addingFrom = null
+                    enterAccount()
+                }
+                is LoginCompletionResult.RetryCompletion -> {
+                    authController.failAndRecover(result.message, retryCompletion = true)
+                }
+                is LoginCompletionResult.RestartQr -> {
+                    authController.failAndRecover(result.message, retryCompletion = false)
+                }
             }
         }
     }
@@ -580,7 +600,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun enableDemo() {
         loginCompletionJob?.cancel()
         loginCompletionJob = null
-        authController.stop()
+        authController.reset()
         app.local.authExpiryNotice = null
         authExpiryNotice = null
         // debug 包有真实内容快照时优先用快照，否则用合成数据
@@ -629,7 +649,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        authController.stop()
+        authController.reset()
         player.release()
     }
 }
