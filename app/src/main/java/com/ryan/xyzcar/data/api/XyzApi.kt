@@ -561,7 +561,13 @@ class XyzApi(
         val url = exec(Call("POST", "/v1/episode-transcript/get", body)).obj("data").str("transcriptUrl")
         if (url.isEmpty()) return emptyList()
         return withContext(Dispatchers.IO) {
-            mediaHttp.newCall(Request.Builder().url(url).header("User-Agent", userAgent).build()).execute().use { r ->
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                // 显式指定 identity，禁用 OkHttp 透明解压，保留 Content-Length 并确保压缩体积上限在解压前生效
+                .header("Accept-Encoding", "identity")
+                .build()
+            mediaHttp.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) throw ApiException(r.code, "文字稿下载失败（HTTP ${r.code}）")
                 val respBody = r.body ?: return@use emptyList()
                 val contentLength = respBody.contentLength()
