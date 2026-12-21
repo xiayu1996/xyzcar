@@ -8,7 +8,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import com.ryan.xyzcar.ui.components.BigButton
 import androidx.compose.foundation.layout.Arrangement
@@ -43,8 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -183,12 +180,7 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
                 }
             }
             val qrCanvas: @Composable () -> Unit = {
-                Canvas(Modifier.size(qrSize)) {
-                    val cell = minOf(size.width, size.height) / matrix.width
-                    for (yy in 0 until matrix.height) for (xx in 0 until matrix.width) {
-                        if (matrix[xx, yy]) drawRect(Color.Black, Offset(xx * cell, yy * cell), Size(cell + 0.5f, cell + 0.5f))
-                    }
-                }
+                QrMatrixCanvas(matrix, Modifier.size(qrSize))
             }
             if (sideBySide) {
                 Row(

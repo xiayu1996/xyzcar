@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -201,6 +202,38 @@ fun SearchScreen(vm: AppViewModel) {
     }
 }
 
+private fun LazyListScope.searchPodcastSection(
+    podcasts: List<Podcast>,
+    words: List<String>,
+    onMore: () -> Unit,
+    onOpenPodcast: (String) -> Unit,
+) {
+    item { SectionTitle("相关节目", "更多") { onMore() } }
+    items(podcasts, key = { "p-${it.pid}" }) { p ->
+        PodcastRow(p, words) { onOpenPodcast(p.pid) }
+    }
+}
+
+private fun LazyListScope.searchEpisodeSection(
+    episodes: List<Episode>,
+    playingEid: String?,
+    words: List<String>,
+    actions: EpisodeActions,
+    onMore: () -> Unit,
+) {
+    item { SectionTitle("单集", "更多") { onMore() } }
+    items(episodes, key = { "e-${it.eid}" }) { ep ->
+        EpisodeRow(
+            ep,
+            onOpen = { actions.open(ep) },
+            onPlay = { actions.play(ep) },
+            onEnqueue = { actions.enqueue(ep) },
+            playing = playingEid == ep.eid,
+            highlightWords = words,
+        )
+    }
+}
+
 @Composable
 private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResult) {
     val playingEid by vm.player.playingEid.collectAsState()
@@ -215,35 +248,22 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                 SearchTab.All -> {
                     if (result.podcasts.isEmpty() && result.episodes.isEmpty()) { EmptyBox("没有找到「${st.submitted}」相关内容"); return@AnimatedContent }
                     BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val epList: @Composable (Modifier) -> Unit = { m ->
-                            LazyColumn(m, contentPadding = PaddingValues(bottom = 24.dp)) {
-                                item { SectionTitle("单集", "更多") { st.tab = SearchTab.Episodes } }
-                                items(result.episodes, key = { "e-${it.eid}" }) { ep ->
-                                    EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                                        playing = playingEid == ep.eid, highlightWords = words)
-                                }
-                            }
-                        }
                         if (maxWidth >= Dims.wide && result.podcasts.isNotEmpty()) {
                             val gap = if (maxWidth < 1120.dp) 20.dp else 32.dp
                             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
                                 LazyColumn(Modifier.weight(0.38f)) {
-                                    item { SectionTitle("相关节目", "更多") { st.tab = SearchTab.Podcasts } }
-                                    items(result.podcasts, key = { "p-${it.pid}" }) { p -> PodcastRow(p, words) { vm.push(Route.PodcastDetail(p.pid)) } }
+                                    searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
-                                epList(Modifier.weight(0.62f))
+                                LazyColumn(Modifier.weight(0.62f), contentPadding = PaddingValues(bottom = 24.dp)) {
+                                    searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                }
                             }
                         } else {
                             LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                                 if (result.podcasts.isNotEmpty()) {
-                                    item { SectionTitle("相关节目", "更多") { st.tab = SearchTab.Podcasts } }
-                                    items(result.podcasts, key = { "p-${it.pid}" }) { p -> PodcastRow(p, words) { vm.push(Route.PodcastDetail(p.pid)) } }
+                                    searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
-                                item { SectionTitle("单集", "更多") { st.tab = SearchTab.Episodes } }
-                                items(result.episodes, key = { "e-${it.eid}" }) { ep ->
-                                    EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                                        playing = playingEid == ep.eid, highlightWords = words)
-                                }
+                                searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
                             }
                         }
                     }
