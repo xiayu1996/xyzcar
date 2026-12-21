@@ -260,17 +260,20 @@ class XyzApi(
             .post(body.toString().toByteArray().toRequestBody(JSON_TYPE))
             .build()
 
-    private fun failure(resp: Response, text: String, what: String): ApiException {
-        val toast = runCatching { json.parseToJsonElement(text).str("toast") }.getOrDefault("")
-        return ApiException(resp.code, toast.ifEmpty { "$what（HTTP ${resp.code}）" })
-    }
-
     suspend fun createLoginQr(): LoginQr = withContext(Dispatchers.IO) {
-        http.newCall(webPost("/v1/auth/qrcode/create", buildJsonObject { put("clientId", WEB_CLIENT_ID) })).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw failure(resp, text, "获取登录二维码失败")
-            val o = json.parseToJsonElement(text) as JsonObject
-            LoginQr(o.str("id"), o.str("url")).also { if (it.id.isEmpty() || it.url.isEmpty()) throw ApiException(resp.code, "登录二维码格式不对") }
+        val resp = http.awaitExecuteAndRead(webPost("/v1/auth/qrcode/create", buildJsonObject { put("clientId", WEB_CLIENT_ID) }))
+        val text = resp.body
+        if (!resp.successful) {
+            val message = when {
+                resp.code == 408 || resp.code == 429 || resp.code >= 500 -> "服务暂时不可用，请稍后重试"
+                else -> "获取登录二维码失败，请稍后重试"
+            }
+            throw ApiException(resp.code, message, retryable = resp.code == 408 || resp.code >= 500)
+        }
+        val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            ?: throw ApiException(resp.code, "登录二维码格式异常，请稍后重试")
+        LoginQr(o.str("id"), o.str("url")).also {
+            if (it.id.isEmpty() || it.url.isEmpty()) throw ApiException(resp.code, "登录二维码格式异常，请稍后重试")
         }
     }
 
@@ -278,44 +281,91 @@ class XyzApi(
     @Volatile var lastQrDiag: String = ""
         private set
 
+    internal object QrPollErrorMapper {
+        private val KNOWN_STATUSES = setOf("WAITTING", "WAITING", "SCANNED", "CONFIRMED", "USED")
+
+        private fun allowlistedStatus(status: String): String =
+            if (status in KNOWN_STATUSES) status else "unknown"
+
+        fun missingToken(httpCode: Int, status: String): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv(
+                "auth",
+                "qr_poll_error",
+                "reason" to "missing_token",
+                "http" to httpCode,
+                "status" to allowlistedStatus(status),
+            )
+            return ApiException(httpCode, "手机已确认登录，但未收到登录凭证，请刷新二维码重试")
+        }
+
+        fun unknownStatus(httpCode: Int): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv(
+                "auth",
+                "qr_poll_error",
+                "reason" to "unknown_status",
+                "http" to httpCode,
+                "status" to "unknown",
+            )
+            return ApiException(httpCode, "扫码状态异常，请刷新二维码重试")
+        }
+
+        fun httpFailure(httpCode: Int): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv(
+                "auth",
+                "qr_poll_error",
+                "reason" to "http_error",
+                "http" to httpCode,
+            )
+            val message = when {
+                httpCode == 408 || httpCode == 429 || httpCode >= 500 -> "服务暂时不可用，请稍后重试"
+                else -> "查询扫码状态失败，请刷新二维码重试"
+            }
+            return ApiException(httpCode, message, retryable = httpCode == 408 || httpCode >= 500)
+        }
+    }
+
     /** 官方网页把 CONFIRMED 和 USED 都当登录成功，token 随这次响应返回；只有 401 + code 21 或 400「无效二维码」算失效 */
-    suspend fun pollLoginQr(id: String): QrState = withContext(Dispatchers.IO) {
-        http.newCall(webPost("/v1/auth/qrcode/login", buildJsonObject { put("id", id) })).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-            val status = o.str("status")
-            val code = o?.get("code")?.toString().orEmpty()
-            lastQrDiag = buildString {
-                append("HTTP ${resp.code}")
-                if (status.isNotEmpty()) append(" status=$status")
-                if (code.isNotEmpty()) append(" code=$code")
-                o.str("toast").takeIf { it.isNotEmpty() }?.let { append(" toast=$it") }
-                o.str("message").takeIf { it.isNotEmpty() }?.let { append(" message=$it") }
-                val tokenHeaders = resp.headers.names().filter { it.startsWith("x-jike", ignoreCase = true) }
-                if (tokenHeaders.isNotEmpty()) append(" headers=$tokenHeaders")
-                val cookieNames = resp.headers("Set-Cookie").map { it.substringBefore('=').trim() }
-                if (cookieNames.isNotEmpty()) append(" cookies=$cookieNames")
-                o?.keys?.filter { it != "status" && it != "code" && it != "toast" && it != "message" }?.takeIf { it.isNotEmpty() }
-                    ?.let { append(" bodyKeys=$it") }
-            }
-            if ((resp.code == 401 && code == "21") || (resp.code == 400 && o.str("toast") == "无效二维码")) return@use QrState.EXPIRED
-            if (!resp.isSuccessful) throw failure(resp, text, "查询扫码状态失败")
-            when (status) {
-                "WAITTING", "WAITING" -> QrState.WAITING // 服务端拼写就是 WAITTING
-                "SCANNED" -> QrState.SCANNED
-                "CONFIRMED", "USED" -> {
-                    val (access, refresh) = tokensFrom(resp, o)
-                    if (access.isNotEmpty() && refresh.isNotEmpty()) {
-                        // 登录页已取消、回到了原账号：不覆盖它
-                        if (tokens.saveLogin(access, refresh)) QrState.CONFIRMED else QrState.EXPIRED
-                    } else if (tokens.isLoggedIn) {
-                        QrState.CONFIRMED
-                    } else {
-                        throw ApiException(resp.code, "手机已确认，但响应里没有登录凭证（$lastQrDiag）")
-                    }
+    suspend fun pollLoginQr(
+        id: String,
+        commitLogin: ((() -> Boolean) -> Boolean) = { block -> block() },
+    ): QrState = withContext(Dispatchers.IO) {
+        val resp = http.awaitExecuteAndRead(webPost("/v1/auth/qrcode/login", buildJsonObject { put("id", id) }))
+        val text = resp.body
+        val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        val status = o.str("status")
+        val code = o?.get("code")?.toString().orEmpty()
+        val toast = o.str("toast")
+        lastQrDiag = buildString {
+            append("HTTP ${resp.code}")
+            if (status.isNotEmpty()) append(" status=$status")
+            if (code.isNotEmpty()) append(" code=$code")
+            toast.takeIf { it.isNotEmpty() }?.let { append(" toast=$it") }
+            o.str("message").takeIf { it.isNotEmpty() }?.let { append(" message=$it") }
+            val tokenHeaders = resp.headers.names().filter { it.startsWith("x-jike", ignoreCase = true) }
+            if (tokenHeaders.isNotEmpty()) append(" headers=$tokenHeaders")
+            val cookieNames = resp.headers.values("Set-Cookie").map { it.substringBefore('=').trim() }
+            if (cookieNames.isNotEmpty()) append(" cookies=$cookieNames")
+            o?.keys?.filter { it != "status" && it != "code" && it != "toast" && it != "message" }?.takeIf { it.isNotEmpty() }
+                ?.let { append(" bodyKeys=$it") }
+        }
+        if ((resp.code == 401 && code == "21") || (resp.code == 400 && toast == "无效二维码")) return@withContext QrState.EXPIRED
+        if (!resp.successful) throw QrPollErrorMapper.httpFailure(resp.code)
+        when (status) {
+            "WAITTING", "WAITING" -> QrState.WAITING // 服务端拼写就是 WAITTING
+            "SCANNED" -> QrState.SCANNED
+            "CONFIRMED", "USED" -> {
+                val (access, refresh) = tokensFrom(resp.headers, o)
+                if (access.isNotEmpty() && refresh.isNotEmpty()) {
+                    // 原子校验当前登录会话代数，避免已取消/已刷新的旧二维码在 IO 线程晚到并覆盖当前账号
+                    val committed = commitLogin { tokens.saveLogin(access, refresh) }
+                    if (committed) QrState.CONFIRMED else QrState.EXPIRED
+                } else if (tokens.isLoggedIn) {
+                    if (commitLogin { true }) QrState.CONFIRMED else QrState.EXPIRED
+                } else {
+                    throw QrPollErrorMapper.missingToken(resp.code, status)
                 }
-                else -> throw ApiException(resp.code, "未知的扫码状态（$lastQrDiag）")
             }
+            else -> throw QrPollErrorMapper.unknownStatus(resp.code)
         }
     }
 
@@ -327,8 +377,6 @@ class XyzApi(
             .ifEmpty { o.str(name) }.ifEmpty { o.obj("data").str(name) }.ifEmpty { cookies[name].orEmpty() }
         return find("x-jike-access-token") to find("x-jike-refresh-token")
     }
-
-    private fun tokensFrom(resp: Response, o: JsonObject?): Pair<String, String> = tokensFrom(resp.headers, o)
 
     /**
      * 只在 401 时刷新，不定时、不提前。同一账号两次刷新至少隔 [MIN_REFRESH_INTERVAL_MS]，
