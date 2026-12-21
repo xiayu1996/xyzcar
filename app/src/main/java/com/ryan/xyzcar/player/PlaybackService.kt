@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
-import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -64,6 +63,27 @@ internal class EpisodeReader {
         val episode = runCatching { episodeJson.decodeFromString(Episode.serializer(), raw) }.getOrNull()
         last = raw to episode
         return episode
+    }
+}
+
+/** 进程内按 mediaId/eid 映射完整 Episode，避免把含音频直链的完整 JSON 写入跨进程可见的 MediaItem extras */
+internal class EpisodeRegistry(private val maxEntries: Int = 64) {
+    private val map = object : LinkedHashMap<String, Episode>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Episode>?) = size > maxEntries
+    }
+
+    fun put(ep: Episode) {
+        if (ep.eid.isEmpty()) return
+        synchronized(map) { map[ep.eid] = ep }
+    }
+
+    fun get(mediaId: String?): Episode? {
+        if (mediaId.isNullOrEmpty()) return null
+        return synchronized(map) { map[mediaId] }
+    }
+
+    fun clear() {
+        synchronized(map) { map.clear() }
     }
 }
 
@@ -372,8 +392,18 @@ class PlaybackService : MediaLibraryService() {
                 coordinator.requestPause()
             },
             onExternalSeek = { pendingUserSeek = true },
-            onExternalSetMediaItems = { pendingExternalSelection.consumeSetMediaItems() },
-            onExternalPrepare = { pendingExternalSelection.consumePrepare() },
+            onExternalSetMediaItems = {
+                pendingExternalSelection.consumeSetMediaItems(
+                    controllerKey = session?.controllerForCurrentRequest?.let(::controllerKey),
+                    accountEpoch = mediaLibrary.currentAccountEpoch,
+                )
+            },
+            onExternalPrepare = {
+                pendingExternalSelection.consumePrepare(
+                    controllerKey = session?.controllerForCurrentRequest?.let(::controllerKey),
+                    accountEpoch = mediaLibrary.currentAccountEpoch,
+                )
+            },
             allowExternalPrepare = {
                 coordinator.activeSession?.authority != WriteAuthority.Unverified || exo.playWhenReady
             },
@@ -448,6 +478,7 @@ class PlaybackService : MediaLibraryService() {
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
         coordinator.onAccountChanging()
         engineAdapter.clearInternal()
+        episodeRegistry.clear()
         if (pendingItem != null) {
             kotlinx.coroutines.withTimeoutOrNull(5_000) {
                 app.repo.uploadVerifiedProgress(pendingItem, account) { account == app.tokens.activeId }
@@ -465,6 +496,7 @@ class PlaybackService : MediaLibraryService() {
     /** 退出最后一个账号或切到未登录态：保持未挂载并无条件通知订阅方刷新为空树 */
     fun notifyAccountLoggedOut() {
         pendingExternalSelection.clear()
+        episodeRegistry.clear()
         mediaLibrary.finishAccountChange(mounted = false)
         notifyBrowseTreeChanged()
     }
@@ -554,6 +586,7 @@ class PlaybackService : MediaLibraryService() {
         App.instance.local.removePlaybackDataListener(playbackDataListener)
         App.instance.repo.removeRecentHistoryListener(recentHistoryListener)
         pendingExternalSelection.clear()
+        episodeRegistry.clear()
         val toCancel = synchronized(pendingFutures) { pendingFutures.toList().also { pendingFutures.clear() } }
         toCancel.forEach { it.cancel(false) }
         flushOnExit()
@@ -694,7 +727,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val next = mediaItem?.let(episodes::read)
+            val next = mediaItem?.let(::resolveEpisodeFromItem)
             val prevSession = trackedSession
             val prev = trackedEpisode
             val prevPos = trackedPositionMs
@@ -840,7 +873,10 @@ class PlaybackService : MediaLibraryService() {
         return true
     }
 
-    private fun currentEpisode(): Episode? = exo.currentMediaItem?.let(episodes::read)
+    private fun resolveEpisodeFromItem(item: MediaItem): Episode? =
+        resolveEpisode(item) ?: episodes.read(item)
+
+    private fun currentEpisode(): Episode? = exo.currentMediaItem?.let(::resolveEpisodeFromItem)
 
     private fun saveAndReport(force: Boolean) {
         if (!::exo.isInitialized) return
@@ -886,10 +922,7 @@ class PlaybackService : MediaLibraryService() {
                     "trusted" to controller.isTrusted,
                     "libraryAllowed" to libraryAllowed,
                 )
-                val playerCommands = base.availablePlayerCommands.buildUpon()
-                    .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
-                    .apply { if (!libraryAllowed) remove(Player.COMMAND_SET_MEDIA_ITEM) }
-                    .build()
+                val playerCommands = CarLibraryAccessPolicy.filterPlayerCommands(base.availablePlayerCommands, libraryAllowed)
                 val sessionCommands = if (libraryAllowed) {
                     base.availableSessionCommands
                 } else {
@@ -977,6 +1010,7 @@ class PlaybackService : MediaLibraryService() {
             val key = runCatching {
                 androidx.core.content.IntentCompat.getParcelableExtra(intent, android.content.Intent.EXTRA_KEY_EVENT, android.view.KeyEvent::class.java)
             }.getOrNull()
+            pendingExternalSelection.onMediaButtonEvent()
             DebugLog.kv("media", "media_button", "from" to controllerInfo.packageName, "key" to key?.keyCode, "action" to key?.action)
             return super.onMediaButtonEvent(session, controllerInfo, intent)
         }
@@ -998,7 +1032,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 return Futures.immediateFuture(resolved.toMutableList())
             }
-            return Futures.immediateFuture(mediaItems.map { item -> episodes.read(item)?.let { buildMediaItem(it) } ?: item }.toMutableList())
+            return Futures.immediateFuture(mediaItems.map { item -> resolveEpisodeFromItem(item)?.let { buildMediaItem(it) } ?: item }.toMutableList())
         }
 
         override fun onSetMediaItems(
@@ -1040,6 +1074,10 @@ class PlaybackService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            if (!isLibraryClientAllowed(controller)) {
+                return Futures.immediateFailedFuture(SecurityException("untrusted controller"))
+            }
+            pendingExternalSelection.clear()
             DebugLog.kv("media", "playback_resumption", "from" to controller.packageName)
             val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             val job = scope.launch {
@@ -1069,8 +1107,13 @@ class PlaybackService : MediaLibraryService() {
         const val FIRST_REPORT_DELAY_MS = 3_000L
         const val VOICE_BOOST_GAIN_MB = 600
 
+        internal val episodeRegistry = EpisodeRegistry()
+
+        internal fun resolveEpisode(item: MediaItem?): Episode? =
+            item?.mediaId?.takeIf { it.isNotEmpty() }?.let(episodeRegistry::get)
+
         fun buildMediaItem(ep: Episode): MediaItem {
-            val extras = Bundle().apply { putString(KEY_EPISODE, episodeJson.encodeToString(Episode.serializer(), ep)) }
+            episodeRegistry.put(ep)
             val meta = MediaMetadata.Builder()
                 .setTitle(ep.title)
                 .setArtist(ep.podcastTitle)
@@ -1079,13 +1122,11 @@ class PlaybackService : MediaLibraryService() {
                 .setIsPlayable(true)
                 .setIsBrowsable(false)
                 .setMediaType(MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE)
-                .setExtras(extras)
                 .build()
             return MediaItem.Builder()
                 .setMediaId(ep.eid)
                 .setUri(ep.audioUrl)
                 .setMediaMetadata(meta)
-                .setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build())
                 .build()
         }
     }

@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import com.ryan.xyzcar.data.AccountStore
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.KeyValue
@@ -11,11 +12,21 @@ import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.PlaybackSync
 import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.player.CarLibraryAccessPolicy
 import com.ryan.xyzcar.player.CarMediaLibrary
 import com.ryan.xyzcar.player.PendingExternalSelection
+import com.ryan.xyzcar.player.PlaybackService
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -280,41 +291,196 @@ class CarMediaLibraryTest {
     @Test
     fun pendingExternalSelectionDefersPlayAndNeverSwallowsSteeringWheelPlay() {
         var now = 1_000L
-        val pending = PendingExternalSelection(clockElapsedMs = { now }, windowMs = 2_000L)
+        val pending = PendingExternalSelection(clockElapsedMs = { now })
+        val byd = "com.byd.mediacenter:1000"
+        val bt = "com.android.bluetooth:1002"
 
         // Unarmed: never absorbs setMediaItems / prepare / play
-        assertFalse(pending.consumeSetMediaItems())
-        assertFalse(pending.consumePrepare())
-        assertNull(pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 1L))
+        assertFalse(pending.consumeSetMediaItems(byd, accountEpoch = 1L))
+        assertFalse(pending.consumePrepare(byd, accountEpoch = 1L))
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
 
-        // Case 1: playFromMediaId from BYD media center
-        pending.arm(controllerKey = "com.byd.mediacenter:1000", mediaId = "ep-1", accountEpoch = 1L)
-        assertTrue(pending.consumeSetMediaItems())
-        assertFalse(pending.consumeSetMediaItems()) // one-shot
-        assertTrue(pending.consumePrepare())
-        assertFalse(pending.consumePrepare()) // one-shot
+        // Case 1: playFromMediaId from BYD media center (immediate handoff)
+        pending.arm(controllerKey = byd, mediaId = "ep-1", accountEpoch = 1L)
+        // Foreign controller / null controller must NOT consume setMediaItems or prepare
+        assertFalse(pending.consumeSetMediaItems(bt, accountEpoch = 1L))
+        assertFalse(pending.consumeSetMediaItems(null, accountEpoch = 1L))
+        assertFalse(pending.consumePrepare(bt, accountEpoch = 1L))
+        assertFalse(pending.consumePrepare(null, accountEpoch = 1L))
+        // Matching controller consumes setMediaItems and prepare one-shot
+        assertTrue(pending.consumeSetMediaItems(byd, accountEpoch = 1L))
+        assertFalse(pending.consumeSetMediaItems(byd, accountEpoch = 1L)) // one-shot
+        assertTrue(pending.consumePrepare(byd, accountEpoch = 1L))
+        assertFalse(pending.consumePrepare(byd, accountEpoch = 1L)) // one-shot
         // Matching controller & epoch within timeout returns mediaId to dispatch to coordinator
-        assertEquals("ep-1", pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 1L))
+        assertEquals("ep-1", pending.consumeForPlay(byd, accountEpoch = 1L))
         // Already consumed: subsequent play returns null -> normal coordinator.onExternalPlayCommand()
-        assertNull(pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 1L))
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
 
         // Case 2: prepareFromMediaId followed by independent steering wheel PLAY from another controller
-        pending.arm(controllerKey = "com.byd.mediacenter:1000", mediaId = "ep-2", accountEpoch = 1L)
-        assertTrue(pending.consumeSetMediaItems())
-        assertTrue(pending.consumePrepare())
+        pending.arm(controllerKey = byd, mediaId = "ep-2", accountEpoch = 1L)
+        assertTrue(pending.consumeSetMediaItems(byd, accountEpoch = 1L))
+        assertTrue(pending.consumePrepare(byd, accountEpoch = 1L))
         // Steering wheel / Bluetooth PLAY arrives -> returns null (so caller runs normal resume, NOT swallowed!)
-        assertNull(pending.consumeForPlay("com.android.bluetooth:1002", accountEpoch = 1L))
+        assertNull(pending.consumeForPlay(bt, accountEpoch = 1L))
         // Pending entry was cleared by the unrelated PLAY
-        assertNull(pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 1L))
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
 
-        // Case 3: accountEpoch changed -> invalidated
-        pending.arm(controllerKey = "com.byd.mediacenter:1000", mediaId = "ep-3", accountEpoch = 1L)
-        assertNull(pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 2L))
+        // Case 3: Same-origin (same packageName:uid) prepareFromMediaId followed by steering-wheel media button PLAY
+        pending.arm(controllerKey = byd, mediaId = "ep-same-origin-btn", accountEpoch = 1L)
+        assertTrue(pending.consumeSetMediaItems(byd, accountEpoch = 1L))
+        assertTrue(pending.consumePrepare(byd, accountEpoch = 1L))
+        now += 50L
+        pending.onMediaButtonEvent()
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
 
-        // Case 4: timeout expired -> invalidated
-        pending.arm(controllerKey = "com.byd.mediacenter:1000", mediaId = "ep-4", accountEpoch = 2L)
-        now += 2_500L
-        assertNull(pending.consumeForPlay("com.byd.mediacenter:1000", accountEpoch = 2L))
+        // Case 4: Same-origin (same packageName:uid) prepareFromMediaId followed by independent PLAY 500ms later
+        pending.arm(controllerKey = byd, mediaId = "ep-same-origin-delayed", accountEpoch = 1L)
+        assertTrue(pending.consumeSetMediaItems(byd, accountEpoch = 1L))
+        assertTrue(pending.consumePrepare(byd, accountEpoch = 1L))
+        now += 500L // exceeds DEFAULT_WINDOW_MS (300ms)
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
+
+        // Case 5: consumePrepare rejects expired entry and clears it
+        pending.arm(controllerKey = byd, mediaId = "ep-exp-prepare", accountEpoch = 1L)
+        now += PendingExternalSelection.DEFAULT_WINDOW_MS + 1L
+        assertFalse(pending.consumePrepare(byd, accountEpoch = 1L))
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
+
+        // Case 6: consumePrepare rejects mismatched accountEpoch and clears it
+        pending.arm(controllerKey = byd, mediaId = "ep-epoch-prepare", accountEpoch = 1L)
+        assertFalse(pending.consumePrepare(byd, accountEpoch = 2L))
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 1L))
+
+        // Case 7: accountEpoch changed -> consumeForPlay invalidated
+        pending.arm(controllerKey = byd, mediaId = "ep-3", accountEpoch = 1L)
+        assertNull(pending.consumeForPlay(byd, accountEpoch = 2L))
+    }
+
+    @Test
+    fun buildMediaItemRedactsExtrasAndUntrustedControllersLoseMetadataCommands() {
+        PlaybackService.episodeRegistry.clear()
+        val ep = episode("ep-secret", title = "Secret Episode").copy(
+            shownotes = "internal shownotes",
+        )
+        val item = PlaybackService.buildMediaItem(ep)
+        assertEquals("ep-secret", item.mediaId)
+        assertEquals("Secret Episode", item.mediaMetadata.title?.toString())
+        assertEquals("Podcast ep-secret", item.mediaMetadata.artist?.toString())
+        // Cross-process visible MediaItem must NOT carry full Episode JSON or audioUrl in extras
+        assertNull(item.mediaMetadata.extras)
+        assertNull(item.requestMetadata.extras)
+        // Same-process PlaybackService / PlayerConnection resolves full Episode via in-memory registry
+        val resolved = PlaybackService.resolveEpisode(item)
+        assertEquals(ep, resolved)
+        assertEquals("https://secret.example.com/ep-secret.m4a", resolved?.audioUrl)
+
+        // Updating metadata for same eid replaces the registry entry
+        val updated = ep.copy(title = "Updated Title")
+        val updatedItem = PlaybackService.buildMediaItem(updated)
+        assertEquals("Updated Title", PlaybackService.resolveEpisode(updatedItem)?.title)
+
+        // Clearing registry (on account switch/logout/destroy) removes cached episodes
+        PlaybackService.episodeRegistry.clear()
+        assertNull(PlaybackService.resolveEpisode(updatedItem))
+
+        // Untrusted controllers must have current media item / timeline / metadata read commands stripped
+        val allBase = Player.Commands.Builder().addAllCommands().build()
+        val untrusted = CarLibraryAccessPolicy.filterPlayerCommands(allBase, libraryAllowed = false)
+        assertFalse(untrusted.contains(Player.COMMAND_CHANGE_MEDIA_ITEMS))
+        assertFalse(untrusted.contains(Player.COMMAND_SET_MEDIA_ITEM))
+        assertFalse(untrusted.contains(Player.COMMAND_GET_CURRENT_MEDIA_ITEM))
+        assertFalse(untrusted.contains(Player.COMMAND_GET_TIMELINE))
+        assertFalse(untrusted.contains(Player.COMMAND_GET_METADATA))
+        assertFalse(untrusted.contains(Player.COMMAND_GET_TRACKS))
+        assertFalse(untrusted.contains(Player.COMMAND_GET_TEXT))
+
+        val trusted = CarLibraryAccessPolicy.filterPlayerCommands(allBase, libraryAllowed = true)
+        assertFalse(trusted.contains(Player.COMMAND_CHANGE_MEDIA_ITEMS))
+        assertTrue(trusted.contains(Player.COMMAND_SET_MEDIA_ITEM))
+        assertTrue(trusted.contains(Player.COMMAND_GET_CURRENT_MEDIA_ITEM))
+        assertTrue(trusted.contains(Player.COMMAND_GET_TIMELINE))
+        assertTrue(trusted.contains(Player.COMMAND_GET_METADATA))
+    }
+
+    @Test
+    fun delayedHistoryResponseAcrossAccountSwitchNeverPollutesTargetMemoryOrDiskCache() = runBlocking {
+        val prefs = InMemorySharedPreferences()
+        val accounts = inMemoryAccountStore().apply {
+            save("tok-a", "ref-a")
+        }
+        val acctA = accounts.activeId!!
+        accounts.activate(null)
+        accounts.save("tok-b", "ref-b")
+        val acctB = accounts.activeId!!
+        assertTrue(acctA != acctB)
+        accounts.activate(acctA)
+
+        val local = LocalStore(prefs, prefs) { accounts.activeId }
+        val inFlight = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val historyPayload = """
+            {
+              "data": [
+                {
+                  "episode": {
+                    "eid": "ep-from-acct-a",
+                    "pid": "pid-a",
+                    "title": "Account A Episode",
+                    "duration": 1800,
+                    "podcast": { "pid": "pid-a", "title": "Podcast A" }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path?.contains("/v1/episode-played/list-history") == true) {
+                    inFlight.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(200).setBody(historyPayload)
+                }
+                return MockResponse().setResponseCode(200).setBody("""{"data":[]}""")
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = baseUrl, webBase = baseUrl), local, accounts)
+
+            // Start listeningNow() under Account A and hold its history HTTP response in flight
+            val deferred = async(Dispatchers.IO) {
+                runCatching { repo.listeningNow(force = true) }
+            }
+            assertTrue("Account A history request should reach server", inFlight.await(3, TimeUnit.SECONDS))
+
+            // Switch to Account B while Account A's response is still in flight
+            repo.switchAccount(acctB)
+            assertEquals(acctB, accounts.activeId)
+
+            // Release Account A's delayed HTTP response
+            release.countDown()
+            val result = deferred.await()
+            assertTrue("Delayed response should fail with AccountSwitchedException", result.exceptionOrNull() is AccountSwitchedException)
+
+            // Account B's in-memory snapshot must remain empty
+            assertTrue(repo.cachedRecentHistory().isEmpty())
+
+            // Re-read from disk via a fresh Repository instance to prove Account B's disk cache was NOT polluted
+            val freshRepo = Repository(XyzApi(accounts, base = baseUrl, webBase = baseUrl), local, accounts)
+            assertTrue(freshRepo.cachedRecentHistory().isEmpty())
+
+            // Explicit-account disk write does not cross-contaminate even when active account differs
+            local.putCacheForAccount(acctA, "test_explicit", "value-a")
+            assertEquals("value-a", local.getCacheForAccount(acctA, "test_explicit")?.first)
+            assertNull(local.getCacheForAccount(acctB, "test_explicit"))
+        } finally {
+            release.countDown()
+            server.shutdown()
+        }
     }
 
     @Test

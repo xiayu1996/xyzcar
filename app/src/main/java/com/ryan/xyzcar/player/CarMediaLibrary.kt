@@ -1,9 +1,12 @@
 package com.ryan.xyzcar.player
 
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.PlaybackSync
@@ -11,7 +14,7 @@ import com.ryan.xyzcar.data.PlaybackSync
 /**
  * 车机媒体库访问控制策略：
  * - 放行同应用进程、系统可信控制器（isTrusted）以及经系统应用标记校验的比亚迪车机媒体白名单
- * - 拒绝未受信任的第三方应用浏览私人媒体库或点播单集
+ * - 拒绝未受信任的第三方应用浏览私人媒体库、点播单集或读取当前播放项/时间线/元数据
  */
 internal object CarLibraryAccessPolicy {
     val BYD_ALLOWED_PACKAGES = setOf(
@@ -19,6 +22,29 @@ internal object CarLibraryAccessPolicy {
         "com.byd.localmusic",
         "com.byd.autovoice",
     )
+
+    /** 未受信任外部控制器需要剥离的播放器命令（含点播与当前媒体项/时间线/元数据读取权限） */
+    val UNTRUSTED_REMOVED_PLAYER_COMMANDS = intArrayOf(
+        Player.COMMAND_SET_MEDIA_ITEM,
+        Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+        Player.COMMAND_GET_TIMELINE,
+        Player.COMMAND_GET_METADATA,
+        Player.COMMAND_GET_TRACKS,
+        Player.COMMAND_GET_TEXT,
+    )
+
+    @OptIn(UnstableApi::class)
+    fun filterPlayerCommands(base: Player.Commands, libraryAllowed: Boolean): Player.Commands =
+        base.buildUpon()
+            .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+            .apply {
+                if (!libraryAllowed) {
+                    for (cmd in UNTRUSTED_REMOVED_PLAYER_COMMANDS) {
+                        remove(cmd)
+                    }
+                }
+            }
+            .build()
 
     fun isAllowed(
         packageName: String,
@@ -296,16 +322,39 @@ internal class PendingExternalSelection(
         pendingPrepare = true
     }
 
-    fun consumeSetMediaItems(): Boolean {
+    fun consumeSetMediaItems(controllerKey: String?, accountEpoch: Long): Boolean {
         if (!pendingSetMediaItems) return false
+        val current = pending ?: run {
+            clear()
+            return false
+        }
+        if (clockElapsedMs() > current.expiresAtElapsedMs || current.accountEpoch != accountEpoch) {
+            clear()
+            return false
+        }
+        if (controllerKey == null || current.controllerKey != controllerKey) return false
         pendingSetMediaItems = false
         return true
     }
 
-    fun consumePrepare(): Boolean {
+    fun consumePrepare(controllerKey: String?, accountEpoch: Long): Boolean {
         if (!pendingPrepare) return false
+        val current = pending ?: run {
+            clear()
+            return false
+        }
+        if (clockElapsedMs() > current.expiresAtElapsedMs || current.accountEpoch != accountEpoch) {
+            clear()
+            return false
+        }
+        if (controllerKey == null || current.controllerKey != controllerKey) return false
         pendingPrepare = false
         return true
+    }
+
+    /** 收到硬件/方向盘媒体按键事件时立即清空预加载待播目标，防止同来源独立 PLAY 误消费 */
+    fun onMediaButtonEvent() {
+        clear()
     }
 
     /**
@@ -329,6 +378,7 @@ internal class PendingExternalSelection(
     }
 
     companion object {
-        const val DEFAULT_WINDOW_MS = 2_000L
+        /** onSetMediaItems 返回 immediateFuture 后 Media3 在同一主线程消息内紧接着派发 setMediaItems/prepare/play */
+        const val DEFAULT_WINDOW_MS = 300L
     }
 }

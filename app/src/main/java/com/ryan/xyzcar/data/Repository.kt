@@ -54,9 +54,26 @@ class Repository(
     /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
     private val lastHistoryEid = ConcurrentHashMap<String, String>()
     private val recentHistoryLock = Any()
+    private var recentHistoryEpoch: Long = 1L
     private var recentHistoryAccount: String? = null
     private var recentHistoryItems: List<Episode>? = null
     private val recentHistoryListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    private fun currentAccountSnapshot(): Pair<String?, Long> = synchronized(recentHistoryLock) {
+        tokens.activeId to recentHistoryEpoch
+    }
+
+    private fun currentAccountEpoch(): Long = synchronized(recentHistoryLock) {
+        recentHistoryEpoch
+    }
+
+    private fun bumpRecentHistoryEpochLocked() {
+        synchronized(recentHistoryLock) {
+            recentHistoryEpoch++
+            recentHistoryAccount = null
+            recentHistoryItems = null
+        }
+    }
 
     fun addRecentHistoryListener(listener: () -> Unit) {
         recentHistoryListeners.addIfAbsent(listener)
@@ -70,15 +87,17 @@ class Repository(
     fun cachedRecentHistory(): List<Episode> {
         if (demo) return DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3)
         if (!tokens.isLoggedIn) return emptyList()
-        val account = tokens.activeId ?: return emptyList()
-        return synchronized(recentHistoryLock) { cachedRecentHistoryLocked(account) }
+        return synchronized(recentHistoryLock) {
+            val account = tokens.activeId ?: return@synchronized emptyList()
+            cachedRecentHistoryLocked(account)
+        }
     }
 
     private fun cachedRecentHistoryLocked(account: String): List<Episode> {
         if (recentHistoryAccount == account && recentHistoryItems != null) {
             return recentHistoryItems!!
         }
-        val disk = local.getCache(HISTORY_SNAPSHOT_CACHE_KEY)?.first?.let { raw ->
+        val disk = local.getCacheForAccount(account, HISTORY_SNAPSHOT_CACHE_KEY)?.first?.let { raw ->
             runCatching { json.decodeFromString(ListSerializer(Episode.serializer()), raw) }.getOrNull()
         }.orEmpty()
         recentHistoryAccount = account
@@ -98,15 +117,15 @@ class Repository(
         return true
     }
 
-    private fun updateRecentHistorySnapshot(account: String?, items: List<Episode>) {
-        if (demo || account == null || account != tokens.activeId) return
+    private fun updateRecentHistorySnapshot(account: String?, expectedEpoch: Long, items: List<Episode>) {
+        if (demo || account == null) return
         val lite = items.distinctBy { it.eid }.take(RECENT_HISTORY_SNAPSHOT_CAP).map { it.lite() }
         val changed = synchronized(recentHistoryLock) {
-            if (tokens.activeId != account) return@synchronized false
+            if (recentHistoryEpoch != expectedEpoch || tokens.activeId != account) return@synchronized false
             val prev = if (recentHistoryAccount == account) recentHistoryItems else null
             recentHistoryAccount = account
             recentHistoryItems = lite
-            local.putCache(HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), lite))
+            local.putCacheForAccount(account, HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), lite))
             !sameHistorySummary(prev, lite)
         }
         if (changed) {
@@ -116,7 +135,7 @@ class Repository(
 
     /** 本端开始播放新单集时即时顶置到本地收听历史快照并通知媒体库 */
     fun recordRecentHistoryEpisode(ep: Episode, account: String? = tokens.activeId) {
-        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId) return
+        if (demo || ep.eid.isEmpty() || account == null) return
         val changed = synchronized(recentHistoryLock) {
             if (tokens.activeId != account) return@synchronized false
             val current = cachedRecentHistoryLocked(account)
@@ -132,7 +151,7 @@ class Repository(
             recentHistoryAccount = account
             recentHistoryItems = updated
             if (diff) {
-                local.putCache(HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), updated))
+                local.putCacheForAccount(account, HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), updated))
             }
             diff
         }
@@ -288,6 +307,7 @@ class Repository(
                 accountSlots.remove(prev)?.job?.cancel()
             }
             tokens.activate(id)
+            bumpRecentHistoryEpochLocked()
         }
         val outgoing2 = stateLock.withLock {
             val p = prev
@@ -301,6 +321,7 @@ class Repository(
         api.withAuthLock {
             accountSlots.remove(id)?.job?.cancel()
             tokens.remove(id)
+            bumpRecentHistoryEpochLocked()
         }
         val removed2 = stateLock.withLock {
             lastHistoryEid.remove(id)
@@ -328,6 +349,7 @@ class Repository(
             val merged = tokens.mergeDuplicate(id)
             if (prev != null && prev != merged) accountSlots.remove(prev)?.job?.cancel()
             if (id != merged) accountSlots.remove(id)?.job?.cancel()
+            bumpRecentHistoryEpochLocked()
         }
         val outgoing2 = stateLock.withLock {
             buildList {
@@ -349,6 +371,7 @@ class Repository(
                 accountSlots.remove(prev)?.job?.cancel()
             }
             tokens.clear()
+            bumpRecentHistoryEpochLocked()
         }
         val removed2 = stateLock.withLock {
             lastHistoryEid.clear()
@@ -520,18 +543,19 @@ class Repository(
         account: String? = tokens.activeId,
     ): RemoteSyncSnapshot {
         if (demo) return RemoteSyncSnapshot(null, emptySet(), emptyMap())
-        if (account == null || account != tokens.activeId) throw AccountSwitchedException()
+        val (activeAccount, accountEpoch) = currentAccountSnapshot()
+        if (account == null || account != activeAccount) throw AccountSwitchedException()
         val pendingEids = local.pendingProgress.map { it.eid }
         val (history, fastCurResult) = coroutineScope {
             val histJob = async {
-                withSyncRetry(guard = { tokens.activeId == account }) {
+                withSyncRetry(guard = { tokens.activeId == account && currentAccountEpoch() == accountEpoch }) {
                     api.history(null, fast = true, expectedAccount = account).items
                 }
             }
             val curJob = async {
                 if (currentEid.isNullOrEmpty()) Pair(emptySet<String>(), emptyMap<String, Pair<Int, String>>())
                 else try {
-                    val m = withSyncRetry(guard = { tokens.activeId == account }) {
+                    val m = withSyncRetry(guard = { tokens.activeId == account && currentAccountEpoch() == accountEpoch }) {
                         api.progressWithTime(listOf(currentEid), fast = true, expectedAccount = account)
                     }
                     setOf(currentEid) to m
@@ -542,15 +566,15 @@ class Repository(
             }
             histJob.await() to curJob.await()
         }
-        if (tokens.activeId != account) throw AccountSwitchedException()
+        if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
         val (fastQueried, fastCurMap) = fastCurResult
         val allEids = (history.map { it.eid } + pendingEids + listOfNotNull(currentEid)).distinct()
         val missingEids = allEids.filter { it !in fastQueried }
         val batchMap = fetchRemoteProgressChunked(missingEids, account)
-        if (tokens.activeId != account) throw AccountSwitchedException()
+        if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
         val progMap = fastCurMap + batchMap
         publishProgress(progMap.mapValues { it.value.first }, history)
-        updateRecentHistorySnapshot(account, history)
+        updateRecentHistorySnapshot(account, accountEpoch, history)
         val latest = PlaybackSync.pickLatest(history, progMap)
         return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
     }
@@ -558,18 +582,22 @@ class Repository(
     /** 全端「正在听」列表：所有端已开始且未听完的单集（不限于已订阅），按最近收听时间倒序 */
     suspend fun listeningNow(force: Boolean = false): List<Episode> {
         if (demo) return DemoData.episodes.filter { it.progressSec > 0 && it.isTodo() }
+        val (account, accountEpoch) = currentAccountSnapshot()
         return cached("listening", force) {
             val collected = mutableListOf<Episode>()
             var key: JsonElement? = null
             var result: List<Episode> = emptyList()
             // 最多拉 2 页历史，尽量凑够未听完的「正在听」列表，同时控制请求数
             for (pageIdx in 0 until 2) {
-                val page = api.history(key)
-                if (pageIdx == 0) updateRecentHistorySnapshot(tokens.activeId, page.items)
+                if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
+                val page = api.history(key, expectedAccount = account)
+                if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
+                if (pageIdx == 0) updateRecentHistorySnapshot(account, accountEpoch, page.items)
                 collected += page.items
                 val prog = fetchProgressChunksParallel(collected.map { it.eid }.distinct()) { chunk ->
-                    api.progressWithTime(chunk)
+                    api.progressWithTime(chunk, expectedAccount = account)
                 }
+                if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
                 publishProgress(prog.mapValues { it.value.first }, collected)
                 result = PlaybackSync.filterListening(collected, prog)
                 key = page.loadMoreKey
@@ -842,14 +870,16 @@ class Repository(
 
     suspend fun history(key: JsonElement?, force: Boolean = true): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
-        val account = tokens.activeId
+        val (account, accountEpoch) = currentAccountSnapshot()
         val page = if (key == null) {
-            cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, p.items) }) { api.history(null) }
+            cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
+                api.history(null, expectedAccount = account)
+            }
         } else {
-            api.history(key)
+            api.history(key, expectedAccount = account)
         }
-        if (tokens.activeId != account) throw AccountSwitchedException()
-        if (key == null) updateRecentHistorySnapshot(account, page.items)
+        if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
+        if (key == null) updateRecentHistorySnapshot(account, accountEpoch, page.items)
         return Page(withProgress(page.items, account), page.loadMoreKey)
     }
 
@@ -861,13 +891,17 @@ class Repository(
         force: Boolean = true,
     ): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
-        val account = tokens.activeId
+        val (account, accountEpoch) = currentAccountSnapshot()
         return fetchPagesAndHydrateProgress(key, maxPages, maxItems) { pageKey ->
             if (pageKey == null) {
-                cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, p.items) }) { api.history(null) }
-                    .also { updateRecentHistorySnapshot(account, it.items) }
+                cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, accountEpoch, p.items) }) {
+                    api.history(null, expectedAccount = account)
+                }.also {
+                    if (tokens.activeId != account || currentAccountEpoch() != accountEpoch) throw AccountSwitchedException()
+                    updateRecentHistorySnapshot(account, accountEpoch, it.items)
+                }
             } else {
-                api.history(pageKey)
+                api.history(pageKey, expectedAccount = account)
             }
         }
     }

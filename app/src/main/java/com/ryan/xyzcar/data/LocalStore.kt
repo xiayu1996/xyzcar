@@ -57,6 +57,8 @@ interface RepoLocalStore {
     fun dropAccount(id: String)
     fun putCache(key: String, value: String)
     fun getCache(key: String): Pair<String, Long>?
+    fun putCacheForAccount(accountId: String, key: String, value: String) = putCache(key, value)
+    fun getCacheForAccount(accountId: String, key: String): Pair<String, Long>? = getCache(key)
 }
 
 /**
@@ -349,6 +351,17 @@ class LocalStore internal constructor(
     override fun getCache(key: String): Pair<String, Long>? {
         val v = prefs.getString(scoped("cache_$key"), null) ?: return null
         return v to prefs.getLong(scoped("cache_ts_$key"), 0)
+    }
+
+    override fun putCacheForAccount(accountId: String, key: String, value: String) =
+        prefs.edit()
+            .putString(scoped("cache_$key", accountId), value)
+            .putLong(scoped("cache_ts_$key", accountId), System.currentTimeMillis())
+            .apply()
+
+    override fun getCacheForAccount(accountId: String, key: String): Pair<String, Long>? {
+        val v = prefs.getString(scoped("cache_$key", accountId), null) ?: return null
+        return v to prefs.getLong(scoped("cache_ts_$key", accountId), 0)
     }
 
     private companion object {
