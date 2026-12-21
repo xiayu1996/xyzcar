@@ -35,6 +35,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -222,6 +224,7 @@ private fun LazyListScope.searchPodcastSection(
 private fun LazyListScope.searchEpisodeSection(
     episodes: List<Episode>,
     playingEid: String?,
+    queuedEids: Set<String>,
     words: List<String>,
     actions: EpisodeActions,
     onMore: () -> Unit,
@@ -236,6 +239,8 @@ private fun LazyListScope.searchEpisodeSection(
             onEnqueue = { actions.enqueue(ep) },
             playing = playingEid == ep.eid,
             highlightWords = words,
+            queued = ep.eid in queuedEids,
+            onPlayNext = { actions.playNext(ep) },
         )
     }
 }
@@ -244,6 +249,7 @@ private fun LazyListScope.searchEpisodeSection(
 private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResult) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
+    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
     val words = result.highlight.ifEmpty { listOf(st.submitted) }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
@@ -262,7 +268,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 }
                                 LazyColumn(Modifier.weight(0.62f), contentPadding = PaddingValues(bottom = 24.dp)) {
                                     if (result.episodes.isNotEmpty()) {
-                                        searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                        searchEpisodeSection(result.episodes, playingEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
                                     }
                                 }
                             }
@@ -272,7 +278,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                     searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
                                 if (result.episodes.isNotEmpty()) {
-                                    searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                    searchEpisodeSection(result.episodes, playingEid, queuedEids, words, actions) { st.tab = SearchTab.Episodes }
                                 }
                             }
                         }
@@ -294,8 +300,16 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                     LaunchedEffect(st.submitted) { h.ensureLoaded() }
                     PagedBody(h, "没有找到相关单集") {
                         items(h.items, key = { it.eid }) { ep ->
-                            EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                                playing = playingEid == ep.eid, highlightWords = words)
+                            EpisodeRow(
+                                ep,
+                                onOpen = { actions.open(ep) },
+                                onPlay = { actions.play(ep) },
+                                onEnqueue = { actions.enqueue(ep) },
+                                playing = playingEid == ep.eid,
+                                highlightWords = words,
+                                queued = ep.eid in queuedEids,
+                                onPlayNext = { actions.playNext(ep) },
+                            )
                         }
                     }
                 }
@@ -362,6 +376,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
+    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
     ScreenHeader("收听历史", onBack) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
@@ -399,8 +414,16 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         } else {
             PagedBody(h, "还没有收听记录") {
                 items(shown, key = { it.eid }) { ep ->
-                    EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                        playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+                    EpisodeRow(
+                        ep,
+                        onOpen = { actions.open(ep) },
+                        onPlay = { actions.play(ep) },
+                        onEnqueue = { actions.enqueue(ep) },
+                        playing = playingEid == ep.eid,
+                        queued = ep.eid in queuedEids,
+                        onPlayNext = { actions.playNext(ep) },
+                        modifier = Modifier.animateItem(),
+                    )
                 }
             }
         }
@@ -413,38 +436,65 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     fun changed() = vm.bumpQueue()
 
     ScreenHeader("播放列表", onBack) {
-        if (q.isNotEmpty()) BigButton("清空", secondary = true) { vm.repo.clearQueue(); changed() }
+        if (q.isNotEmpty()) BigButton("清空", secondary = true) { vm.clearQueueWithUndo() }
     }
-    if (q.isEmpty()) {
-        EmptyBox("暂无待播单集")
-        return
-    }
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
-        itemsIndexed(q, key = { _, ep -> ep.eid }) { i, ep ->
-            Box(Modifier.animateItem()) {
-                QueueRow(
-                    ep, first = i == 0,
-                    onOpen = { vm.push(Route.EpisodeDetail(ep)) },
-                    onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); changed() } },
-                    onTop = { vm.repo.moveInQueue(ep.eid, -i); changed() },
-                    onRemove = { vm.repo.removeFromQueue(ep.eid); changed() },
-                )
+    Swap(if (q.isEmpty()) 0 else 1, Modifier.fillMaxSize()) { phase ->
+        if (phase == 0) {
+            EmptyBox("暂无待播单集")
+        } else {
+            LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
+                itemsIndexed(q, key = { _, ep -> ep.eid }) { i, ep ->
+                    Box(Modifier.animateItem()) {
+                        QueueRow(
+                            ep = ep,
+                            first = i == 0,
+                            onOpen = { vm.push(Route.EpisodeDetail(ep)) },
+                            onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); changed() } },
+                            onTop = { vm.repo.moveInQueue(ep.eid, -i); changed() },
+                            onRemove = { vm.repo.removeFromQueue(ep.eid); changed() },
+                            last = i == q.lastIndex,
+                            onMoveUp = { vm.repo.moveInQueue(ep.eid, -1); changed() },
+                            onMoveDown = { vm.repo.moveInQueue(ep.eid, 1); changed() },
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-/** 车里逐格挪太费事，排序只留「移到最前」；第一项不显示按钮但占位，两列对齐 */
+/** 支持逐格上/下移、移到最前与移除；首尾越界按钮隐藏并占位对齐，窄屏自动折行 */
 @Composable
 internal fun QueueRow(
-    ep: Episode, first: Boolean,
-    onOpen: () -> Unit, onPlay: () -> Unit, onTop: () -> Unit, onRemove: () -> Unit,
+    ep: Episode,
+    first: Boolean,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit,
+    onTop: () -> Unit,
+    onRemove: () -> Unit,
+    last: Boolean = false,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val stacked = maxWidth < QUEUE_ROW_INLINE_MIN
         val x = Xyz
         val tools: @Composable () -> Unit = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onMoveUp != null) {
+                    Box(Modifier.size(Dims.touch)) {
+                        androidx.compose.animation.AnimatedVisibility(!first, enter = fadeIn(), exit = fadeOut()) {
+                            RoundIconButton(Icons.Filled.KeyboardArrowUp, "上移", size = 56.dp, tint = x.sub, onClick = onMoveUp)
+                        }
+                    }
+                }
+                if (onMoveDown != null) {
+                    Box(Modifier.size(Dims.touch)) {
+                        androidx.compose.animation.AnimatedVisibility(!last, enter = fadeIn(), exit = fadeOut()) {
+                            RoundIconButton(Icons.Filled.KeyboardArrowDown, "下移", size = 56.dp, tint = x.sub, onClick = onMoveDown)
+                        }
+                    }
+                }
                 Box(Modifier.size(Dims.touch)) {
                     androidx.compose.animation.AnimatedVisibility(!first, enter = fadeIn(), exit = fadeOut()) {
                         RoundIconButton(Icons.Filled.VerticalAlignTop, "移到最前", size = 56.dp, tint = x.sub, onClick = onTop)
@@ -467,5 +517,5 @@ internal fun QueueRow(
     }
 }
 
-/** 封面 96 + 标题至少 260 + 播放键 72 + 2 个按钮 152 */
-private val QUEUE_ROW_INLINE_MIN = 640.dp
+/** 封面 96 + 标题至少 260 + 播放键 72 + 4 个按钮 312 */
+private val QUEUE_ROW_INLINE_MIN = 800.dp

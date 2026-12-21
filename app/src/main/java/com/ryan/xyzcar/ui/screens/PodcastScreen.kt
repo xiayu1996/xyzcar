@@ -71,6 +71,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val playingEid by vm.player.playingEid.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val actions = EpisodeActions(vm)
+    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
 
     Accented(info.data?.color) { Column {
     ScreenHeader(info.data?.title ?: "节目", onBack)
@@ -96,6 +97,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
             EpisodeRow(
                 e, onOpen = { actions.open(e) }, onPlay = { actions.play(e) },
                 onEnqueue = { actions.enqueue(e) }, showPodcast = false, playing = playingEid == e.eid,
+                queued = e.eid in queuedEids, onPlayNext = { actions.playNext(e) },
             )
         }
         if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }

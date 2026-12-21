@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -304,6 +305,7 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     }
 
     val actions = EpisodeActions(vm)
+    val queuedEids = remember(vm.queueVersion) { vm.repo.queue.mapTo(HashSet()) { it.eid } }
     val refreshing = if (st.view == SubsView.Shows) shows.loading else inbox.loading
     val showsCountText = if (shows.loadedOnce) "${shows.items.size}${if (shows.end) "" else "+"}" else null
 
@@ -436,6 +438,8 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                                     onPlay = { actions.play(ep) },
                                     onEnqueue = { actions.enqueue(ep) },
                                     playing = playingEid == ep.eid,
+                                    queued = ep.eid in queuedEids,
+                                    onPlayNext = { actions.playNext(ep) },
                                     modifier = Modifier.animateItem(),
                                 )
                             }

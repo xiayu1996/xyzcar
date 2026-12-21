@@ -95,6 +95,7 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                 item {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         BigButton(if (ep.progressSec > 0) "继续播放" else "播放") { actions.play(ep) }
+                        BigButton("下一集播放", secondary = true) { actions.playNext(ep) }
                         BigButton("加入播放列表", secondary = true) { actions.enqueue(ep) }
                         if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true) { vm.push(Route.PodcastDetail(ep.pid)) }
                     }

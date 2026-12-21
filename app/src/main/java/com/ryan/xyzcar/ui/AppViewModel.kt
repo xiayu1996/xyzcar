@@ -341,6 +341,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     fun bumpQueue() { queueVersion++ }
 
+    data class QueueClearUndo(val id: Long, val items: List<Episode>)
+    private var undoClearSeq = 0L
+    var pendingUndoClear by mutableStateOf<QueueClearUndo?>(null)
+        private set
+
+    fun enqueue(ep: Episode) {
+        dismissUndoClear()
+        repo.enqueue(ep)
+        bumpQueue()
+    }
+
+    fun playNext(ep: Episode) {
+        dismissUndoClear()
+        repo.playNext(ep)
+        bumpQueue()
+    }
+
+    fun clearQueueWithUndo() {
+        val snapshot = repo.queue
+        if (snapshot.isEmpty()) return
+        repo.clearQueue()
+        pendingUndoClear = QueueClearUndo(++undoClearSeq, snapshot)
+        bumpQueue()
+    }
+
+    fun undoClearQueue() {
+        val pending = pendingUndoClear ?: return
+        pendingUndoClear = null
+        repo.restoreQueue(pending.items)
+        bumpQueue()
+    }
+
+    fun dismissUndoClear(id: Long? = null) {
+        if (id == null || pendingUndoClear?.id == id) {
+            pendingUndoClear = null
+        }
+    }
+
     /** 5 档显示大小：全局联动，内容区与外框按比例协同缩放 */
     var sizeLevel by mutableStateOf(app.local.sizeLevel)
         private set
@@ -637,6 +675,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun enterAccount() {
         holders.values.forEach(::cancelHolder)
         holders.clear()
+        dismissUndoClear()
         playerExpanded = false
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
         accounts = repo.accounts()
@@ -722,6 +761,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         repo.demo = true
+        dismissUndoClear()
         if (app.local.lastPlayed == null) app.local.lastPlayed = com.ryan.xyzcar.data.LastPlayed(com.ryan.xyzcar.data.DemoData.episodes.first(), 754_000)
         loggedIn = true
     }

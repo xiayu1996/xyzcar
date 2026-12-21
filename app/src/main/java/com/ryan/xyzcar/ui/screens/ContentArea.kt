@@ -82,8 +82,11 @@ class EpisodeActions(private val vm: AppViewModel) {
         vm.player.play(ep)
     }
     fun enqueue(ep: Episode) {
-        vm.repo.enqueue(ep)
-        vm.bumpQueue()
+        vm.enqueue(ep)
         vm.player.messages.value = "已加入播放列表：${ep.title}"
+    }
+    fun playNext(ep: Episode) {
+        vm.playNext(ep)
+        vm.player.messages.value = "已设为下一集播放：${ep.title}"
     }
 }

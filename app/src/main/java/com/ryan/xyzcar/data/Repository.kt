@@ -986,6 +986,7 @@ class Repository(
 
     val queue: List<Episode> get() = local.queue
     fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
+    fun playNext(ep: Episode) { local.queue = listOf(ep.lite()) + local.queue.filter { it.eid != ep.eid } }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
     fun moveInQueue(eid: String, delta: Int) {
         val q = local.queue.toMutableList()
@@ -996,6 +997,7 @@ class Repository(
         local.queue = q
     }
     fun clearQueue() { local.queue = emptyList() }
+    fun restoreQueue(items: List<Episode>) { local.queue = items.distinctBy { it.eid }.map { it.lite() } }
 
     companion object {
         const val CACHE_MS = 5 * 60 * 1000L

@@ -59,6 +59,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
@@ -158,6 +159,7 @@ data class PlayerActions(
     val retryTranscript: () -> Unit = {},
     val playQueueItem: (Episode) -> Unit = {},
     val moveQueueTop: (Episode, Int) -> Unit = { _, _ -> },
+    val moveQueueBy: (Episode, Int) -> Unit = { _, _ -> },
     val removeQueueItem: (Episode) -> Unit = {},
     val clearQueue: () -> Unit = {},
 )
@@ -966,6 +968,7 @@ fun FullPlayer(
                         accent = accent,
                         onPlay = a.playQueueItem,
                         onTop = a.moveQueueTop,
+                        onMoveBy = a.moveQueueBy,
                         onRemove = a.removeQueueItem,
                         onClear = a.clearQueue,
                         modifier = paneSize,
@@ -1729,6 +1732,7 @@ private fun QueueCard(
     accent: Color,
     onPlay: (Episode) -> Unit,
     onTop: (Episode, Int) -> Unit,
+    onMoveBy: (Episode, Int) -> Unit,
     onRemove: (Episode) -> Unit,
     onClear: () -> Unit,
     modifier: Modifier,
@@ -1815,6 +1819,32 @@ private fun QueueCard(
                                 )
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (i > 0) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .semantics { contentDescription = "上移" }
+                                            .pressable(pressedScale = 0.9f) { onMoveBy(ep, -1) },
+                                    ) {
+                                        Icon(Icons.Filled.KeyboardArrowUp, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
+                                    }
+                                }
+                                if (i < queue.lastIndex) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .semantics { contentDescription = "下移" }
+                                            .pressable(pressedScale = 0.9f) { onMoveBy(ep, 1) },
+                                    ) {
+                                        Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
+                                    }
+                                }
                                 if (i > 0) {
                                     Box(
                                         contentAlignment = Alignment.Center,

@@ -51,10 +51,12 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -566,6 +568,8 @@ fun EpisodeRow(
     showPodcast: Boolean = true,
     playing: Boolean = false,
     highlightWords: List<String> = emptyList(),
+    queued: Boolean = false,
+    onPlayNext: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val x = Xyz
@@ -577,6 +581,7 @@ fun EpisodeRow(
             val touch = if (compact) 58.dp else Dims.touch
             val gapAfterPlay = if (compact) 6.dp else 10.dp
             val gapAfterCover = if (compact) 10.dp else Dims.gap
+            val enqueueTint by animateColorAsState(if (queued) x.accent else x.sub, tween(220), label = "enqueueTint")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -607,6 +612,25 @@ fun EpisodeRow(
                                 Spacer(Modifier.width(6.dp))
                             }
                         }
+                        AnimatedVisibility(queued, enter = fadeIn(), exit = fadeOut()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(x.accentFill)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        "已加入",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = x.accentText,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                            }
+                        }
                         val (meta, strong) = episodeMeta(ep, showPodcast)
                         Text(
                             meta, style = MaterialTheme.typography.bodyMedium,
@@ -615,9 +639,21 @@ fun EpisodeRow(
                         )
                     }
                 }
+                if (onPlayNext != null && !ep.paid) {
+                    Spacer(Modifier.width(4.dp))
+                    RoundIconButton(Icons.Filled.QueuePlayNext, "下一集播放", size = touch, minTouch = touch, plain = true, tint = x.sub, onClick = onPlayNext)
+                }
                 if (onEnqueue != null && !ep.paid) {
                     Spacer(Modifier.width(4.dp))
-                    RoundIconButton(Icons.AutoMirrored.Filled.PlaylistAdd, "加入播放列表", size = touch, minTouch = touch, plain = true, tint = x.sub, onClick = onEnqueue)
+                    RoundIconButton(
+                        if (queued) Icons.AutoMirrored.Filled.PlaylistAddCheck else Icons.AutoMirrored.Filled.PlaylistAdd,
+                        if (queued) "已在播放列表" else "加入播放列表",
+                        size = touch,
+                        minTouch = touch,
+                        plain = true,
+                        tint = enqueueTint,
+                        onClick = onEnqueue,
+                    )
                 }
             }
         }
