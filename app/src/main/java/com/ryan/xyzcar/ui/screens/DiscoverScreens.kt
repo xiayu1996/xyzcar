@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,6 +65,7 @@ import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.PagedBody
+import com.ryan.xyzcar.ui.components.RefreshErrorBanner
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SectionTabHeader
@@ -75,9 +77,10 @@ import com.ryan.xyzcar.ui.theme.Xyz
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
 
-private class DiscoverState {
+internal class DiscoverState {
     var mode by mutableStateOf(DiscoverMode.ForYou)
     var topTab by mutableStateOf(0)
+    val categoryGridState = LazyGridState()
 }
 
 /** 发现页单行工具栏：合并原发现与推荐为「为你推荐 | 热门榜单 | 分类」，移除重复搜索与多余下拉框 */
@@ -117,16 +120,17 @@ internal fun DiscoverTopBar(
 fun DiscoverScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Discover:state") { DiscoverState() }
     val rec = vm.holder("tab:Discover:rec") { RecommendState() }
+    val forYou = vm.loadHolder("tab:Discover:forYou") { force -> vm.repo.recommend(force) }
     val square = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discoverSquare(force) }
-    val cats = vm.loadHolder("tab:Discover:cats") { _ -> vm.repo.categories() }
+    val cats = vm.loadHolder("tab:Discover:cats") { force -> vm.repo.categories(force) }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
 
     LaunchedEffect(st.mode) {
         when (st.mode) {
+            DiscoverMode.ForYou -> forYou.ensureLoaded()
             DiscoverMode.Square -> square.ensureLoaded()
             DiscoverMode.Categories -> cats.ensureLoaded()
-            DiscoverMode.ForYou -> Unit
         }
     }
 
@@ -148,7 +152,7 @@ fun DiscoverScreen(vm: AppViewModel) {
     }
 
     val refreshing = when (st.mode) {
-        DiscoverMode.ForYou -> rec.refreshing || rec.loadingMore
+        DiscoverMode.ForYou -> forYou.loading || rec.refreshing || rec.loadingMore
         DiscoverMode.Square -> square.loading
         DiscoverMode.Categories -> cats.loading
     }
@@ -160,7 +164,7 @@ fun DiscoverScreen(vm: AppViewModel) {
             onSelectMode = { st.mode = it },
             onRefresh = {
                 when (st.mode) {
-                    DiscoverMode.ForYou -> fetchRecommendBatch(prepend = true)
+                    DiscoverMode.ForYou -> if (forYou.data == null) forYou.load(true) else fetchRecommendBatch(prepend = true)
                     DiscoverMode.Square -> square.load(true)
                     DiscoverMode.Categories -> cats.load(true)
                 }
@@ -174,16 +178,26 @@ fun DiscoverScreen(vm: AppViewModel) {
             modifier = Modifier.weight(1f),
         ) { mode ->
             when (mode) {
-                DiscoverMode.ForYou -> ForYouBody(vm, rec) { fetchRecommendBatch(prepend = false) }
+                DiscoverMode.ForYou -> ForYouBody(vm, forYou, rec) { fetchRecommendBatch(prepend = false) }
                 DiscoverMode.Square -> DiscoverSquareBody(vm, square, st, playingEid, actions)
                 DiscoverMode.Categories -> {
                     val list = cats.data.orEmpty()
-                    Swap(loadPhase(cats.data == null && cats.loading, cats.data == null && cats.error != null, cats.data != null && list.isEmpty())) { phase ->
-                        when (phase) {
-                            0 -> SkeletonRows()
-                            1 -> ErrorBox(cats.error.orEmpty()) { cats.load(true) }
-                            2 -> EmptyBox("暂时没有分类内容")
-                            else -> CategoryGrid(list) { c -> vm.push(Route.CategoryDetail(c.id, c.name)) }
+                    Column(Modifier.fillMaxSize()) {
+                        RefreshErrorBanner(
+                            message = cats.error.takeIf { cats.data != null },
+                            onRetry = { cats.load(true) },
+                            retrying = cats.loading,
+                        )
+                        Swap(
+                            loadPhase(cats.data == null && cats.loading, cats.data == null && cats.error != null, cats.data != null && list.isEmpty()),
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        ) { phase ->
+                            when (phase) {
+                                0 -> SkeletonRows()
+                                1 -> ErrorBox(cats.error.orEmpty()) { cats.load(true) }
+                                2 -> EmptyBox("暂时没有分类内容")
+                                else -> CategoryGrid(list, state = st.categoryGridState) { c -> vm.push(Route.CategoryDetail(c.id, c.name)) }
+                            }
                         }
                     }
                 }
@@ -200,48 +214,55 @@ private fun DiscoverSquareBody(
     playingEid: String?,
     actions: EpisodeActions,
 ) {
-    LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
-        val sections = h.data
-        val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
-        if (phase < 3) item("state") {
-            Swap(phase, Modifier.animateItem()) { p ->
-                when (p) {
-                    0 -> SkeletonRows()
-                    1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
-                    else -> EmptyBox("暂时没有广场内容")
-                }
-            }
-        }
-        val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
-        var topsShown = false
-        sections?.forEachIndexed { i, sec ->
-            if (sec.topCategory.isNotEmpty()) {
-                if (!topsShown && tops.isNotEmpty()) {
-                    topsShown = true
-                    item("tops") {
-                        TopListsBlock(
-                            modifier = Modifier.animateItem(),
-                            tops = tops,
-                            selected = st.topTab,
-                            onSelect = { st.topTab = it },
-                            playingEid = playingEid,
-                            onOpen = actions::open,
-                            onPlay = actions::play,
-                        ) { t -> vm.push(Route.TopListRoute(t.topCategory, t.title)) }
+    Column(Modifier.fillMaxSize()) {
+        RefreshErrorBanner(
+            message = h.error.takeIf { h.data != null },
+            onRetry = { h.load(true) },
+            retrying = h.loading,
+        )
+        LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val sections = h.data
+            val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
+            if (phase < 3) item("state") {
+                Swap(phase, Modifier.animateItem()) { p ->
+                    when (p) {
+                        0 -> SkeletonRows()
+                        1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
+                        else -> EmptyBox("暂时没有广场内容")
                     }
                 }
-                return@forEachIndexed
             }
-            item("sec-$i-title") {
-                Box(Modifier.animateItem()) {
-                    if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
-                    else SectionTitle(sec.title)
+            val tops = sections.orEmpty().filter { it.topCategory.isNotEmpty() && it.episodes.isNotEmpty() }
+            var topsShown = false
+            sections?.forEachIndexed { i, sec ->
+                if (sec.topCategory.isNotEmpty()) {
+                    if (!topsShown && tops.isNotEmpty()) {
+                        topsShown = true
+                        item("tops") {
+                            TopListsBlock(
+                                modifier = Modifier.animateItem(),
+                                tops = tops,
+                                selected = st.topTab,
+                                onSelect = { st.topTab = it },
+                                playingEid = playingEid,
+                                onOpen = actions::open,
+                                onPlay = actions::play,
+                            ) { t -> vm.push(Route.TopListRoute(t.topCategory, t.title)) }
+                        }
+                    }
+                    return@forEachIndexed
                 }
-            }
-            if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
-            if (sec.episodes.isNotEmpty()) {
-                item("sec-$i-pager") {
-                    Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
+                item("sec-$i-title") {
+                    Box(Modifier.animateItem()) {
+                        if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
+                        else SectionTitle(sec.title)
+                    }
+                }
+                if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
+                if (sec.episodes.isNotEmpty()) {
+                    item("sec-$i-pager") {
+                        Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
+                    }
                 }
             }
         }
@@ -358,27 +379,37 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
     LaunchedEffect(holderKey) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    ScreenHeader(title, onBack) {
-        RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
-    }
-    val list = h.data.orEmpty()
-    Swap(loadPhase(h.data == null && h.loading, h.data == null && h.error != null, list.isEmpty())) { phase -> when (phase) {
-        0 -> SkeletonRows()
-        1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
-        2 -> EmptyBox("暂时没有内容")
-        else -> LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
-            items(list.size, key = { list[it].eid }) { i ->
-                val ep = list[i]
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.animateItem()) {
-                    Text(
-                        "${i + 1}", style = MaterialTheme.typography.titleLarge, color = if (i < 3) Xyz.accent else Xyz.sub,
-                        modifier = Modifier.width(56.dp),
-                    )
-                    EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) }, playing = playingEid == ep.eid)
+    Column(Modifier.fillMaxSize()) {
+        ScreenHeader(title, onBack) {
+            RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
+        }
+        RefreshErrorBanner(
+            message = h.error.takeIf { h.data != null },
+            onRetry = { h.load(true) },
+            retrying = h.loading,
+        )
+        val list = h.data.orEmpty()
+        Swap(
+            loadPhase(h.data == null && h.loading, h.data == null && h.error != null, list.isEmpty()),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { phase -> when (phase) {
+            0 -> SkeletonRows()
+            1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
+            2 -> EmptyBox("暂时没有内容")
+            else -> LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
+                items(list.size, key = { list[it].eid }) { i ->
+                    val ep = list[i]
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.animateItem()) {
+                        Text(
+                            "${i + 1}", style = MaterialTheme.typography.titleLarge, color = if (i < 3) Xyz.accent else Xyz.sub,
+                            modifier = Modifier.width(56.dp),
+                        )
+                        EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) }, playing = playingEid == ep.eid)
+                    }
                 }
             }
-        }
-    } }
+        } }
+    }
 }
 
 @Composable
