@@ -75,7 +75,7 @@ class ReportExportTest {
             assertTrue("Expected single-$i in $line", line.endsWith("[seq] single-$i"))
         }
 
-        DebugLog.clear()
+        DebugLog.clearForTest()
 
         // Multi-threaded concurrent callers: every thread's own entries stay strictly FIFO
         val threads = 4
@@ -162,11 +162,11 @@ class ReportExportTest {
         DebugLog.initForTest(logFile)
 
         repeat(20) { i -> DebugLog.log("pre", "before-$i") }
-        DebugLog.clear()
+        DebugLog.clearForTest()
         assertEquals("", DebugLog.read())
 
         repeat(10) { i -> DebugLog.log("pre2", "old-$i") }
-        DebugLog.clear()
+        DebugLog.clearForTest()
         repeat(10) { i -> DebugLog.log("post", "after-$i") }
 
         val lines = DebugLog.read().trimEnd().lines()
@@ -180,9 +180,112 @@ class ReportExportTest {
     @Test fun preInitCallsAreSafeAndSkipDiskIo() {
         DebugLog.initForTest(null)
         DebugLog.log("preinit", "token=abc123 message before init")
-        DebugLog.clear()
+        DebugLog.clearForTest()
         assertTrue(DebugLog.flush())
         assertEquals("", DebugLog.read())
+    }
+
+    @Test fun saturatedQueueFailsFastForFlushAndReadAndPersistsCrashEntry() {
+        val logFile = File(tempFolder.root, "saturated.log")
+        DebugLog.initForTest(logFile)
+
+        DebugLog.log("seed", "existing-diagnostic-entry")
+        assertTrue(DebugLog.flush())
+
+        val writerBlocked = CountDownLatch(1)
+        val releaseWriter = CountDownLatch(1)
+        assertTrue(
+            DebugLog.enqueueForTest {
+                writerBlocked.countDown()
+                releaseWriter.await(5, TimeUnit.SECONDS)
+            },
+        )
+        assertTrue("Writer thread did not start blocking task", writerBlocked.await(2, TimeUnit.SECONDS))
+
+        try {
+            // Fill the entire 1,024-entry queue plus overflow calls (must drop cleanly without throwing)
+            repeat(1_050) { i -> DebugLog.log("flood", "msg-$i") }
+
+            // flush() must fail fast with false instead of hanging until timeoutMs
+            val flushStartNs = System.nanoTime()
+            assertFalse(DebugLog.flush(timeoutMs = 500L))
+            val flushElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - flushStartNs)
+            assertTrue("flush() hung on saturated queue: ${flushElapsedMs}ms", flushElapsedMs < 200L)
+
+            // read() must fail fast and fall back to on-disk logs instead of hanging 2s and returning ""
+            val readStartNs = System.nanoTime()
+            val content = DebugLog.read()
+            val readElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - readStartNs)
+            assertTrue("read() hung on saturated queue: ${readElapsedMs}ms", readElapsedMs < 200L)
+            assertTrue("read() lost on-disk log under saturation: $content", content.contains("existing-diagnostic-entry"))
+
+            // kvAndFlush() must persist redacted crash entries immediately even on a saturated queue
+            val crashStartNs = System.nanoTime()
+            assertFalse(
+                DebugLog.kvAndFlush(
+                    "crash",
+                    "uncaught",
+                    "thread" to "main",
+                    "token" to "secret_crash_tok",
+                    timeoutMs = 500L,
+                ),
+            )
+            val crashElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - crashStartNs)
+            assertTrue("kvAndFlush() hung on saturated queue: ${crashElapsedMs}ms", crashElapsedMs < 200L)
+
+            val onDisk = logFile.readText()
+            assertTrue("Crash entry was not persisted on saturated queue", onDisk.contains("[crash] uncaught thread=main token=***"))
+            assertFalse("Crash entry leaked secret", onDisk.contains("secret_crash_tok"))
+        } finally {
+            releaseWriter.countDown()
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            var drained = false
+            while (!drained && System.nanoTime() < deadlineNs) {
+                drained = DebugLog.flush(timeoutMs = 1_000L)
+                if (!drained) Thread.sleep(5)
+            }
+            assertTrue("Writer failed to drain after release", drained)
+        }
+    }
+
+    @Test fun kvAndFlushHandlesNormalPathAndWriterTimeoutWithoutDuplication() {
+        val logFile = File(tempFolder.root, "crash-timeout.log")
+        DebugLog.initForTest(logFile)
+
+        // Normal path: flushed through writer in FIFO order and returns true
+        DebugLog.log("app", "before-crash")
+        assertTrue(DebugLog.kvAndFlush("crash", "uncaught", "thread" to "worker-1", timeoutMs = 500L))
+        val normalLines = logFile.readText().trimEnd().lines()
+        assertEquals(2, normalLines.size)
+        assertTrue(normalLines[0].endsWith("[app] before-crash"))
+        assertTrue(normalLines[1].endsWith("[crash] uncaught thread=worker-1"))
+
+        // Timeout path: writer is stalled (queue NOT full), kvAndFlush times out, cancels queued task,
+        // writes directly once, and does not duplicate when writer unblocks
+        val writerBlocked = CountDownLatch(1)
+        val releaseWriter = CountDownLatch(1)
+        assertTrue(
+            DebugLog.enqueueForTest {
+                writerBlocked.countDown()
+                releaseWriter.await(5, TimeUnit.SECONDS)
+            },
+        )
+        assertTrue(writerBlocked.await(2, TimeUnit.SECONDS))
+        try {
+            assertFalse(DebugLog.kvAndFlush("crash", "uncaught", "thread" to "stalled-main", timeoutMs = 50L))
+            val immediate = logFile.readText()
+            assertEquals(1, immediate.lines().count { it.contains("thread=stalled-main") })
+        } finally {
+            releaseWriter.countDown()
+            assertTrue(DebugLog.flush())
+        }
+
+        val afterDrain = logFile.readText()
+        assertEquals(
+            "Timed-out crash entry should not be duplicated after writer drains",
+            1,
+            afterDrain.lines().count { it.contains("thread=stalled-main") },
+        )
     }
 
     @Test fun asyncLogCallerReturnsNonBlockingBelow50Microseconds() {

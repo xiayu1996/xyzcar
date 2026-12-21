@@ -8,6 +8,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -20,6 +21,8 @@ object DebugLog {
     @Volatile
     private var file: File? = null
 
+    private val fileLock = Any()
+
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
     private val writer = ThreadPoolExecutor(
@@ -29,7 +32,7 @@ object DebugLog {
         TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(MAX_QUEUE_SIZE),
         { r -> Thread(r, "DebugLog-Writer").apply { isDaemon = true } },
-        ThreadPoolExecutor.DiscardPolicy(),
+        ThreadPoolExecutor.AbortPolicy(),
     )
 
     fun init(context: Context) {
@@ -41,12 +44,18 @@ object DebugLog {
         file = logFile
     }
 
-    fun log(tag: String, msg: String) {
-        val timestampMs = System.currentTimeMillis()
-        writer.execute {
-            val redacted = redact(msg)
-            runCatching { Log.i("XyzDebug", "$tag | $redacted") }
-            val f = file ?: return@execute
+    internal fun enqueueForTest(task: Runnable): Boolean = try {
+        writer.execute(task)
+        true
+    } catch (_: RejectedExecutionException) {
+        false
+    }
+
+    private fun writeEntry(timestampMs: Long, tag: String, msg: String) {
+        val redacted = redact(msg)
+        runCatching { Log.i("XyzDebug", "$tag | $redacted") }
+        val f = file ?: return
+        synchronized(fileLock) {
             runCatching {
                 f.appendText("${fmt.format(Date(timestampMs))} [$tag] $redacted\n")
                 if (f.length() > MAX_BYTES) {
@@ -57,8 +66,58 @@ object DebugLog {
         }
     }
 
+    private fun readFileText(): String = synchronized(fileLock) {
+        runCatching { file?.readText() }.getOrNull().orEmpty()
+    }
+
+    private fun formatKv(event: String, pairs: Array<out Pair<String, Any?>>): String =
+        (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v) }).joinToString(" ")
+
+    fun log(tag: String, msg: String) {
+        val timestampMs = System.currentTimeMillis()
+        try {
+            writer.execute { writeEntry(timestampMs, tag, msg) }
+        } catch (_: RejectedExecutionException) {
+            // Bounded drop under queue saturation without blocking or throwing on caller.
+        }
+    }
+
     fun kv(tag: String, event: String, vararg pairs: Pair<String, Any?>) =
-        log(tag, (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v) }).joinToString(" "))
+        log(tag, formatKv(event, pairs))
+
+    /**
+     * Enqueues a critical log entry and waits up to [timeoutMs] for it to flush through the writer.
+     * If the queue is saturated or the wait times out before execution starts, falls back to writing
+     * directly under [fileLock] so the entry is never silently dropped.
+     * Returns `true` if flushed through the writer queue within [timeoutMs], `false` if fallback ran.
+     */
+    fun logAndFlush(tag: String, msg: String, timeoutMs: Long = 500L): Boolean {
+        val timestampMs = System.currentTimeMillis()
+        val future = try {
+            writer.submit { writeEntry(timestampMs, tag, msg) }
+        } catch (_: RejectedExecutionException) {
+            writeEntry(timestampMs, tag, msg)
+            return false
+        }
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            if (future.cancel(false)) writeEntry(timestampMs, tag, msg)
+            false
+        } catch (_: Exception) {
+            if (future.cancel(false)) writeEntry(timestampMs, tag, msg)
+            false
+        }
+    }
+
+    fun kvAndFlush(
+        tag: String,
+        event: String,
+        vararg pairs: Pair<String, Any?>,
+        timeoutMs: Long = 500L,
+    ): Boolean = logAndFlush(tag, formatKv(event, pairs), timeoutMs)
 
     fun fmtValue(v: Any?): String {
         val s = v.toString().replace('\n', ' ').replace('\r', ' ').take(600)
@@ -102,23 +161,45 @@ object DebugLog {
         return out.takeLast(maxLines).joinToString("\n", postfix = if (out.isEmpty()) "" else "\n")
     }
 
-    fun flush(timeoutMs: Long = 2_000L): Boolean = runCatching {
-        writer.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
-        true
-    }.onFailure {
-        if (it is InterruptedException) Thread.currentThread().interrupt()
-    }.getOrDefault(false)
+    fun flush(timeoutMs: Long = 2_000L): Boolean {
+        val future = try {
+            writer.submit {}
+        } catch (_: RejectedExecutionException) {
+            return false
+        }
+        return runCatching {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            true
+        }.onFailure {
+            if (it is InterruptedException) Thread.currentThread().interrupt()
+            future.cancel(false)
+        }.getOrDefault(false)
+    }
 
-    fun read(): String = runCatching {
-        writer.submit(Callable { runCatching { file?.readText() }.getOrNull().orEmpty() })
-            .get(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-    }.onFailure {
-        if (it is InterruptedException) Thread.currentThread().interrupt()
-    }.getOrNull().orEmpty()
+    fun read(): String {
+        val future = try {
+            writer.submit(Callable { readFileText() })
+        } catch (_: RejectedExecutionException) {
+            return readFileText()
+        }
+        return runCatching {
+            future.get(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }.onFailure {
+            if (it is InterruptedException) Thread.currentThread().interrupt()
+            future.cancel(false)
+        }.getOrElse { readFileText() }
+    }
 
-    fun clear() {
-        writer.execute {
-            runCatching { file?.writeText("") }
+    internal fun clearForTest() {
+        val task = Runnable {
+            synchronized(fileLock) {
+                runCatching { file?.writeText("") }
+            }
+        }
+        try {
+            writer.execute(task)
+        } catch (_: RejectedExecutionException) {
+            task.run()
         }
     }
 }

@@ -15,8 +15,13 @@ object CrashLog {
             runCatching {
                 val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 File(dir, "crash-$ts.txt").writeText("thread=${t.name}\n" + e.stackTraceToString())
-                DebugLog.kv("crash", "uncaught", "thread" to t.name, "stack" to e.stackTraceToString().lines().take(12).joinToString(" | ") { it.trim() })
-                DebugLog.flush(timeoutMs = 500L)
+                DebugLog.kvAndFlush(
+                    "crash",
+                    "uncaught",
+                    "thread" to t.name,
+                    "stack" to e.stackTraceToString().lines().take(12).joinToString(" | ") { it.trim() },
+                    timeoutMs = 500L,
+                )
                 dir.listFiles()?.sortedBy { it.name }?.dropLast(20)?.forEach { it.delete() }
             }
             previous?.uncaughtException(t, e)
