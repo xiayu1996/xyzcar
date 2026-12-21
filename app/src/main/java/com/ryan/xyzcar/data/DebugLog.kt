@@ -189,8 +189,12 @@ object DebugLog {
         "(?i)\\b(authorization)([\"']?[ \\t]*[=:][ \\t]*[\"']?)(?:(?:bearer|basic|digest|token)[ \\t]+)?[^\\s&,;\"'\\r\\n]+",
     )
     private val BEARER = Regex("(?i)\\b(bearer)([ \\t]+)[^\\s,;\"'\\r\\n]+")
-    private val COOKIE_QUOTED = Regex("(?i)\\b((?:set-)?cookie)\\b([\"']?[ \\t]*[=:][ \\t]*)([\"'])[^\"'\\r\\n]+\\3")
-    private val COOKIE_HEADER = Regex("(?i)\\b((?:set-)?cookie)\\b([ \\t]*[=:][ \\t]*)[^\\r\\n\"'|]+")
+    private val COOKIE = Regex(
+        "(?i)\\b((?:set-)?cookie)\\b([\"']?[ \\t]*[=:][ \\t]*)" +
+            "(?:(\")(?:\\\\.|[^\"\\\\\\r\\n])*\"(?=[,}\\]]|[ \\t]+(?![;=])|[\\r\\n]|$)" +
+            "|(')(?:\\\\.|[^'\\\\\\r\\n])*'(?=[,}\\]]|[ \\t]+(?![;=])|[\\r\\n]|$)" +
+            "|[^\\r\\n]+)",
+    )
     private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
     private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
     private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
@@ -204,8 +208,10 @@ object DebugLog {
     fun redact(s: String): String = s
         .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" }
-        .replace(COOKIE_QUOTED) { it.groupValues[1] + it.groupValues[2] + it.groupValues[3] + "***" + it.groupValues[3] }
-        .replace(COOKIE_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
+        .replace(COOKIE) {
+            val quote = it.groupValues[3].ifEmpty { it.groupValues[4] }
+            it.groupValues[1] + it.groupValues[2] + quote + "***" + quote
+        }
         .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(JWT, "<jwt>")
         .replace(PHONE, "<phone>")

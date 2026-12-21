@@ -220,6 +220,73 @@ class CrashLogTest {
     }
 
     @Test
+    fun redactsQuotedAndPipeContainingCookiesInCrashFileAndDebugLog() {
+        val internalDir = tempFolder.newFolder("internal-cookie-edge")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val cause = IllegalStateException(
+            "Set-Cookie: sid=\"SET_QUOTED_A\"; Path=/; HttpOnly\n" +
+                "Set-Cookie: sid=SET_PIPE_1|SET_PIPE_2; auth=SET_PIPE_3|SET_PIPE_4; HttpOnly\n" +
+                "Host: cause.example.com",
+        )
+        val error = RuntimeException(
+            "Cookie: sid=\"QUOTED_VAL_A\"; auth=QUOTED_VAL_B\n" +
+                "Cookie: sid='SINGLE_QUOTED_A'; auth=SINGLE_QUOTED_B\n" +
+                "Cookie: sid=PIPE_SEG_1|PIPE_SEG_2; auth=PIPE_SEG_3|PIPE_SEG_4\n" +
+                "\"Cookie\": \"sid=\\\"JSON_ESC_A\\\"; auth=JSON_ESC_B|JSON_ESC_C\", \"Host\": \"json.example.com\"\n" +
+                "cookies=[sid, auth]",
+            cause,
+        )
+
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread("cookie-edge-worker"), error)
+
+        val crashFile = File(internalDir, "crash").listFiles().orEmpty().single()
+        val crashContent = crashFile.readText()
+        val debugLogContent = DebugLog.read()
+
+        val secrets = listOf(
+            "QUOTED_VAL_A",
+            "QUOTED_VAL_B",
+            "SINGLE_QUOTED_A",
+            "SINGLE_QUOTED_B",
+            "PIPE_SEG_1",
+            "PIPE_SEG_2",
+            "PIPE_SEG_3",
+            "PIPE_SEG_4",
+            "SET_QUOTED_A",
+            "SET_PIPE_1",
+            "SET_PIPE_2",
+            "SET_PIPE_3",
+            "SET_PIPE_4",
+            "JSON_ESC_A",
+            "JSON_ESC_B",
+            "JSON_ESC_C",
+        )
+        for (secret in secrets) {
+            assertFalse("Crash file leaked $secret:\n$crashContent", crashContent.contains(secret))
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+        assertTrue("Non-sensitive host line should be preserved:\n$crashContent", crashContent.contains("Host: cause.example.com"))
+        assertTrue("Non-sensitive JSON field should be preserved:\n$crashContent", crashContent.contains("\"Host\": \"json.example.com\""))
+        assertTrue("Non-sensitive cookie name list should be preserved:\n$crashContent", crashContent.contains("cookies=[sid, auth]"))
+
+        // Direct DebugLog.redact exact-shape checks
+        assertEquals("Cookie: ***", DebugLog.redact("Cookie: sid=\"MARKER_A\"; auth=MARKER_B"))
+        assertEquals("Set-Cookie: ***", DebugLog.redact("Set-Cookie: sid=\"MARKER_A\"; HttpOnly"))
+        assertEquals("Cookie: ***", DebugLog.redact("Cookie: sid=PART_1|PART_2; auth=PART_3|PART_4"))
+        assertEquals("Set-Cookie: ***", DebugLog.redact("Set-Cookie: sid=PART_1|PART_2; HttpOnly"))
+        assertEquals("Cookie: ***", DebugLog.redact("Cookie: \"MARKER_A\"; auth=MARKER_B"))
+        assertEquals(
+            "\"Cookie\": \"***\", \"Host\": \"safe.example.com\"",
+            DebugLog.redact("\"Cookie\": \"sid=\\\"MARKER_A\\\"; auth=MARKER_B\", \"Host\": \"safe.example.com\""),
+        )
+    }
+
+    @Test
     fun writeFailureStillForwardsToPreviousHandlerAndLogsToDebugLog() {
         val internalDir = tempFolder.newFolder("internal-write-fail")
         // Place a regular file where the crash directory should be so crash file writes fail naturally.
