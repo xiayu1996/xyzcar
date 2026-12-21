@@ -166,14 +166,15 @@ fun XyzCarTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () -> U
     }
 }
 
-fun parseHex(hex: String): Color? = runCatching {
+fun parseHex(hex: String): Color? {
     val h = hex.trim().removePrefix("#")
-    when (h.length) {
+    if (h.any { it.digitToIntOrNull(16) == null }) return null
+    return when (h.length) {
         6 -> Color(("FF$h").toLong(16))
-        8 -> Color(h.toLong(16))
+        8 -> Color(h.toLong(16)).takeIf { it.alpha == 1f }
         else -> null
     }
-}.getOrNull()
+}
 
 internal fun contrastRatio(a: Color, b: Color): Float {
     val la = a.luminance() + 0.05f
@@ -190,6 +191,7 @@ fun pickAccent(c: ThemeColor?, scheme: ColorScheme): Color? {
     val darkBg = scheme.background.luminance() < 0.5f
     val order = if (darkBg) listOf(c.original, c.light) else listOf(c.original, c.dark)
     return order.mapNotNull { parseHex(it) }.firstOrNull { candidate ->
+        if (candidate.alpha < 1f) return@firstOrNull false
         val container = accentContainer(candidate, scheme.surface, darkBg)
         contrastRatio(candidate, scheme.surface) >= 3f &&
             contrastRatio(candidate, scheme.background) >= 3f &&
@@ -225,6 +227,5 @@ fun Accented(color: ThemeColor?, content: @Composable () -> Unit) {
     val base = MaterialTheme.colorScheme
     val x = LocalXyz.current
     val scheme = remember(color, base, x.dark, x.accentText, x.accentSurface) { accentedScheme(color, base, x) }
-    if (scheme === base) { content(); return }
     MaterialTheme(colorScheme = scheme, typography = MaterialTheme.typography, content = content)
 }

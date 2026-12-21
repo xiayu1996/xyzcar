@@ -1,16 +1,18 @@
 package com.ryan.xyzcar
 
+import androidx.compose.ui.graphics.Color
 import com.ryan.xyzcar.data.DemoData
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.ui.theme.DarkColors
 import com.ryan.xyzcar.ui.theme.LightColors
-import com.ryan.xyzcar.ui.theme.XyzColors
 import com.ryan.xyzcar.ui.theme.accentContainer
 import com.ryan.xyzcar.ui.theme.accentedScheme
 import com.ryan.xyzcar.ui.theme.contrastRatio
+import com.ryan.xyzcar.ui.theme.parseHex
 import com.ryan.xyzcar.ui.theme.pickAccent
 import com.ryan.xyzcar.ui.theme.scheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,6 +101,47 @@ class ThemeContrastTest {
                     assertTrue("$name picked $picked for $tc has container contrast $ratio < 3.0", ratio >= 3f)
                 }
             }
+        }
+    }
+
+    @Test
+    fun parseHexRejectsTransparentAndTranslucentArgbColors() {
+        assertNull(parseHex("#00000000"))
+        assertNull(parseHex("#00FFFFFF"))
+        assertNull(parseHex("#80000000"))
+        assertNull(parseHex("#FE1A1A1A"))
+        assertNull(parseHex("#-1234567"))
+        assertEquals(Color(0xFF1A1A1A), parseHex("#FF1A1A1A"))
+        assertEquals(Color(0xFF1A1A1A), parseHex("#1A1A1A"))
+    }
+
+    @Test
+    fun pickAccentAndAccentedSchemeRejectTransparentAndTranslucentColors() {
+        val allTranslucent = ThemeColor(
+            original = "#00000000",
+            light = "#00FFFFFF",
+            dark = "#80000000",
+        )
+        val transparentOriginalWithOpaqueFallbacks = ThemeColor(
+            original = "#00000000",
+            light = "#ACACAC",
+            dark = "#1A1A1A",
+        )
+
+        palettes.forEach { (name, x) ->
+            val base = scheme(x)
+
+            assertNull("$name must reject fully transparent/translucent ThemeColor", pickAccent(allTranslucent, base))
+            val fallbackScheme = accentedScheme(allTranslucent, base, x)
+            assertEquals("$name fallback primary must be opaque", 1f, fallbackScheme.primary.alpha, 0.0001f)
+            assertTrue(
+                "$name fallback primary on primaryContainer must meet 3:1",
+                contrastRatio(fallbackScheme.primary, fallbackScheme.primaryContainer) >= 3f,
+            )
+
+            val pickedFallback = pickAccent(transparentOriginalWithOpaqueFallbacks, base)
+            val expected = if (x.dark) Color(0xFFACACAC) else Color(0xFF1A1A1A)
+            assertEquals("$name should skip transparent original and pick opaque variant", expected, pickedFallback)
         }
     }
 }
