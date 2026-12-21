@@ -1,8 +1,13 @@
 package com.ryan.xyzcar.ui
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptUi
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
@@ -117,6 +122,18 @@ fun MainLayout(vm: AppViewModel) {
         val apk = vm.pendingAutoInstall ?: return@LaunchedEffect
         vm.consumePendingAutoInstall()
         vm.launchDirectInstall(ctx, apk)
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        DebugLog.kv("perm", "post_notifications", "granted" to granted)
+    }
+    LaunchedEffect(vm.pendingNotificationPermission) {
+        if (!vm.pendingNotificationPermission) return@LaunchedEffect
+        vm.consumePendingNotificationPermission()
+        if (Build.VERSION.SDK_INT >= 33) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     val actions = remember {

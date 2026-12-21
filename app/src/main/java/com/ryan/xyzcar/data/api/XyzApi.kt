@@ -260,6 +260,30 @@ class XyzApi(
     @Volatile var lastQrDiag: String = ""
         private set
 
+    internal object QrPollErrorMapper {
+        private val RAW_DIAG_PATTERN = Regex("(?i)(HTTP\\s*\\d{3}|x-jike|Set-Cookie|bodyKeys=|headers=|cookies=)")
+
+        fun missingToken(httpCode: Int, diag: String): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv("auth", "qr_poll_error", "reason" to "missing_token", "diag" to diag)
+            return ApiException(httpCode, "手机已确认登录，但未收到登录凭证，请刷新二维码重试")
+        }
+
+        fun unknownStatus(httpCode: Int, status: String, diag: String): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv("auth", "qr_poll_error", "reason" to "unknown_status", "status" to status, "diag" to diag)
+            return ApiException(httpCode, "扫码状态异常，请刷新二维码重试")
+        }
+
+        fun httpFailure(httpCode: Int, toast: String, diag: String): ApiException {
+            com.ryan.xyzcar.data.DebugLog.kv("auth", "qr_poll_error", "reason" to "http_error", "http" to httpCode, "diag" to diag)
+            val safeToast = toast.trim().takeIf { it.isNotEmpty() && !RAW_DIAG_PATTERN.containsMatchIn(it) }
+            val message = safeToast ?: when {
+                httpCode == 408 || httpCode == 429 || httpCode >= 500 -> "服务暂时不可用，请稍后重试"
+                else -> "查询扫码状态失败，请刷新二维码重试"
+            }
+            return ApiException(httpCode, message, retryable = httpCode == 408 || httpCode >= 500)
+        }
+    }
+
     /** 官方网页把 CONFIRMED 和 USED 都当登录成功，token 随这次响应返回；只有 401 + code 21 或 400「无效二维码」算失效 */
     suspend fun pollLoginQr(id: String): QrState = withContext(Dispatchers.IO) {
         http.newCall(webPost("/v1/auth/qrcode/login", buildJsonObject { put("id", id) })).execute().use { resp ->
@@ -267,11 +291,12 @@ class XyzApi(
             val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
             val status = o.str("status")
             val code = o?.get("code")?.toString().orEmpty()
+            val toast = o.str("toast")
             lastQrDiag = buildString {
                 append("HTTP ${resp.code}")
                 if (status.isNotEmpty()) append(" status=$status")
                 if (code.isNotEmpty()) append(" code=$code")
-                o.str("toast").takeIf { it.isNotEmpty() }?.let { append(" toast=$it") }
+                toast.takeIf { it.isNotEmpty() }?.let { append(" toast=$it") }
                 o.str("message").takeIf { it.isNotEmpty() }?.let { append(" message=$it") }
                 val tokenHeaders = resp.headers.names().filter { it.startsWith("x-jike", ignoreCase = true) }
                 if (tokenHeaders.isNotEmpty()) append(" headers=$tokenHeaders")
@@ -280,8 +305,8 @@ class XyzApi(
                 o?.keys?.filter { it != "status" && it != "code" && it != "toast" && it != "message" }?.takeIf { it.isNotEmpty() }
                     ?.let { append(" bodyKeys=$it") }
             }
-            if ((resp.code == 401 && code == "21") || (resp.code == 400 && o.str("toast") == "无效二维码")) return@use QrState.EXPIRED
-            if (!resp.isSuccessful) throw failure(resp, text, "查询扫码状态失败")
+            if ((resp.code == 401 && code == "21") || (resp.code == 400 && toast == "无效二维码")) return@use QrState.EXPIRED
+            if (!resp.isSuccessful) throw QrPollErrorMapper.httpFailure(resp.code, toast, lastQrDiag)
             when (status) {
                 "WAITTING", "WAITING" -> QrState.WAITING // 服务端拼写就是 WAITTING
                 "SCANNED" -> QrState.SCANNED
@@ -293,10 +318,10 @@ class XyzApi(
                     } else if (tokens.isLoggedIn) {
                         QrState.CONFIRMED
                     } else {
-                        throw ApiException(resp.code, "手机已确认，但响应里没有登录凭证（$lastQrDiag）")
+                        throw QrPollErrorMapper.missingToken(resp.code, lastQrDiag)
                     }
                 }
-                else -> throw ApiException(resp.code, "未知的扫码状态（$lastQrDiag）")
+                else -> throw QrPollErrorMapper.unknownStatus(resp.code, status, lastQrDiag)
             }
         }
     }

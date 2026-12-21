@@ -175,6 +175,51 @@ class AuthFlowTest {
         assertEquals(XyzApi.QrState.EXPIRED, a.pollLoginQr("q1"))
     }
 
+    @Test fun qrPollErrorsAreDriverSafeAndPreserveLastQrDiag() = runBlocking {
+        val t = MemTokens().apply { clear() }
+        qrResponses.addAll(listOf(
+            // Missing token on CONFIRMED
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("x-jike-test-header", "1")
+                .addHeader("Set-Cookie", "sid=abc; Path=/")
+                .setBody("""{"status":"CONFIRMED","extraField":"value"}"""),
+            // Unknown status
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"status":"MYSTERY_STATE","debugKey":123}"""),
+            // Non-2xx without toast
+            MockResponse()
+                .setResponseCode(502)
+                .setBody("""{"code":99}"""),
+        ))
+        val a = api(t)
+
+        val missingErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+        assertTrue(a.lastQrDiag.contains("HTTP 200"))
+        assertTrue(a.lastQrDiag.contains("headers=[x-jike-test-header]"))
+        assertTrue(a.lastQrDiag.contains("cookies=[sid]"))
+        assertTrue(a.lastQrDiag.contains("bodyKeys=[extraField]"))
+        assertTrue("User message must not expose raw HTTP/headers/cookies/bodyKeys: ${missingErr.message}",
+            !missingErr.message.orEmpty().contains("HTTP") &&
+                !missingErr.message.orEmpty().contains("headers=") &&
+                !missingErr.message.orEmpty().contains("cookies=") &&
+                !missingErr.message.orEmpty().contains("bodyKeys="))
+
+        val unknownErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+        assertTrue(a.lastQrDiag.contains("status=MYSTERY_STATE"))
+        assertTrue(a.lastQrDiag.contains("bodyKeys=[debugKey]"))
+        assertTrue("User message must not expose raw diagnostics: ${unknownErr.message}",
+            !unknownErr.message.orEmpty().contains("HTTP") &&
+                !unknownErr.message.orEmpty().contains("MYSTERY_STATE") &&
+                !unknownErr.message.orEmpty().contains("bodyKeys="))
+
+        val httpErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+        assertTrue(a.lastQrDiag.contains("HTTP 502"))
+        assertTrue("User message must not expose raw HTTP status code: ${httpErr.message}",
+            !httpErr.message.orEmpty().contains("HTTP 502"))
+    }
+
     @Test fun syncProgressAndPlayedHistoryPayloads() = runBlocking {
         val t = MemTokens().apply { accessToken = "new-access" }
         val a = api(t)

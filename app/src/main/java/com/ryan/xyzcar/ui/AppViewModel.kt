@@ -1,6 +1,10 @@
 package com.ryan.xyzcar.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
@@ -10,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.App
+import com.ryan.xyzcar.data.AuthExpiryNotice
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.api.AuthExpiredException
@@ -171,10 +176,50 @@ class PagedHolder<T>(
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val app = App.instance
     val repo = app.repo
-    val player = PlayerConnection(application)
+    val player = PlayerConnection(application, onPlaybackInitiated = ::onPlaybackInitiated)
+    val authController = AuthSessionController(
+        scope = viewModelScope,
+        createQr = { repo.api.createLoginQr() },
+        pollQr = { id -> repo.api.pollLoginQr(id) },
+        onConfirmed = ::onLoggedIn,
+        networkMonitor = ConnectivityNetworkMonitor(application),
+    )
 
     var loggedIn by mutableStateOf(repo.isLoggedIn)
         private set
+
+    /** 单账号登录过期提示：跨旋转和进程重启保留，直至重新登录成功 */
+    var authExpiryNotice by mutableStateOf(app.local.authExpiryNotice)
+        private set
+
+    /** 首次起播时由 UI 拉起一次性通知权限申请，不阻塞音频播放 */
+    var pendingNotificationPermission by mutableStateOf(false)
+        private set
+
+    private fun onPlaybackInitiated() {
+        if (pendingNotificationPermission) return
+        val granted = Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (Build.VERSION.SDK_INT >= 33 && !app.local.notificationPermissionRequested) {
+                app.local.notificationPermissionRequested = true
+            }
+            return
+        }
+        if (NotificationPermissionGate.shouldRequest(
+                sdkInt = Build.VERSION.SDK_INT,
+                alreadyRequested = app.local.notificationPermissionRequested,
+                alreadyGranted = false,
+            )
+        ) {
+            app.local.notificationPermissionRequested = true
+            pendingNotificationPermission = true
+        }
+    }
+
+    fun consumePendingNotificationPermission() {
+        pendingNotificationPermission = false
+    }
 
     /** 队列存在 prefs 里，改动后 +1 触发界面刷新 */
     var queueVersion by mutableStateOf(0)
@@ -486,11 +531,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelAddAccount() {
         val from = addingFrom ?: return
+        authController.stop()
         addingFrom = null
         changeAccount(from)
     }
 
     fun onLoggedIn() {
+        authController.stop()
+        app.local.authExpiryNotice = null
+        authExpiryNotice = null
         viewModelScope.launch {
             repo.demo = false
             repo.finishLogin()?.let { DebugLog.kv("auth", "profile_after_login_failed", "error" to it.javaClass.simpleName) }
@@ -500,6 +549,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enableDemo() {
+        authController.stop()
+        app.local.authExpiryNotice = null
+        authExpiryNotice = null
         // debug 包有真实内容快照时优先用快照，否则用合成数据
         runCatching {
             app.assets.open("demo_snapshot.json").bufferedReader().use { r ->
@@ -519,8 +571,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (repo.demo || !loggedIn || repo.isLoggedIn || addingFrom != null || switching?.isActive == true) return
         val expired = accounts.firstOrNull { it.id == repo.accountId }
         val next = repo.accounts().firstOrNull { it.loggedIn }
+        val expiredName = expired?.nickname?.ifEmpty { null } ?: "原账号"
+        if (next == null) {
+            val notice = AuthExpiryNotice(accountNickname = expiredName, expiredAtMs = System.currentTimeMillis())
+            app.local.authExpiryNotice = notice
+            authExpiryNotice = notice
+        }
         changeAccount(next?.id) {
-            if (next != null) player.messages.value = "「${expired?.nickname?.ifEmpty { null } ?: "原账号"}」登录已过期，已切换到「${next.nickname.ifEmpty { "小宇宙账号" }}」"
+            if (next != null) player.messages.value = "「$expiredName」登录已过期，已切换到「${next.nickname.ifEmpty { "小宇宙账号" }}」"
         }
     }
 
@@ -540,6 +598,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        authController.stop()
         player.release()
     }
 }

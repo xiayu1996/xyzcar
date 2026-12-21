@@ -1,7 +1,5 @@
 package com.ryan.xyzcar
 
-import android.Manifest
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -63,9 +61,6 @@ class MainActivity : ComponentActivity() {
         DebugLog.log("launch", CarLab.describe(this, intent, if (savedInstanceState == null) "onCreate" else "onCreate_recreated"))
         enableEdgeToEdge()
         if (BuildConfig.DEBUG && (intent.getBooleanExtra("demo", false) || inTestLab())) vm.enableDemo()
-        if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
         setContent {
             CarDisplayScale(vm.chromeScale, configEpoch) {
                 XyzCarTheme(vm.themeMode) {
