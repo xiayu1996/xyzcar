@@ -220,6 +220,94 @@ class PagedHolderTest {
     }
 
     @Test
+    fun retryAfterFailedRefreshWhenEndReachedResendsFirstPageRefresh() {
+        val seenKeys = mutableListOf<kotlinx.serialization.json.JsonElement?>()
+        var failNext = false
+        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
+            seenKeys += key
+            if (failNext) throw IOException("刷新断网")
+            when (seenKeys.size) {
+                1 -> Page(listOf("old1"), null)
+                else -> Page(listOf("fresh1", "fresh2"), JsonPrimitive("k2"))
+            }
+        }
+        h.refresh()
+        assertTrue(h.end)
+        assertEquals(listOf("old1"), h.items.toList())
+
+        failNext = true
+        h.refresh()
+        assertNotNull(h.error)
+        assertTrue(h.end)
+        assertEquals(listOf("old1"), h.items.toList())
+
+        failNext = false
+        h.retry()
+        assertEquals(listOf(null, null, null), seenKeys)
+        assertNull(h.error)
+        assertFalse(h.end)
+        assertEquals(listOf("fresh1", "fresh2"), h.items.toList())
+    }
+
+    @Test
+    fun retryAfterFailedRefreshWithCursorResendsFirstPageInsteadOfLoadMore() {
+        val seenKeys = mutableListOf<kotlinx.serialization.json.JsonElement?>()
+        var failNext = false
+        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
+            seenKeys += key
+            if (failNext) throw IOException("刷新断网")
+            when (seenKeys.size) {
+                1 -> Page(listOf("old1"), JsonPrimitive("oldCursor"))
+                else -> Page(listOf("fresh1"), JsonPrimitive("newCursor"))
+            }
+        }
+        h.refresh()
+        assertFalse(h.end)
+        assertEquals(listOf("old1"), h.items.toList())
+
+        failNext = true
+        h.refresh()
+        assertNotNull(h.error)
+        assertEquals(listOf("old1"), h.items.toList())
+
+        failNext = false
+        h.retry()
+        // 必须重发首页刷新（key == null），不能拿 oldCursor 去翻页
+        assertEquals(listOf(null, null, null), seenKeys)
+        assertNull(h.error)
+        assertEquals(listOf("fresh1"), h.items.toList())
+    }
+
+    @Test
+    fun retryAfterFailedLoadMoreContinuesWithExistingCursor() {
+        val seenKeys = mutableListOf<kotlinx.serialization.json.JsonElement?>()
+        var failNext = false
+        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
+            seenKeys += key
+            if (failNext) throw IOException("翻页断网")
+            when (key) {
+                null -> Page(listOf("p1"), JsonPrimitive("k2"))
+                JsonPrimitive("k2") -> Page(listOf("p2"), null)
+                else -> error("unexpected key: $key")
+            }
+        }
+        h.refresh()
+        assertEquals(listOf("p1"), h.items.toList())
+
+        failNext = true
+        h.loadMore()
+        assertNotNull(h.error)
+        assertEquals(listOf(null, JsonPrimitive("k2")), seenKeys)
+
+        failNext = false
+        h.retry()
+        assertEquals(listOf(null, JsonPrimitive("k2"), JsonPrimitive("k2")), seenKeys)
+        assertNull(h.error)
+        assertTrue(h.end)
+        assertEquals(listOf("p1", "p2"), h.items.toList())
+    }
+
+    @Test
     fun cancelAbortsInFlightLoadAndDropsLateFailure() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {

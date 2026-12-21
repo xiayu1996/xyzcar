@@ -189,6 +189,7 @@ class PagedHolder<T>(
     private var key: JsonElement? = null
     private var job: Job? = null
     private var loadSeq = 0L
+    private var lastFailedReset = false
 
     fun cancel() {
         loadSeq++
@@ -221,8 +222,11 @@ class PagedHolder<T>(
     }
 
     fun retry() {
+        if (loading) return
+        val retryReset = lastFailedReset || !loadedOnce
         uiError = null
-        loadMore()
+        lastFailedReset = false
+        if (retryReset) refresh() else loadMore()
     }
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
@@ -253,6 +257,7 @@ class PagedHolder<T>(
                     end = page.loadMoreKey == null
                 }
                 uiError = null
+                lastFailedReset = false
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
@@ -265,7 +270,9 @@ class PagedHolder<T>(
     private fun fetch(reset: Boolean, pageLoader: suspend (key: JsonElement?) -> Page<T> = loader) {
         val seq = ++loadSeq
         job?.cancel()
-        loading = true; uiError = null
+        loading = true
+        uiError = null
+        lastFailedReset = false
         job = scope.launch {
             try {
                 val page = pageLoader(if (reset) null else key)
@@ -281,6 +288,7 @@ class PagedHolder<T>(
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 ErrorMapper.logDiagnostic("ui", "page_load_failed", e, "reset" to reset)
+                lastFailedReset = reset
                 uiError = ErrorMapper.map(e)
             } finally {
                 if (seq == loadSeq) loading = false

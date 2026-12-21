@@ -207,14 +207,12 @@ private fun AccountColumn(vm: AppViewModel) {
     InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { qrLinkUrl = REPO_URL }
     InfoRow("许可协议", LICENSE_NAME)
     Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp))
-    qrLinkUrl?.let { url ->
-        PhoneQrLinkDialog(
-            url = url,
-            title = "手机扫码查看源码",
-            subtitle = "车机端不直接打开外部网页，请使用手机扫描二维码访问项目仓库。",
-            onClose = { qrLinkUrl = null },
-        )
-    }
+    PhoneQrLinkDialog(
+        url = qrLinkUrl,
+        title = "手机扫码查看源码",
+        subtitle = "车机端不直接打开外部网页，请使用手机扫描二维码访问项目仓库。",
+        onClose = { qrLinkUrl = null },
+    )
 }
 
 @Composable

@@ -1,5 +1,12 @@
 package com.ryan.xyzcar.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,7 +25,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,38 +45,66 @@ import com.ryan.xyzcar.ui.theme.Dims
 /**
  * 车机外部链接手机扫码接力弹窗：
  * - 复用现有 [qrMatrix] 与 [QrMatrixCanvas]，不依赖第三方库；
- * - 布局与 [LanShareDialog] 一致：横屏左侧（驾驶位一侧）为说明与大触控关闭按钮（≥64dp），右侧为白底黑码二维码；
+ * - 布局与 [LanShareDialog] 一致：横屏左侧（驾驶位一侧）为可滚动说明区与固定底部大触控关闭按钮（≥64dp），右侧为白底黑码二维码；
+ * - 显式淡入/缩放进退场动画并在退场期间保留上一帧内容；
  * - 不拉起外部浏览器 Intent，确保无浏览器车机不静默失败且不丢失应用焦点。
  */
 @Composable
 internal fun PhoneQrLinkDialog(
-    url: String,
+    url: String?,
     onClose: () -> Unit,
     title: String = "手机扫码打开链接",
     subtitle: String = "车机端不直接打开外部网页，请使用手机扫描二维码查看。",
 ) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val matrix = remember(url) {
-            runCatching { qrMatrix(url, ErrorCorrectionLevel.M, margin = 2) }.getOrNull()
+    var renderedUrl by remember { mutableStateOf(url) }
+    if (url != null) renderedUrl = url
+
+    val visibleState = remember { MutableTransitionState(false) }
+    LaunchedEffect(url) {
+        visibleState.targetState = url != null
+    }
+    LaunchedEffect(url, visibleState.isIdle, visibleState.currentState) {
+        if (url == null && visibleState.isIdle && !visibleState.currentState) {
+            renderedUrl = null
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-            val sideBySide = maxWidth >= 740.dp
-            val qrSize = if (sideBySide) {
-                minOf(320.dp, (maxWidth - 140.dp) * 0.44f, (maxHeight - 80.dp).coerceAtLeast(180.dp))
-            } else {
-                minOf(260.dp, (maxWidth - 72.dp).coerceAtLeast(160.dp), (maxHeight * 0.42f).coerceAtLeast(160.dp))
-            }
-            val infoCol: @Composable (Modifier) -> Unit = { m ->
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = m) {
+    }
+
+    val activeUrl = renderedUrl ?: return
+    val showDialog = url != null || visibleState.currentState || !visibleState.isIdle
+    if (!showDialog) return
+
+    Dialog(
+        onDismissRequest = { if (url != null) onClose() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        val matrix = remember(activeUrl) {
+            runCatching { qrMatrix(activeUrl, ErrorCorrectionLevel.M, margin = 2) }.getOrNull()
+        }
+        AnimatedVisibility(
+            visibleState = visibleState,
+            enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
+        ) {
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                val sideBySide = maxWidth >= 740.dp
+                val cardMaxHeight = maxHeight.coerceAtLeast(240.dp)
+                val qrSize = if (sideBySide) {
+                    minOf(320.dp, (maxWidth - 140.dp) * 0.44f, (cardMaxHeight - 56.dp).coerceAtLeast(160.dp))
+                } else {
+                    minOf(260.dp, (maxWidth - 72.dp).coerceAtLeast(160.dp), (cardMaxHeight * 0.40f).coerceAtLeast(148.dp))
+                }
+                val infoText: @Composable () -> Unit = {
                     Text(title, style = MaterialTheme.typography.headlineSmall, color = Color(0xFF161517))
                     Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color(0xFF5C5B61))
                     Text(
-                        url,
+                        activeUrl,
                         style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
                         color = Color(0xFF161517),
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                val closeButton: @Composable () -> Unit = {
                     OutlinedButton(
                         onClick = onClose,
                         modifier = Modifier.fillMaxWidth().heightIn(min = Dims.touch),
@@ -73,50 +112,82 @@ internal fun PhoneQrLinkDialog(
                         Text("关闭", style = MaterialTheme.typography.titleMedium)
                     }
                 }
-            }
-            val qrCanvas: @Composable () -> Unit = {
-                if (matrix != null) {
-                    QrMatrixCanvas(matrix, Modifier.size(qrSize))
-                } else {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(qrSize)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFFF2F3F5))
-                            .padding(16.dp),
-                    ) {
-                        Text(
-                            "链接过长，暂无法生成二维码",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFF5C5B61),
-                        )
+                val qrCanvas: @Composable () -> Unit = {
+                    if (matrix != null) {
+                        QrMatrixCanvas(matrix, Modifier.size(qrSize))
+                    } else {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(qrSize)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFFF2F3F5))
+                                .padding(16.dp),
+                        ) {
+                            Text(
+                                "链接过长，暂无法生成二维码",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFF5C5B61),
+                            )
+                        }
                     }
                 }
-            }
-            if (sideBySide) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(32.dp),
-                    modifier = Modifier.clip(RoundedCornerShape(24.dp)).background(Color.White).padding(28.dp),
-                ) {
-                    infoCol(Modifier.widthIn(min = 260.dp, max = 380.dp))
-                    qrCanvas()
-                }
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier
-                        .widthIn(max = 520.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color.White)
-                        .verticalScroll(rememberScrollState())
-                        .padding(24.dp),
-                ) {
-                    qrCanvas()
-                    infoCol(Modifier.fillMaxWidth())
+                if (sideBySide) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(32.dp),
+                        modifier = Modifier
+                            .heightIn(max = cardMaxHeight)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.White)
+                            .padding(28.dp),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.widthIn(min = 260.dp, max = 380.dp),
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                infoText()
+                            }
+                            closeButton()
+                        }
+                        qrCanvas()
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier
+                            .widthIn(max = 520.dp)
+                            .fillMaxWidth()
+                            .heightIn(max = cardMaxHeight)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.White)
+                            .padding(24.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            qrCanvas()
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                infoText()
+                            }
+                        }
+                        closeButton()
+                    }
                 }
             }
         }

@@ -176,12 +176,10 @@ internal fun ShownotesView(
             ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, onSeek)
         }
     }
-    qrLinkUrl?.let { url ->
-        PhoneQrLinkDialog(
-            url = url,
-            onClose = { qrLinkUrl = null },
-        )
-    }
+    PhoneQrLinkDialog(
+        url = qrLinkUrl,
+        onClose = { qrLinkUrl = null },
+    )
 }
 
 @Composable
