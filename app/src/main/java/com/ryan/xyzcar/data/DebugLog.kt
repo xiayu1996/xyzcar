@@ -114,7 +114,7 @@ object DebugLog {
     }
 
     private fun formatKv(event: String, pairs: Array<out Pair<String, Any?>>): String =
-        (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v) }).joinToString(" ")
+        (listOf(event) + pairs.map { (k, v) -> "$k=" + fmtValue(v?.let { redact(it.toString()) }) }).joinToString(" ")
 
     fun log(tag: String, msg: String) {
         val timestampMs = System.currentTimeMillis()
@@ -189,12 +189,6 @@ object DebugLog {
         "(?i)\\b(authorization)([\"']?[ \\t]*[=:][ \\t]*[\"']?)(?:(?:bearer|basic|digest|token)[ \\t]+)?[^\\s&,;\"'\\r\\n]+",
     )
     private val BEARER = Regex("(?i)\\b(bearer)([ \\t]+)[^\\s,;\"'\\r\\n]+")
-    private val COOKIE = Regex(
-        "(?i)\\b((?:set-)?cookie)\\b([\"']?[ \\t]*[=:][ \\t]*)" +
-            "(?:(\")(?:\\\\.|[^\"\\\\\\r\\n])*\"(?=[,}\\]]|[ \\t]+(?![;=])|[\\r\\n]|$)" +
-            "|(')(?:\\\\.|[^'\\\\\\r\\n])*'(?=[,}\\]]|[ \\t]+(?![;=])|[\\r\\n]|$)" +
-            "|[^\\r\\n]+)",
-    )
     private val SECRET_KV = Regex("(?i)((?:access|refresh)?_?token|authorization|x-jike-[a-z-]+|password|cookie|imei|iccid|serial|vin|mobile|phone)([\"']?\\s*[=:]\\s*[\"']?)[^\\s&,;\"']+")
     private val JWT = Regex("eyJ[\\w-]{8,}\\.[\\w-]{8,}\\.[\\w-]+")
     private val PHONE = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
@@ -204,14 +198,195 @@ object DebugLog {
     private val VIN = Regex("\\b[A-HJ-NPR-Z0-9]{17}\\b")
     private val LONG_DIGITS = Regex("(?<![\\d.])\\d{14,20}(?![\\d.])")
 
-    /** 兜底脱敏：token、Authorization/Bearer、Cookie、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
-    fun redact(s: String): String = s
-        .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
-        .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" }
-        .replace(COOKIE) {
-            val quote = it.groupValues[3].ifEmpty { it.groupValues[4] }
-            it.groupValues[1] + it.groupValues[2] + quote + "***" + quote
+    private fun isWordChar(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
+
+    private fun isHorizontalSpace(c: Char): Boolean = c == ' ' || c == '\t'
+
+    private fun isAnySpace(c: Char): Boolean = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+
+    private fun matchCookieKeyAt(s: String, start: Int): Int {
+        if (start > 0 && isWordChar(s[start - 1])) return -1
+        val keyLen = when {
+            s.regionMatches(start, "set-cookie", 0, 10, ignoreCase = true) -> 10
+            s.regionMatches(start, "cookie", 0, 6, ignoreCase = true) -> 6
+            else -> return -1
         }
+        val end = start + keyLen
+        if (end < s.length && isWordChar(s[end])) return -1
+        return end
+    }
+
+    /**
+     * Linear O(n) scanner for Cookie / Set-Cookie values (both quoted JSON/kv values and HTTP headers).
+     * Avoids regex backtracking and JVM StackOverflowError on long quoted cookie strings.
+     */
+    private fun redactCookies(s: String): String {
+        val len = s.length
+        var out: StringBuilder? = null
+        var copyFrom = 0
+        var i = 0
+
+        while (i < len) {
+            val c = s[i]
+            if (c != 'c' && c != 'C' && c != 's' && c != 'S') {
+                i++
+                continue
+            }
+            val keyEnd = matchCookieKeyAt(s, i)
+            if (keyEnd < 0) {
+                i++
+                continue
+            }
+
+            val keyQuote = if (i > 0 && (s[i - 1] == '"' || s[i - 1] == '\'')) s[i - 1] else '\u0000'
+            var p = keyEnd
+            val hasClosingKeyQuote = keyQuote != '\u0000' && p < len && s[p] == keyQuote
+            if (hasClosingKeyQuote) p++
+
+            while (p < len && (if (hasClosingKeyQuote) isAnySpace(s[p]) else isHorizontalSpace(s[p]))) {
+                p++
+            }
+            if (p >= len || (s[p] != ':' && s[p] != '=')) {
+                i = keyEnd
+                continue
+            }
+            val sep = s[p]
+            p++
+
+            while (p < len && isHorizontalSpace(s[p])) {
+                p++
+            }
+            if (p >= len) {
+                i = p
+                continue
+            }
+
+            var valStart = p
+            if (s[p] == '\r' || s[p] == '\n') {
+                if (sep == ':' || hasClosingKeyQuote) {
+                    var qPos = p
+                    while (qPos < len && isAnySpace(s[qPos])) qPos++
+                    if (qPos < len && (s[qPos] == '"' || s[qPos] == '\'')) {
+                        valStart = qPos
+                    } else {
+                        i = p
+                        continue
+                    }
+                } else {
+                    i = p
+                    continue
+                }
+            }
+
+            val firstChar = s[valStart]
+            if (firstChar == '"' || firstChar == '\'') {
+                var j = valStart + 1
+                var closedAt = -1
+                while (j < len) {
+                    val ch = s[j]
+                    if (ch == '\\' && j + 1 < len) {
+                        j += 2
+                        continue
+                    }
+                    if (ch == firstChar) {
+                        closedAt = j
+                        break
+                    }
+                    if (ch == '\r' || ch == '\n') break
+                    j++
+                }
+                if (closedAt >= 0) {
+                    var afterWs = closedAt + 1
+                    while (afterWs < len && isHorizontalSpace(s[afterWs])) afterWs++
+                    val isHeaderContinuation = afterWs < len && (s[afterWs] == ';' || s[afterWs] == '=')
+                    val isStructuralEnd = !isHeaderContinuation && (
+                        afterWs == len ||
+                            s[afterWs] == ',' ||
+                            s[afterWs] == '}' ||
+                            s[afterWs] == ']' ||
+                            s[afterWs] == '\r' ||
+                            s[afterWs] == '\n' ||
+                            afterWs > closedAt + 1
+                        )
+                    if (isStructuralEnd) {
+                        val sb = out ?: StringBuilder(len).also { out = it }
+                        sb.append(s, copyFrom, valStart)
+                        sb.append(firstChar).append("***").append(firstChar)
+                        copyFrom = closedAt + 1
+                        i = copyFrom
+                        continue
+                    }
+                }
+            }
+
+            var k = valStart
+            var inQuote = '\u0000'
+            var valEnd = len
+            while (k < len) {
+                val ch = s[k]
+                if (ch == '\r' || ch == '\n') {
+                    valEnd = k
+                    break
+                }
+                if (inQuote != '\u0000') {
+                    if (ch == '\\' && k + 1 < len) {
+                        k += 2
+                        continue
+                    }
+                    if (ch == inQuote) {
+                        inQuote = '\u0000'
+                    }
+                    k++
+                    continue
+                }
+                if ((ch == '"' || ch == '\'') &&
+                    (k == valStart || s[k - 1] == '=' || s[k - 1] == ':' || isHorizontalSpace(s[k - 1]))
+                ) {
+                    inQuote = ch
+                    k++
+                    continue
+                }
+                if (ch == '"' && k > valStart) {
+                    valEnd = k
+                    break
+                }
+                if (ch == '|' &&
+                    k > valStart &&
+                    isHorizontalSpace(s[k - 1]) &&
+                    (k + 1 == len || isHorizontalSpace(s[k + 1]))
+                ) {
+                    var trimEnd = k
+                    while (trimEnd > valStart && isHorizontalSpace(s[trimEnd - 1])) {
+                        trimEnd--
+                    }
+                    valEnd = trimEnd
+                    break
+                }
+                k++
+            }
+            if (valEnd > valStart) {
+                val sb = out ?: StringBuilder(len).also { out = it }
+                sb.append(s, copyFrom, valStart)
+                sb.append("***")
+                copyFrom = valEnd
+                i = copyFrom
+            } else {
+                i = valStart
+            }
+        }
+
+        val sb = out ?: return s
+        sb.append(s, copyFrom, len)
+        return sb.toString()
+    }
+
+    /** 兜底脱敏：token、Authorization/Bearer、Cookie、JWT、手机号、邮箱、MAC、IP、VIN 车架号、14~20 位数字串（IMEI/ICCID） */
+    fun redact(s: String): String = redactCookies(
+        s
+            .replace(AUTH_HEADER) { it.groupValues[1] + it.groupValues[2] + "***" }
+            .replace(BEARER) { it.groupValues[1] + it.groupValues[2] + "***" },
+    )
         .replace(SECRET_KV) { it.groupValues[1] + it.groupValues[2] + "***" }
         .replace(JWT, "<jwt>")
         .replace(PHONE, "<phone>")

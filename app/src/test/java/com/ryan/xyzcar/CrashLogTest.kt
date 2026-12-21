@@ -280,10 +280,91 @@ class CrashLogTest {
         assertEquals("Cookie: ***", DebugLog.redact("Cookie: sid=PART_1|PART_2; auth=PART_3|PART_4"))
         assertEquals("Set-Cookie: ***", DebugLog.redact("Set-Cookie: sid=PART_1|PART_2; HttpOnly"))
         assertEquals("Cookie: ***", DebugLog.redact("Cookie: \"MARKER_A\"; auth=MARKER_B"))
+        assertEquals("Cookie: ***", DebugLog.redact("Cookie: \"A\"  ; auth=B"))
+        assertEquals("Cookie: *** | stack=ok", DebugLog.redact("Cookie: sid=A | stack=ok"))
+        assertEquals("{\"cookie\":\"***\"}", DebugLog.redact("{\"cookie\":\"sid=A'}; auth=B\"}"))
+        assertEquals("\"cookie\":\n  \"***\"", DebugLog.redact("\"cookie\":\n  \"sid=A; auth=B\""))
         assertEquals(
             "\"Cookie\": \"***\", \"Host\": \"safe.example.com\"",
             DebugLog.redact("\"Cookie\": \"sid=\\\"MARKER_A\\\"; auth=MARKER_B\", \"Host\": \"safe.example.com\""),
         )
+    }
+
+    @Test
+    fun redactsDoubleSpaceSingleQuoteMultilineAnd32KbCookiesInBothOutputs() {
+        val internalDir = tempFolder.newFolder("internal-cookie-r3")
+        val ctx = stubContext(internalDir, externalDir = null)
+
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        DebugLog.init(ctx)
+        CrashLog.install(ctx)
+
+        val longPayload = "A".repeat(32_768)
+        val longJsonCookie = "\"Cookie\": \"sid=$longPayload; auth=LONG_JSON_SECRET\", \"Host\": \"long-json.example.com\""
+        val longHeaderCookie = "Cookie: \"$longPayload\"  ; auth=LONG_HEADER_SECRET"
+
+        val error = RuntimeException(
+            "Cookie: \"DBL_SPACE_A\"  ; auth=DBL_SPACE_B\n" +
+                "{\"cookie\":\"sid=JSON_SQUOTE_A'}; auth=JSON_SQUOTE_B\"}\n" +
+                "\"cookie\":\n  \"sid=MULTILINE_A; auth=MULTILINE_B\"\n" +
+                "Cookie: sid=DIAG_SECRET | stack=ok\n" +
+                "$longJsonCookie\n" +
+                longHeaderCookie,
+        )
+
+        Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread("cookie-r3-worker"), error)
+
+        // Also exercise direct DebugLog.kv path where fmtValue() runs on raw field values.
+        DebugLog.kv(
+            "net",
+            "cookie_edge",
+            "dbl" to "Cookie: \"KV_DBL_A\"  ; auth=KV_DBL_B",
+            "squote" to "{\"cookie\":\"sid=KV_SQUOTE_A'}; auth=KV_SQUOTE_B\"}",
+            "multiline" to "\"cookie\":\n  \"sid=KV_MULTI_A; auth=KV_MULTI_B\"",
+            "diag" to "Cookie: sid=KV_DIAG_SECRET | stack=ok",
+            "longJson" to "\"Cookie\": \"sid=$longPayload; auth=KV_LONG_SECRET\", \"Host\": \"kv-long.example.com\"",
+        )
+        assertTrue(DebugLog.flush())
+
+        val crashFile = File(internalDir, "crash").listFiles().orEmpty().single()
+        val crashContent = crashFile.readText()
+        val debugLogContent = DebugLog.read()
+
+        val crashSecrets = listOf(
+            "DBL_SPACE_A",
+            "DBL_SPACE_B",
+            "JSON_SQUOTE_A",
+            "JSON_SQUOTE_B",
+            "MULTILINE_A",
+            "MULTILINE_B",
+            "DIAG_SECRET",
+            "LONG_JSON_SECRET",
+            "LONG_HEADER_SECRET",
+            "AAAAAAAAAAAA",
+        )
+        for (secret in crashSecrets) {
+            assertFalse("Crash file leaked $secret:\n$crashContent", crashContent.contains(secret))
+            assertFalse("DebugLog leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+
+        val kvSecrets = listOf(
+            "KV_DBL_A",
+            "KV_DBL_B",
+            "KV_SQUOTE_A",
+            "KV_SQUOTE_B",
+            "KV_MULTI_A",
+            "KV_MULTI_B",
+            "KV_DIAG_SECRET",
+            "KV_LONG_SECRET",
+        )
+        for (secret in kvSecrets) {
+            assertFalse("DebugLog.kv leaked $secret:\n$debugLogContent", debugLogContent.contains(secret))
+        }
+
+        assertTrue("Crash file should preserve trailing diagnostic field:\n$crashContent", crashContent.contains("Cookie: *** | stack=ok"))
+        assertTrue("Crash file should preserve Host after 32KB JSON cookie:\n$crashContent", crashContent.contains("\"Host\": \"long-json.example.com\""))
+        assertTrue("DebugLog should preserve trailing diagnostic field:\n$debugLogContent", debugLogContent.contains("Cookie: *** | stack=ok"))
+        assertTrue("DebugLog.kv should preserve Host after 32KB JSON cookie:\n$debugLogContent", debugLogContent.contains("'Host': 'kv-long.example.com'"))
     }
 
     @Test

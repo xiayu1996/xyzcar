@@ -28,8 +28,9 @@ object CrashLog {
 
     private fun persistCrash(dir: File, t: Thread, e: Throwable, deadlineNs: Long) {
         val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val stack = e.stackTraceToString()
-        val report = DebugLog.redact("thread=${t.name}\n$stack")
+        val redactedThread = DebugLog.redact(t.name)
+        val redactedStack = DebugLog.redact(e.stackTraceToString())
+        val report = "thread=$redactedThread\n$redactedStack"
         runCatching {
             val file = File(dir, "crash-$ts.txt")
             val customWriter = writeFileForTest
@@ -43,8 +44,8 @@ object CrashLog {
             DebugLog.kvAndFlush(
                 "crash",
                 "uncaught",
-                "thread" to t.name,
-                "stack" to stack.lines().take(12).joinToString(" | ") { it.trim() },
+                "thread" to redactedThread,
+                "stack" to redactedStack.lines().take(12).joinToString(" | ") { it.trim() },
                 timeoutMs = remainingMs(deadlineNs),
             )
         }
