@@ -22,7 +22,9 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CountDownLatch
 import okhttp3.mockwebserver.Dispatcher
@@ -494,56 +496,70 @@ class SyncRetryAndErrorTest {
                 store = store,
                 ioScope = scope,
                 mainScope = scope,
-                retryDelaysMs = longArrayOf(30L, 30L, 30L, 30L),
+                retryDelaysMs = longArrayOf(120L, 120L, 120L, 120L),
             )
-            coord.onForeground()
-            coord.attachEngine(engine)
+            withContext(mainDispatcher) {
+                coord.onForeground()
+                coord.attachEngine(engine)
+            }
 
             // 1. 冲突提示弹出后启动重试循环；关闭提示后应立刻升级 UserOverride 并停止重试轮询
-            kotlinx.coroutines.withTimeout(2_000L) {
-                while (coord.notice.value == null) delay(5)
+            val notice1 = kotlinx.coroutines.withTimeout(2_000L) {
+                coord.notice.first { it != null }!!
             }
-            val notice1 = coord.notice.value!!
-            coord.dismissNotice(notice1.id)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.UserOverride, coord.activeSession?.authority)
-            val callsAfterDismiss = snapshotCalls.get()
-            delay(150)
+            val callsAfterDismiss = withContext(mainDispatcher) {
+                coord.dismissNotice(notice1.id)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.UserOverride, coord.activeSession?.authority)
+                snapshotCalls.get()
+            }
+            delay(300)
             assertEquals(callsAfterDismiss, snapshotCalls.get())
 
             // 2. 再次遇到冲突提示并通过 applyNoticeAction 采纳后，同样应立即停止重试轮询
-            coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
-            snapshotProvider = {
-                Repository.RemoteSyncSnapshot(
-                    latest = PlaybackSync.RemotePlayed(epA, 600, t3),
-                    queriedEids = setOf("eA"),
-                    rawProgressMap = mapOf("eA" to (600 to "2026-12-17T10:00:00.000Z")),
-                )
+            withContext(mainDispatcher) {
+                coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
+                snapshotProvider = {
+                    Repository.RemoteSyncSnapshot(
+                        latest = PlaybackSync.RemotePlayed(epA, 600, t3),
+                        queriedEids = setOf("eA"),
+                        rawProgressMap = mapOf("eA" to (600 to "2026-12-17T10:00:00.000Z")),
+                    )
+                }
+                coord.onNetworkAvailable()
             }
-            coord.onNetworkAvailable()
-            kotlinx.coroutines.withTimeout(2_000L) {
-                while (coord.notice.value == null) delay(5)
+            val notice2 = kotlinx.coroutines.withTimeout(2_000L) {
+                coord.notice.first { it != null }!!
             }
-            coord.applyNoticeAction(coord.notice.value!!.id)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.Verified, coord.activeSession?.authority)
-            val callsAfterApply = snapshotCalls.get()
-            delay(150)
+            val callsAfterApply = withContext(mainDispatcher) {
+                coord.applyNoticeAction(notice2.id)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.Verified, coord.activeSession?.authority)
+                snapshotCalls.get()
+            }
+            delay(300)
             assertEquals(callsAfterApply, snapshotCalls.get())
 
             // 3. StayUnverified（缺服务端时间戳）不弹冲突提示，继续保持 Unverified 并按退避重试
-            coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
-            snapshotProvider = {
-                Repository.RemoteSyncSnapshot(
-                    latest = PlaybackSync.RemotePlayed(epA, 600, 0L),
-                    queriedEids = setOf("eA"),
-                    rawProgressMap = mapOf("eA" to (600 to "")),
-                )
+            val callsBeforeStay = withContext(mainDispatcher) {
+                coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t1, 1800)
+                snapshotProvider = {
+                    Repository.RemoteSyncSnapshot(
+                        latest = PlaybackSync.RemotePlayed(epA, 600, 0L),
+                        queriedEids = setOf("eA"),
+                        rawProgressMap = mapOf("eA" to (600 to "")),
+                    )
+                }
+                val before = snapshotCalls.get()
+                coord.onNetworkAvailable()
+                before
             }
-            val callsBeforeStay = snapshotCalls.get()
-            coord.onNetworkAvailable()
-            delay(130)
-            assertNull(coord.notice.value)
-            assertEquals(com.ryan.xyzcar.player.WriteAuthority.Unverified, coord.activeSession?.authority)
-            assertTrue("expected retry loop to keep polling on StayUnverified", snapshotCalls.get() >= callsBeforeStay + 2)
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (snapshotCalls.get() < callsBeforeStay + 2) delay(10)
+            }
+            withContext(mainDispatcher) {
+                assertNull(coord.notice.value)
+                assertEquals(com.ryan.xyzcar.player.WriteAuthority.Unverified, coord.activeSession?.authority)
+                assertTrue("expected retry loop to keep polling on StayUnverified", snapshotCalls.get() >= callsBeforeStay + 2)
+            }
         } finally {
             scope.cancel()
             mainExecutor.shutdownNow()
