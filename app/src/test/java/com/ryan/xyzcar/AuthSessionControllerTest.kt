@@ -1,6 +1,12 @@
 package com.ryan.xyzcar
 
+import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.KeyValue
 import com.ryan.xyzcar.data.Page
+import com.ryan.xyzcar.data.PendingProgress
+import com.ryan.xyzcar.data.RepoLocalStore
+import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.AuthSessionController
@@ -12,13 +18,20 @@ import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.QrLifecycleState
 import com.ryan.xyzcar.ui.evaluateLoginCompletion
 import com.ryan.xyzcar.ui.qrErrorText
+import com.ryan.xyzcar.ui.runLoginCompletion
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -28,6 +41,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class AuthSessionControllerTest {
 
@@ -701,6 +715,187 @@ class AuthSessionControllerTest {
             scope.cancel()
             mainDispatcher.close()
             mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun cancelAddAccountDuringInFlightProfileDoesNotPollutePendingCompletionOrNextLogin() = runBlocking {
+        val profileStarted = CountDownLatch(1)
+        val releaseProfile = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/profile/get" -> {
+                    profileStarted.countDown()
+                    releaseProfile.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"data":{"uid":"u2","nickname":"新账号"}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val memKv = object : KeyValue {
+                private val map = HashMap<String, String>()
+                override fun get(key: String): String? = synchronized(map) { map[key] }
+                override fun put(vararg pairs: Pair<String, String?>) = synchronized(map) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = AccountStore(memKv).apply { save("acc1-tok", "acc1-ref") }
+            val local = object : RepoLocalStore {
+                override val pendingProgress: List<PendingProgress> = emptyList()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) = Unit
+                override fun dropAccount(id: String) = Unit
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            // Simulate entering "add account" flow (active account switched to null)
+            repo.switchAccount(null)
+
+            val network = FakeNetworkMonitor(online = true, emitOnRegister = true)
+            val createCount = AtomicInteger()
+            val errorCount = AtomicInteger()
+            val successCount = AtomicInteger()
+            val qr1 = XyzApi.LoginQr("qr-add-1", "https://h5.example/add-1")
+            val qr2 = XyzApi.LoginQr("qr-add-2", "https://h5.example/add-2")
+            val holdQr2 = CompletableDeferred<Unit>()
+            val completionJob = AtomicReference<Job?>(null)
+            lateinit var controller: AuthSessionController
+
+            controller = AuthSessionController(
+                scope = scope,
+                createQr = {
+                    if (createCount.incrementAndGet() == 1) qr1 else qr2
+                },
+                pollQr = { id, commit ->
+                    if (id == qr1.id) {
+                        val committed = commit { accounts.saveLogin("acc2-tok", "acc2-ref") }
+                        if (committed) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                    } else {
+                        holdQr2.await()
+                        XyzApi.QrState.WAITING
+                    }
+                },
+                onConfirmed = {
+                    val epoch = controller.currentResetEpoch()
+                    val nextJob = scope.launch {
+                        runLoginCompletion(
+                            authController = controller,
+                            expectedResetEpoch = epoch,
+                            finishLogin = { repo.finishLogin() },
+                            isLoggedIn = { repo.isLoggedIn },
+                            onError = { errorCount.incrementAndGet() },
+                            onSuccess = { successCount.incrementAndGet() },
+                        )
+                    }
+                    completionJob.getAndSet(nextJob)?.cancel()
+                },
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            assertTrue("Expected /v1/profile/get to start", profileStarted.await(2, TimeUnit.SECONDS))
+
+            // User cancels "add account" while /v1/profile/get is in flight
+            val job = completionJob.get()!!
+            job.cancel()
+            controller.reset()
+            job.join()
+
+            assertTrue("finishLogin() must propagate CancellationException", job.isCancelled)
+            assertEquals("Cancelled finishLogin() must not report error", 0, errorCount.get())
+            assertEquals("Cancelled finishLogin() must not complete login", 0, successCount.get())
+
+            // Re-entering LoginScreen must create a fresh QR (pendingCompletion must NOT be set)
+            controller.start()
+            awaitUntil {
+                val s = controller.state.value
+                s is QrLifecycleState.Ready && s.qr == qr2 && s.state == XyzApi.QrState.WAITING
+            }
+            assertEquals("Next LoginScreen entry must create a fresh QR", 2, createCount.get())
+            controller.reset()
+        } finally {
+            releaseProfile.countDown()
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun staleCompletionFailureAfterResetDoesNotSetPendingCompletion() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true, emitOnRegister = true)
+            val createCount = AtomicInteger()
+            val qr1 = XyzApi.LoginQr("qr-stale-1", "https://h5.example/stale-1")
+            val qr2 = XyzApi.LoginQr("qr-stale-2", "https://h5.example/stale-2")
+            val holdQr2 = CompletableDeferred<Unit>()
+            val finishStarted = CompletableDeferred<Unit>()
+            val releaseFinish = CompletableDeferred<Unit>()
+            lateinit var controller: AuthSessionController
+
+            controller = AuthSessionController(
+                scope = scope,
+                createQr = { if (createCount.incrementAndGet() == 1) qr1 else qr2 },
+                pollQr = { id, commit ->
+                    if (id == qr1.id) {
+                        if (commit { true }) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                    } else {
+                        holdQr2.await()
+                        XyzApi.QrState.WAITING
+                    }
+                },
+                onConfirmed = {},
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            awaitUntil { createCount.get() == 1 }
+            val staleEpoch = controller.currentResetEpoch()
+
+            // Simulate a completion coroutine that returns an IOException after reset() already incremented resetEpoch
+            val completionJob = scope.launch {
+                runLoginCompletion(
+                    authController = controller,
+                    expectedResetEpoch = staleEpoch,
+                    finishLogin = {
+                        finishStarted.complete(Unit)
+                        releaseFinish.await()
+                        IOException("late network error")
+                    },
+                    isLoggedIn = { true },
+                    onSuccess = {},
+                )
+            }
+            finishStarted.await()
+            controller.reset()
+            releaseFinish.complete(Unit)
+            completionJob.join()
+
+            // Direct failAndRecover with stale epoch must also be rejected
+            assertFalse(controller.failAndRecover("stale", retryCompletion = true, expectedResetEpoch = staleEpoch))
+
+            // Next LoginScreen entry must create qr2 instead of skipping QR creation
+            controller.start()
+            awaitUntil {
+                val s = controller.state.value
+                s is QrLifecycleState.Ready && s.qr == qr2 && s.state == XyzApi.QrState.WAITING
+            }
+            assertEquals(2, createCount.get())
+            controller.reset()
+        } finally {
+            scope.cancel()
         }
     }
 }

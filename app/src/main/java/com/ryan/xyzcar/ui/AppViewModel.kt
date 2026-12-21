@@ -19,11 +19,14 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.player.PlayerConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import com.ryan.xyzcar.BuildConfig
 import com.ryan.xyzcar.data.Updater
 import com.ryan.xyzcar.data.PublicFiles
@@ -574,34 +577,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onLoggedIn() {
+        val epoch = authController.currentResetEpoch()
         loginCompletionJob?.cancel()
         loginCompletionJob = viewModelScope.launch {
             repo.demo = false
-            val err = try {
-                repo.finishLogin()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                e
-            }
-            if (err != null) {
-                DebugLog.kv("auth", "profile_after_login_failed", "error" to err.javaClass.simpleName)
-            }
-            when (val result = evaluateLoginCompletion(err, repo.isLoggedIn)) {
-                LoginCompletionResult.Success -> {
-                    authController.reset()
+            runLoginCompletion(
+                authController = authController,
+                expectedResetEpoch = epoch,
+                finishLogin = { repo.finishLogin() },
+                isLoggedIn = { repo.isLoggedIn },
+                onError = { err ->
+                    DebugLog.kv("auth", "profile_after_login_failed", "error" to err.javaClass.simpleName)
+                },
+                onSuccess = {
                     app.local.authExpiryNotice = null
                     authExpiryNotice = null
                     addingFrom = null
                     enterAccount()
-                }
-                is LoginCompletionResult.RetryCompletion -> {
-                    authController.failAndRecover(result.message, retryCompletion = true)
-                }
-                is LoginCompletionResult.RestartQr -> {
-                    authController.failAndRecover(result.message, retryCompletion = false)
-                }
-            }
+                },
+            )
         }
     }
 
@@ -659,6 +653,47 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         authController.reset()
         player.release()
+    }
+}
+
+internal suspend fun runLoginCompletion(
+    authController: AuthSessionController,
+    expectedResetEpoch: Long,
+    finishLogin: suspend () -> Throwable?,
+    isLoggedIn: () -> Boolean,
+    onError: (Throwable) -> Unit = {},
+    onSuccess: () -> Unit,
+) {
+    val err = try {
+        finishLogin()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        e
+    }
+    coroutineContext.ensureActive()
+    if (!authController.isResetEpochCurrent(expectedResetEpoch)) return
+    if (err != null) onError(err)
+    when (val result = evaluateLoginCompletion(err, isLoggedIn())) {
+        LoginCompletionResult.Success -> {
+            if (!authController.isResetEpochCurrent(expectedResetEpoch)) return
+            authController.reset()
+            onSuccess()
+        }
+        is LoginCompletionResult.RetryCompletion -> {
+            authController.failAndRecover(
+                message = result.message,
+                retryCompletion = true,
+                expectedResetEpoch = expectedResetEpoch,
+            )
+        }
+        is LoginCompletionResult.RestartQr -> {
+            authController.failAndRecover(
+                message = result.message,
+                retryCompletion = false,
+                expectedResetEpoch = expectedResetEpoch,
+            )
+        }
     }
 }
 

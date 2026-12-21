@@ -189,9 +189,18 @@ class AuthSessionController(
         unregisterNetwork()
     }
 
+    fun currentResetEpoch(): Long = synchronized(stateLock) { resetEpoch }
+
+    fun isResetEpochCurrent(epoch: Long): Boolean = synchronized(stateLock) { resetEpoch == epoch }
+
     /** 登录确认后的收尾校验失败时恢复到可重试失败态，避免界面卡在「登录成功，正在进入…」 */
-    fun failAndRecover(message: String, retryCompletion: Boolean = false) {
+    fun failAndRecover(
+        message: String,
+        retryCompletion: Boolean = false,
+        expectedResetEpoch: Long? = null,
+    ): Boolean {
         val shouldListenNetwork = synchronized(stateLock) {
+            if (expectedResetEpoch != null && resetEpoch != expectedResetEpoch) return false
             confirming = false
             pendingCompletion = retryCompletion
             if (!retryCompletion) autoCompletionAttempts = 0
@@ -201,11 +210,14 @@ class AuthSessionController(
         }
         workJob?.cancel()
         workJob = null
-        _state.value = QrLifecycleState.Failed(
-            message = message,
-            waitingForNetwork = !networkMonitor.isOnline(),
-        )
-        if (shouldListenNetwork) registerNetworkIfNeeded()
+        if (expectedResetEpoch == null || isResetEpochCurrent(expectedResetEpoch)) {
+            _state.value = QrLifecycleState.Failed(
+                message = message,
+                waitingForNetwork = !networkMonitor.isOnline(),
+            )
+            if (shouldListenNetwork) registerNetworkIfNeeded()
+        }
+        return true
     }
 
     private fun isGenerationActive(gen: Long): Boolean = synchronized(stateLock) {
