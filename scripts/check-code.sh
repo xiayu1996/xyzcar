@@ -74,7 +74,6 @@ import os, re, sys
 bad = False
 
 # 4a. 扫描 Modifier 链：若 .pressable/.clickable 前后出现 CircleShape/RoundedCornerShape 却未在点击前 .clip(，提醒漏裁剪
-modifier_chain_re = re.compile(r'Modifier\b[\s\S]{0,600}?\.(?:pressable|clickable)\s*(?:\(|\{)')
 shape_re = re.compile(r'\b(?:CircleShape|RoundedCornerShape)\b')
 clip_re = re.compile(r'\.clip\s*\(')
 

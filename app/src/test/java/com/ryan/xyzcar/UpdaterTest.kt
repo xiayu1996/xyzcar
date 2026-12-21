@@ -62,7 +62,7 @@ class UpdaterTest {
     @Test fun latestFallsBackToSecondSource() {
         serve(gitee, latest = 503)
         serve(github)
-        val r = updater().latest()
+        val r = updater().check("0.0.2")
         assertEquals("v0.0.3", r.tag)
         assertEquals("• 新增：add update", r.notes)
     }
@@ -70,18 +70,23 @@ class UpdaterTest {
     @Test fun latestUsesEtagAnd304() {
         var calls = 0
         gitee.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                calls++
-                return if (request.getHeader("If-None-Match") == "\"abc\"") MockResponse().setResponseCode(304)
-                else MockResponse().setHeader("ETag", "\"abc\"").setBody(release)
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/latest" -> {
+                    calls++
+                    if (request.getHeader("If-None-Match") == "\"abc\"") MockResponse().setResponseCode(304)
+                    else MockResponse().setHeader("ETag", "\"abc\"").setBody(release)
+                }
+                else -> MockResponse().setResponseCode(404)
             }
         }
         serve(github, latest = 503)
-        assertEquals("v0.0.3", updater().latest().tag)
-        assertEquals("v0.0.3", updater().latest().tag)
+        assertEquals("v0.0.3", updater().check("0.0.2").tag)
+        assertEquals("v0.0.3", updater().check("0.0.2").tag)
         assertEquals(2, calls)
-        assertEquals(null, gitee.takeRequest().getHeader("If-None-Match"))
-        assertEquals("\"abc\"", gitee.takeRequest().getHeader("If-None-Match"))
+        val latestRequests = List(gitee.requestCount) { gitee.takeRequest() }.filter { it.path == "/latest" }
+        assertEquals(2, latestRequests.size)
+        assertEquals(null, latestRequests[0].getHeader("If-None-Match"))
+        assertEquals("\"abc\"", latestRequests[1].getHeader("If-None-Match"))
     }
 
     @Test fun downloadKeepsEtagCache() {
@@ -94,7 +99,7 @@ class UpdaterTest {
             }
         }
         val u = updater()
-        val r = u.latest()
+        val r = u.check("0.0.2")
         u.download(r) {}
         assertTrue(File(dir, "meta/gitee_latest.etag").exists())
     }
@@ -103,7 +108,7 @@ class UpdaterTest {
         serve(gitee, latest = 503)
         serve(github, latest = 404)
         try {
-            updater().latest(); fail()
+            updater().check("0.0.2"); fail()
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("Gitee：HTTP 503"))
             assertTrue(e.message!!.contains("GitHub：HTTP 404"))
@@ -192,11 +197,6 @@ class UpdaterTest {
 
     @Test fun emptySourcesThrowsEmptyIOException() {
         val u = Updater(OkHttpClient(), dir, emptyList())
-        try {
-            u.latest(); fail()
-        } catch (e: IOException) {
-            assertEquals("", e.message)
-        }
         try {
             u.check("0.0.2"); fail()
         } catch (e: IOException) {

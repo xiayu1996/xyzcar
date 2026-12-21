@@ -82,7 +82,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private enum class SearchTab(val label: String, val type: String) { All("综合", "ALL"), Podcasts("节目", "PODCAST"), Episodes("单集", "EPISODE") }
+private enum class SearchTab(val label: String) { All("综合"), Podcasts("节目"), Episodes("单集") }
 
 private class SearchState {
     var query by mutableStateOf("")
