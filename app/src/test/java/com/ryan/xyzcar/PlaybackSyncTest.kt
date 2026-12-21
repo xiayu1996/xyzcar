@@ -499,12 +499,19 @@ class PlaybackSyncTest {
         assertTrue(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, loading = false, end = false, hasError = false))
         assertFalse(shouldShowPodcastUnplayedEmpty(unplayedOnly = false, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = true, hasError = false))
 
-        // 达到 100 集上限且未听为空时必须停用外层 AutoLoadList 自动加载，保留手动加载更多
-        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, hasError = false))
-        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = 40, shownCount = 0, hasError = false))
-        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, hasError = false))
-        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, hasError = false))
-        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = 20, shownCount = 20, hasError = true))
+        // 达到 100 集自动补页上限后无论当前未听有 0 条还是 1-2 条，均停用外层 AutoLoadList 自动加载，保留手动加载更多按钮
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = 40, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, hasError = false))
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = 20, hasError = true))
+
+        // 达到 100 集上限且存在 1-2 条未听时展示底部手动加载更多按钮；空态时由空态卡片负责不重复展示
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = 40, shownCount = 2, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = true, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = false, end = true, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 20, loading = false, end = false, hasError = false))
     }
 
     @Test

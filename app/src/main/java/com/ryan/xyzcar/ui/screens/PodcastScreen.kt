@@ -95,9 +95,17 @@ internal fun shouldShowPodcastUnplayedEmpty(
 internal fun shouldBlockPodcastAutoLoad(
     unplayedOnly: Boolean,
     totalItems: Int,
-    shownCount: Int,
     hasError: Boolean,
-): Boolean = hasError || (unplayedOnly && shownCount == 0 && totalItems >= Repository.PODCAST_AUTO_FILL_CAP)
+): Boolean = hasError || (unplayedOnly && totalItems >= Repository.PODCAST_AUTO_FILL_CAP)
+
+internal fun shouldShowPodcastManualLoadMore(
+    unplayedOnly: Boolean,
+    totalItems: Int,
+    shownCount: Int,
+    loading: Boolean,
+    end: Boolean,
+    hasError: Boolean,
+): Boolean = unplayedOnly && shownCount > 0 && !loading && !end && !hasError && totalItems >= Repository.PODCAST_AUTO_FILL_CAP
 
 internal fun podcastListStatePhase(
     loadedOnce: Boolean,
@@ -209,7 +217,14 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
         val blockAutoLoad = shouldBlockPodcastAutoLoad(
             unplayedOnly = st.unplayedOnly,
             totalItems = eps.items.size,
+            hasError = eps.error != null,
+        )
+        val showManualLoadMore = shouldShowPodcastManualLoadMore(
+            unplayedOnly = st.unplayedOnly,
+            totalItems = eps.items.size,
             shownCount = shownEps.size,
+            loading = eps.loading,
+            end = eps.end,
             hasError = eps.error != null,
         )
         val listStatePhase = podcastListStatePhase(
@@ -273,6 +288,22 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     playing = playingEid == e.eid,
                     modifier = Modifier.animateItem(),
                 )
+            }
+            if (showManualLoadMore) {
+                item("manual_load_more") {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp).animateItem(),
+                    ) {
+                        Text(
+                            "已加载 ${eps.items.size} 集",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Xyz.sub,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        BigButton("加载更多", secondary = true, onClick = { eps.loadMore() })
+                    }
+                }
             }
             if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
         }

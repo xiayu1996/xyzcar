@@ -223,6 +223,11 @@ class PlaybackCoordinator(
         fun playEpisode(ep: Episode, positionMs: Long)
         fun playCurrent(resetToZero: Boolean)
         fun pauseInternal()
+        /** 静默暂停（并可选定位）：不触发暂停落盘/上报，清空未提交脏标记与拖动防抖任务 */
+        fun pauseSilent(positionMs: Long? = null) {
+            pauseInternal()
+            if (positionMs != null) seekSilent(positionMs)
+        }
         fun clearInternal()
     }
 
@@ -1319,13 +1324,14 @@ class PlaybackCoordinator(
         if (accountSwitching || ep.eid.isEmpty() || ep.paid) return
         val epoch = accountEpoch
         val account = store.activeAccountId
+        val capturedIntent = intentId
         val opSeq = bumpEpisodeOpSeq(ep.eid)
         userMutationSeq++
 
         val needsRemoteSync = !store.isDemo && store.isLoggedIn && account != null
         val needsMetadata = (played && ep.durationSec <= 0) || (needsRemoteSync && ep.pid.isEmpty())
         if (!needsMetadata) {
-            applyManualPlayedState(ep, played, epoch, account, opSeq, onResult)
+            applyManualPlayedState(ep, played, epoch, account, capturedIntent, opSeq, onResult)
             return
         }
 
@@ -1334,7 +1340,7 @@ class PlaybackCoordinator(
             if (accountSwitching || epoch != accountEpoch || account != store.activeAccountId || episodeOpSeq[ep.eid] != opSeq) {
                 return@launch
             }
-            applyManualPlayedState(resolved, played, epoch, account, opSeq, onResult)
+            applyManualPlayedState(resolved, played, epoch, account, capturedIntent, opSeq, onResult)
         }
     }
 
@@ -1369,6 +1375,7 @@ class PlaybackCoordinator(
         played: Boolean,
         epoch: Long,
         account: String?,
+        capturedIntent: Long,
         opSeq: Long,
         onResult: ((ManualPlayedResult) -> Unit)?,
     ) {
@@ -1406,12 +1413,15 @@ class PlaybackCoordinator(
 
         val e = engine
         val isActive = e?.currentEid == ep.eid || activeSession?.eid == ep.eid
-        if (isActive) {
-            requestPause()
-        }
-        if (e != null && e.currentEid == ep.eid) {
-            e.pauseInternal()
-            e.seekSilent(targetMs)
+        val intentUnchanged = intentId == capturedIntent
+        if (isActive && intentUnchanged) {
+            bumpIntent(clearResolving = true)
+            resumptionPassToken = null
+            deferredPlayAction = null
+            e?.pauseSilent(if (e.currentEid == ep.eid) targetMs else null)
+        } else if (e != null && e.currentEid == ep.eid) {
+            // 元数据补全期间已有新起播意图（如点播 B 集解析中）：绝不递增全局 intentId，仅静默暂停并清空脏状态
+            e.pauseSilent(targetMs)
         }
         val cur = activeSession
         if (cur != null && cur.accountEpoch == epoch && cur.eid == ep.eid) {
