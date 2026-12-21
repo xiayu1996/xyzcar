@@ -44,20 +44,32 @@ class Repository(
 
     /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
     data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false)
-    /** accessOrder = true：按访问顺序淘汰，避免长会话无限增长 */
-    private val progressCache = object : LinkedHashMap<String, EpisodeProgress>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EpisodeProgress>?) = size > MAX_PROGRESS_ENTRIES
-    }
+    /** accessOrder = true：按访问顺序淘汰，避免长会话无限增长；淘汰时优先保留当前播放、本地活跃与已听完条目 */
+    private val progressCache = LinkedHashMap<String, EpisodeProgress>(16, 0.75f, true)
+    private var activeLocalEid: String? = null
+    private val localProgressEids = HashSet<String>()
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
 
-    fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int = 0, finished: Boolean = false) {
+    fun recordLocalProgress(
+        eid: String,
+        progressSec: Int,
+        durationSec: Int = 0,
+        finished: Boolean = false,
+        force: Boolean = false,
+    ) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
+        val next = EpisodeProgress(progressSec, done)
         synchronized(progressCache) {
+            activeLocalEid = eid
+            localProgressEids.add(eid)
             val prev = progressCache[eid]
-            if (prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < PROGRESS_EMIT_DELTA_SEC) return
-            progressCache[eid] = EpisodeProgress(progressSec, done)
+            if (prev == next) return
+            val stateBoundaryChanged = prev == null || prev.finished != done || (prev.progressSec > 0) != (progressSec > 0)
+            if (!force && !stateBoundaryChanged && kotlin.math.abs(prev.progressSec - progressSec) < PROGRESS_EMIT_DELTA_SEC) return
+            progressCache[eid] = next
+            evictIfNeededLocked()
             _progressFlow.value = LinkedHashMap(progressCache)
         }
     }
@@ -75,7 +87,32 @@ class Repository(
                 }
             }
             if (changed) {
+                evictIfNeededLocked()
                 _progressFlow.value = LinkedHashMap(progressCache)
+            }
+        }
+    }
+
+    private fun evictIfNeededLocked() {
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, p) -> eid != activeLocalEid && !p.finished && eid !in localProgressEids }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, _) -> eid != activeLocalEid && eid !in localProgressEids }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, p) -> eid != activeLocalEid && !p.finished }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, _) -> eid != activeLocalEid }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { true }
+    }
+
+    private fun evictMatchingLocked(predicate: (Map.Entry<String, EpisodeProgress>) -> Boolean) {
+        val it = progressCache.entries.iterator()
+        while (progressCache.size > MAX_PROGRESS_ENTRIES && it.hasNext()) {
+            val entry = it.next()
+            if (predicate(entry)) {
+                it.remove()
+                localProgressEids.remove(entry.key)
             }
         }
     }
@@ -155,6 +192,8 @@ class Repository(
         synchronized(memCache) { clearMemCacheLocked() }
         synchronized(progressCache) {
             progressCache.clear()
+            localProgressEids.clear()
+            activeLocalEid = null
             _progressFlow.value = emptyMap()
         }
         profileCache = profile

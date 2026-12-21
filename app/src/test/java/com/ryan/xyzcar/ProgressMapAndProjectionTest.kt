@@ -176,6 +176,92 @@ class ProgressMapAndProjectionTest {
     }
 
     @Test
+    fun recordLocalProgressEmitsAcrossZeroBoundaryAndOnForcePublish() {
+        val (repo, _, _) = newRepo()
+        val rawEp = ep("e1", durationSec = 1800, progressSec = 0)
+
+        // Seed at 0s (unplayed)
+        repo.recordLocalProgress("e1", 0, durationSec = 1800)
+        val snap0 = repo.progressFlow.value
+        assertEquals(Repository.EpisodeProgress(0, false), snap0["e1"])
+
+        // 0s -> 10s (< 15s) crosses 0 <-> positive boundary and must emit immediately
+        repo.recordLocalProgress("e1", 10, durationSec = 1800)
+        val snap1 = repo.progressFlow.value
+        assertNotSame(snap0, snap1)
+        assertEquals(Repository.EpisodeProgress(10, false), snap1["e1"])
+        assertEquals(listOf("e1"), projectHistoryItems(listOf(rawEp), listeningOnly = true, snap1).map { it.eid })
+        assertTrue(rawEp.withLiveProgress(snap1).progressSec > 0)
+
+        // Playing 4s more without force stays throttled, but pause (force = true) publishes immediately
+        repo.recordLocalProgress("e1", 14, durationSec = 1800)
+        assertSame(snap1, repo.progressFlow.value)
+        repo.recordLocalProgress("e1", 14, durationSec = 1800, force = true)
+        val snap2 = repo.progressFlow.value
+        assertNotSame(snap1, snap2)
+        assertEquals(Repository.EpisodeProgress(14, false), snap2["e1"])
+
+        // Identical force update does not allocate a new map
+        repo.recordLocalProgress("e1", 14, durationSec = 1800, force = true)
+        assertSame(snap2, repo.progressFlow.value)
+
+        // Dragging 14s -> 0s (< 15s) crosses positive -> 0 boundary and must emit immediately even without force
+        repo.recordLocalProgress("e1", 0, durationSec = 1800)
+        val snap3 = repo.progressFlow.value
+        assertNotSame(snap2, snap3)
+        assertEquals(Repository.EpisodeProgress(0, false), snap3["e1"])
+        assertTrue(projectHistoryItems(listOf(rawEp), listeningOnly = true, snap3).isEmpty())
+        assertEquals(0, rawEp.withLiveProgress(snap3).progressSec)
+    }
+
+    @Test
+    fun evictionProtectsActivePlayingAndFinishedEpisodesPast500Writes() {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+
+        val staleLocalDone = ep("eFinishedLocal", durationSec = 1800, progressSec = 0, finished = false)
+        val staleRemoteDone = ep("eFinishedRemote", durationSec = 1800, progressSec = 0, finished = false)
+        val stalePlaying = ep("ePlaying", durationSec = 1800, progressSec = 0, finished = false)
+
+        // 1. Mark eFinishedLocal finished locally, hydrate eFinishedRemote as finished, and start playing ePlaying
+        repo.recordLocalProgress("eFinishedLocal", 1800, durationSec = 1800, finished = true)
+        repo.publishProgress(mapOf("eFinishedRemote" to 1790), listOf(staleRemoteDone))
+        repo.recordLocalProgress("ePlaying", 120, durationSec = 1800)
+
+        // 2. Write 600 unrelated unfinished episodes across simulated pages (> 500 cap)
+        for (page in 0 until 12) {
+            val batch = (page * 50 until (page + 1) * 50).associate { "page-$it" to 30 }
+            repo.publishProgress(batch)
+        }
+
+        val snapAfterUnfinished = repo.progressFlow.value
+        assertEquals(cap, snapAfterUnfinished.size)
+        assertEquals(Repository.EpisodeProgress(120, false), snapAfterUnfinished["ePlaying"])
+        assertEquals(Repository.EpisodeProgress(1800, true), snapAfterUnfinished["eFinishedLocal"])
+        assertEquals(Repository.EpisodeProgress(1790, true), snapAfterUnfinished["eFinishedRemote"])
+
+        // Stale inbox items must NOT revert to Todo or lose playing progress
+        val todoAfter = projectSubscriptionsInbox(
+            listOf(staleLocalDone, staleRemoteDone, stalePlaying),
+            SubsFeedFilter.Todo,
+            snapAfterUnfinished,
+        )
+        assertEquals(listOf("ePlaying"), todoAfter.map { it.eid })
+        assertEquals(120, todoAfter.single().progressSec)
+
+        // 3. Even if 600 unrelated *finished* remote episodes are hydrated, active playing & locally finished survive
+        val remoteFinishedEps = (0 until 600).map { ep("remote-done-$it", durationSec = 1800) }
+        repo.publishProgress(remoteFinishedEps.associate { it.eid to 1790 }, remoteFinishedEps)
+
+        val snapAfterFinished = repo.progressFlow.value
+        assertEquals(cap, snapAfterFinished.size)
+        assertEquals(Repository.EpisodeProgress(120, false), snapAfterFinished["ePlaying"])
+        assertEquals(Repository.EpisodeProgress(1800, true), snapAfterFinished["eFinishedLocal"])
+        assertFalse(staleLocalDone.withLiveProgress(snapAfterFinished).isTodo())
+        assertEquals(120, stalePlaying.withLiveProgress(snapAfterFinished).progressSec)
+    }
+
+    @Test
     fun publishProgressSuppressesIdenticalUpdates() {
         val (repo, _, _) = newRepo()
         val eps = listOf(ep("e1", durationSec = 1000), ep("e2", durationSec = 1000))

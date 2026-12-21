@@ -182,7 +182,7 @@ class PlaybackCoordinator(
         override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
             repo.markPlayed(ep, account, guard)
         override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-            repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+            repo.recordLocalProgress(eid, progressSec, durationSec, finished, force = true)
         override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
         override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
     }
