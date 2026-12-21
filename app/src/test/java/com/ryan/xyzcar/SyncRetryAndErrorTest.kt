@@ -786,4 +786,232 @@ class SyncRetryAndErrorTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun callerTimeoutCancelsInFlightUploadAndUploadLockWaitPromptly() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val firstInFlight = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondRunInFlight = CountDownLatch(1)
+        val releaseSecondRun = CountDownLatch(1)
+        val updateCalls = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/playback-progress/update") return MockResponse().setResponseCode(404)
+                val n = updateCalls.incrementAndGet()
+                if (n == 1) {
+                    firstInFlight.countDown()
+                    releaseFirst.await(10, TimeUnit.SECONDS)
+                } else {
+                    secondRunInFlight.countDown()
+                    releaseSecondRun.await(10, TimeUnit.SECONDS)
+                }
+                return MockResponse().setBody("{}")
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val p1 = repo.stagePendingProgress(Episode("e1", "p1", "单集1", durationSec = 3600), 120, "acct_a", 0L, -1)!!
+            val p2 = repo.stagePendingProgress(Episode("e2", "p2", "单集2", durationSec = 3600), 240, "acct_a", 0L, -1)!!
+
+            // 1) Caller timeout while HTTP call is in-flight must abort promptly
+            val t0 = System.nanoTime()
+            val timedOutHttp = withTimeoutOrNull(250L) {
+                repo.uploadVerifiedProgress(p1, "acct_a")
+            }
+            val httpCancelMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("first upload should have reached server", firstInFlight.await(1, TimeUnit.SECONDS))
+            assertEquals("caller timeout should abort in-flight HTTP", null, timedOutHttp)
+            assertEquals("server handler should still be stalled", 1L, releaseFirst.count)
+            assertTrue("caller timeout took ${httpCancelMs}ms, expected < 1500ms", httpCancelMs < 1_500L)
+
+            // 2) Caller timeout while waiting on same-account uploadLock must abort promptly without cancelling the holder
+            val holderJob = async(Dispatchers.IO) { repo.uploadVerifiedProgress(p1, "acct_a") }
+            assertTrue("holder upload should reach server", secondRunInFlight.await(3, TimeUnit.SECONDS))
+
+            val t1 = System.nanoTime()
+            val timedOutLock = withTimeoutOrNull(200L) {
+                repo.uploadVerifiedProgress(p2, "acct_a")
+            }
+            val lockCancelMs = (System.nanoTime() - t1) / 1_000_000L
+            assertEquals("caller timeout should abort uploadLock wait", null, timedOutLock)
+            assertTrue("lock wait timeout took ${lockCancelMs}ms, expected < 1500ms", lockCancelMs < 1_500L)
+
+            releaseSecondRun.countDown()
+            assertTrue("holder upload should complete normally after waiter timed out", holderJob.await())
+        } finally {
+            releaseFirst.countDown()
+            releaseSecondRun.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun expectedAccountBindingPreventsCrossAccountProgressUpload() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a", "acct_b")
+        val seenTokensForAcctA = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/v1/playback-progress/update") {
+                    val body = request.body.readUtf8()
+                    if (body.contains("\"eid\":\"eA\"")) {
+                        seenTokensForAcctA += request.getHeader("x-jike-access-token").orEmpty()
+                    }
+                    return MockResponse().setBody("{}")
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, local, accounts)
+            val itemA = repo.stagePendingProgress(Episode("eA", "pA", "单集A", durationSec = 3600), 300, "acct_a", 0L, -1)!!
+
+            // Once switched to acct_b, an API call bound to acct_a must fail with AccountSwitchedException and send 0 HTTP requests
+            repo.switchAccount("acct_b")
+            val result = runCatching { api.updateProgress(listOf(itemA), expectedAccount = "acct_a") }
+            assertTrue("expected AccountSwitchedException, got $result", result.exceptionOrNull() is AccountSwitchedException)
+            assertEquals("no request for eA should be sent after switchAccount", 0, server.requestCount)
+            assertTrue("eA must never be uploaded with Account B's token", seenTokensForAcctA.none { it == "tok-acct_b" })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun concurrentUploadVerifiedProgressCannotRaceAheadOfReconcileConflictRevocation() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val listInFlight = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val updateCalls = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> {
+                    listInFlight.countDown()
+                    releaseList.await(10, TimeUnit.SECONDS)
+                    // Phone progressed further than local base -> conflict!
+                    MockResponse().setBody("""{"data":[{"eid":"e1","progress":900,"playedAt":"2026-12-20T12:00:00.000Z"}]}""")
+                }
+                "/v1/playback-progress/update" -> {
+                    updateCalls.incrementAndGet()
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val p1 = repo.stagePendingProgress(
+                ep = Episode("e1", "p1", "单集1", durationSec = 3600),
+                progressSec = 300,
+                account = "acct_a",
+                baseRemotePlayedAtMs = 1_700_000_000_000L,
+                baseRemoteProgressSec = 100,
+            )!!
+
+            val conflicts = java.util.Collections.synchronizedSet(HashSet<String>())
+            val flushJob = async(Dispatchers.IO) {
+                repo.reconcileAndFlushPending("acct_a", onConflicts = { conflicts += it })
+            }
+            assertTrue("reconcileAndFlushPending should start remote list query", listInFlight.await(3, TimeUnit.SECONDS))
+
+            val realtimeJob = async(Dispatchers.IO) {
+                repo.uploadVerifiedProgress(p1, "acct_a")
+            }
+            delay(80)
+            assertEquals("real-time upload must wait behind reconcileAndFlushPending", 0, updateCalls.get())
+
+            releaseList.countDown()
+            val outcome = flushJob.await()
+            val realtimeUploaded = realtimeJob.await()
+
+            assertEquals("conflict on e1 must be reported via onConflicts", setOf("e1"), conflicts.toSet())
+            assertEquals(listOf("e1"), outcome.dropped.map { it.eid })
+            assertTrue("conflicted record must not be uploaded by reconcile", outcome.uploaded.isEmpty())
+            assertFalse("real-time upload must see record dropped and return false", realtimeUploaded)
+            assertEquals("no update request should be sent for conflicted record", 0, updateCalls.get())
+            assertTrue(local.pendingProgress.isEmpty())
+        } finally {
+            releaseList.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun concurrentMarkPlayedForSameAccountSerializesInOrderAndRechecksGuard() = runBlocking {
+        val (accounts, local) = newMultiAccountFixture("acct_a")
+        val firstInFlight = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val observedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var secondHitWhileFirstInFlight = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/v1/episode-played/create") return MockResponse().setResponseCode(404)
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"eid\":\"e1\"") -> {
+                        observedOrder += "e1"
+                        firstInFlight.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"e2\"") -> {
+                        if (releaseFirst.count > 0) secondHitWhileFirstInFlight = true
+                        observedOrder += "e2"
+                        MockResponse().setBody("{}")
+                    }
+                    body.contains("\"eid\":\"e3\"") -> {
+                        observedOrder += "e3"
+                        MockResponse().setBody("{}")
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+            val ep1 = Episode("e1", "p1", "单集1", durationSec = 1800)
+            val ep2 = Episode("e2", "p2", "单集2", durationSec = 1800)
+            val ep3 = Episode("e3", "p3", "单集3", durationSec = 1800)
+            val allowThird = java.util.concurrent.atomic.AtomicBoolean(true)
+
+            val job1 = async(Dispatchers.IO) { repo.markPlayed(ep1, "acct_a") }
+            assertTrue("first markPlayed should reach server", firstInFlight.await(3, TimeUnit.SECONDS))
+
+            val job2 = async(Dispatchers.IO) { repo.markPlayed(ep2, "acct_a") }
+            val job3 = async(Dispatchers.IO) { repo.markPlayed(ep3, "acct_a") { allowThird.get() } }
+            delay(80)
+            assertEquals("second markPlayed must wait on per-account historyLock", listOf("e1"), observedOrder.toList())
+
+            // Invalidate guard for ep3 while it is queued on historyLock
+            allowThird.set(false)
+            releaseFirst.countDown()
+
+            job1.await()
+            job2.await()
+            job3.await()
+
+            assertFalse("second markPlayed must not overtake first", secondHitWhileFirstInFlight)
+            assertEquals("e1 then e2 in order, e3 skipped by re-checked guard", listOf("e1", "e2"), observedOrder.toList())
+
+            // Dedupe marker must reflect e2 (last completed markPlayed), so repeating ep2 sends no request
+            repo.markPlayed(ep2, "acct_a")
+            assertEquals("duplicate ep2 should be deduped", listOf("e1", "e2"), observedOrder.toList())
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
 }

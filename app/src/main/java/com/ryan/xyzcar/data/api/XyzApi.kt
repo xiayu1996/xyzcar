@@ -117,6 +117,7 @@ class XyzApi(
         abtest: String? = "{\"old_user_discovery_feed\":\"enable\"}",
         acceptLanguage: String = "zh-Hant-HK;q=1.0, zh-Hans-CN;q=0.9",
         withTime: Boolean = true,
+        accessToken: String? = tokens.accessToken,
     ): Request.Builder {
         header("User-Agent", userAgent)
         header("Market", "AppStore")
@@ -138,7 +139,7 @@ class XyzApi(
             header("Local-Time", localTime())
             header("Timezone", "Asia/Shanghai")
         }
-        tokens.accessToken?.let { header("x-jike-access-token", it) }
+        accessToken?.let { header("x-jike-access-token", it) }
         return this
     }
 
@@ -151,8 +152,8 @@ class XyzApi(
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
-    private fun build(call: Call): Request {
-        val b = Request.Builder().url(base + call.path).iosHeaders(call.abtest, call.acceptLanguage)
+    private fun build(call: Call, accessToken: String? = tokens.accessToken): Request {
+        val b = Request.Builder().url(base + call.path).iosHeaders(call.abtest, call.acceptLanguage, accessToken = accessToken)
         call.extraHeaders.forEach { (k, v) -> b.header(k, v) }
         if (call.method == "GET") {
             b.get()
@@ -199,18 +200,26 @@ class XyzApi(
         })
     }
 
+    /** 在 refreshLock 内原子校验活跃账号并捕获对应 token 构造请求，防止切号竞态把旧账号数据发到新账号 */
+    private suspend fun buildBound(call: Call, expectedAccount: String?): Triple<Request, String?, String?> =
+        refreshLock.withLock {
+            if (!tokens.isLoggedIn) throw AuthExpiredException()
+            val account = tokens.accountId
+            if (expectedAccount != null && account != expectedAccount) throw AccountSwitchedException()
+            val token = tokens.accessToken
+            Triple(build(call, token), account, token)
+        }
+
     /** 中途切换了账号就放弃，不拿新账号去刷新或重试；fast = true 走短超时可取消通道，仍复用同一套 refreshLock */
-    private suspend fun exec(call: Call, fast: Boolean = false): JsonObject = withContext(Dispatchers.IO) {
-        if (!tokens.isLoggedIn) throw AuthExpiredException()
+    private suspend fun exec(call: Call, fast: Boolean = false, expectedAccount: String? = null): JsonObject = withContext(Dispatchers.IO) {
         val client = if (fast) syncHttp else http
-        val account = tokens.accountId
-        val sentToken = tokens.accessToken
-        val first = client.awaitExecuteAndRead(build(call))
+        val (firstReq, account, sentToken) = buildBound(call, expectedAccount)
+        val first = client.awaitExecuteAndRead(firstReq)
         if (first.code == 401) {
             if (tokens.accountId != account) throw AccountSwitchedException()
             refreshToken(sentToken)
-            if (tokens.accountId != account) throw AccountSwitchedException()
-            val second = client.awaitExecuteAndRead(build(call))
+            val (secondReq, _, _) = buildBound(call, account)
+            val second = client.awaitExecuteAndRead(secondReq)
             if (second.code == 401) {
                 // 刚刷新成功还被拒：登录态本身是好的（刷新接口认它），是这个接口不认，不能因此退出登录
                 throw ApiException(401, "这个功能暂时用不了（服务端拒绝，HTTP 401）")
@@ -410,11 +419,15 @@ class XyzApi(
     }
 
     /** eid → (已播放秒数, playedAt ISO 时间)；同步专用，严格校验响应结构、数值有限性与查询身份 */
-    suspend fun progressWithTime(eids: List<String>, fast: Boolean = false): Map<String, Pair<Int, String>> {
+    suspend fun progressWithTime(
+        eids: List<String>,
+        fast: Boolean = false,
+        expectedAccount: String? = null,
+    ): Map<String, Pair<Int, String>> {
         if (eids.isEmpty()) return emptyMap()
         val requested = eids.toSet()
         val body = buildJsonObject { put("eids", JsonArray(eids.map { JsonPrimitive(it) })) }
-        val r = exec(Call("POST", "/v1/playback-progress/list", body, abtest = null), fast = fast)
+        val r = exec(Call("POST", "/v1/playback-progress/list", body, abtest = null), fast = fast, expectedAccount = expectedAccount)
         val arr = r["data"] as? JsonArray ?: throw ResponseFormatException("进度响应缺少合法 data 数组")
         val out = LinkedHashMap<String, Pair<Int, String>>(arr.size)
         for (el in arr) {
@@ -435,18 +448,18 @@ class XyzApi(
         return out
     }
 
-    suspend fun updateProgress(items: List<PendingProgress>) {
+    suspend fun updateProgress(items: List<PendingProgress>, expectedAccount: String? = null) {
         if (items.isEmpty()) return
         val body = buildJsonObject {
             put("data", JsonArray(items.map {
                 buildJsonObject { put("pid", it.pid); put("eid", it.eid); put("progress", it.progressSec); put("playedAt", it.playedAt) }
             }))
         }
-        exec(Call("POST", "/v1/playback-progress/update", body))
+        exec(Call("POST", "/v1/playback-progress/update", body), expectedAccount = expectedAccount)
     }
 
     /** 写入 / 顶置收听历史：仅更新 playback-progress 不会让移动端「收听历史 / 继续听」感知到新播放的单集 */
-    suspend fun markEpisodePlayed(eid: String) {
+    suspend fun markEpisodePlayed(eid: String, expectedAccount: String? = null) {
         if (eid.isEmpty()) return
         exec(
             Call(
@@ -456,6 +469,7 @@ class XyzApi(
                 acceptLanguage = "zh-Hans-CN;q=1.0, zh-Hant-TW;q=0.9",
                 extraHeaders = mapOf("X-Online-Host" to "api.xiaoyuzhoufm.com"),
             ),
+            expectedAccount = expectedAccount,
         )
     }
 
