@@ -1,9 +1,10 @@
 package com.ryan.xyzcar.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 @Serializable
@@ -65,8 +66,15 @@ const val SIZE_DEFAULT = 2
 private val OLD_SIZE_SCALES = listOf(0.8f, 0.9f, 1.0f, 1.15f, 1.3f)
 
 /** [SCOPED] 和列表缓存按账号存（键名加 @槽位，[AccountStore.MAIN] 沿用原键名），其余设置整台车机共用 */
-class LocalStore(context: Context, private val account: () -> String? = { AccountStore.MAIN }) : RepoLocalStore {
-    private val prefs = context.getSharedPreferences("local_state", Context.MODE_PRIVATE)
+class LocalStore internal constructor(
+    private val prefs: SharedPreferences,
+    private val account: () -> String? = { AccountStore.MAIN },
+) : RepoLocalStore {
+    constructor(context: Context, account: () -> String? = { AccountStore.MAIN }) : this(
+        context.getSharedPreferences("local_state", Context.MODE_PRIVATE),
+        account,
+    )
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
@@ -76,35 +84,42 @@ class LocalStore(context: Context, private val account: () -> String? = { Accoun
         else -> "$key@$id"
     }
 
+    private inline fun <reified T : Any> getScopedJson(key: String, id: String? = account()): T? =
+        prefs.getString(scoped(key, id), null)?.let { runCatching { json.decodeFromString<T>(it) }.getOrNull() }
+
+    private inline fun <reified T : Any> putScopedJson(key: String, value: T?, id: String? = account()) {
+        val encoded = value?.let { json.encodeToString(it) }
+        prefs.edit().putString(scoped(key, id), encoded).apply()
+    }
+
     var lastPlayed: LastPlayed?
-        get() = prefs.getString(scoped("last_played"), null)?.let { runCatching { json.decodeFromString(LastPlayed.serializer(), it) }.getOrNull() }
-        set(v) = prefs.edit().putString(scoped("last_played"), v?.let { json.encodeToString(LastPlayed.serializer(), it) }).apply()
+        get() = getScopedJson("last_played")
+        set(v) = putScopedJson("last_played", v)
 
     override var queue: List<Episode>
-        get() = prefs.getString(scoped("queue"), null)?.let { runCatching { json.decodeFromString(ListSerializer(Episode.serializer()), it) }.getOrNull() } ?: emptyList()
-        set(v) = prefs.edit().putString(scoped("queue"), json.encodeToString(ListSerializer(Episode.serializer()), v)).apply()
+        get() = getScopedJson("queue") ?: emptyList()
+        set(v) = putScopedJson("queue", v)
 
     override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
 
     private fun pendingProgressOf(id: String?): List<PendingProgress> =
-        prefs.getString(scoped("pending_progress", id), null)?.let { runCatching { json.decodeFromString(ListSerializer(PendingProgress.serializer()), it) }.getOrNull() } ?: emptyList()
+        getScopedJson("pending_progress", id) ?: emptyList()
 
     // 主线程暂存与 IO 线程确认都在同一把锁内读改写，不跨网络请求持锁。
     @Synchronized
     override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) {
         val next = change(pendingProgressOf(id))
-        val encoded = json.encodeToString(ListSerializer(PendingProgress.serializer()), next)
-        prefs.edit().putString(scoped("pending_progress", id), encoded).apply()
+        putScopedJson("pending_progress", next, id)
     }
 
     override var recentSearches: List<String>
-        get() = prefs.getString(scoped("recent_searches"), null)?.let { runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() } ?: emptyList()
-        set(v) = prefs.edit().putString(scoped("recent_searches"), json.encodeToString(ListSerializer(String.serializer()), v.take(10))).apply()
+        get() = getScopedJson("recent_searches") ?: emptyList()
+        set(v) = putScopedJson("recent_searches", v.take(10))
 
     /** 自动续播后被用户换掉的单集，之后不再自动选 */
     override var autoRejected: List<String>
-        get() = prefs.getString(scoped("auto_rejected"), null)?.let { runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() } ?: emptyList()
-        set(v) = prefs.edit().putString(scoped("auto_rejected"), json.encodeToString(ListSerializer(String.serializer()), v.takeLast(100))).apply()
+        get() = getScopedJson("auto_rejected") ?: emptyList()
+        set(v) = putScopedJson("auto_rejected", v.takeLast(100))
 
     var autoContinue: Boolean
         get() = prefs.getBoolean("auto_continue", true)

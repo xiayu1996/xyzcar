@@ -150,11 +150,9 @@ object PlaybackSync {
                 if (remoteTs > 0L) drop += item else safe += item
             } else {
                 val itemTs = parseIsoMs(item.playedAt) ?: 0L
-                val sameProgress = remoteSec == item.progressSec
                 val baseConflict = item.baseRemoteProgressSec >= 0 && remoteSec != item.baseRemoteProgressSec
                 when {
                     remoteTs > itemTs -> drop += item
-                    remoteTs == itemTs && sameProgress -> drop += item
                     remoteTs == itemTs -> drop += item // 同时间戳不同位置，不盲写覆盖云端
                     baseConflict -> drop += item
                     else -> safe += item

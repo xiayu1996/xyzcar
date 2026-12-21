@@ -1,5 +1,6 @@
 package com.ryan.xyzcar.ui.screens
 
+import com.ryan.xyzcar.data.getApplicationInfoCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -822,7 +823,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
     val music by androidx.compose.runtime.produceState<String?>(null) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
-                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
+                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfoCompat(pkg, 0)).toString() }.getOrDefault(pkg)
             }
         }
     }

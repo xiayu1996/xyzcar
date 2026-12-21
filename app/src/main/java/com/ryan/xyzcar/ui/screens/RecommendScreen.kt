@@ -231,7 +231,6 @@ private fun CardsBody(
     loading: Boolean,
     error: String?,
     retry: () -> Unit,
-    header: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val playingEid by vm.player.playingEid.collectAsState()
@@ -247,7 +246,6 @@ private fun CardsBody(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
                 if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂时没有推荐内容") }
                 items(list, key = { it.eid }) { ep ->
                     RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())

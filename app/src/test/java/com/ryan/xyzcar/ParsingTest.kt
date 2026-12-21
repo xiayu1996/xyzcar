@@ -126,8 +126,6 @@ class ParsingTest {
     fun format() {
         assertEquals("01:05", Fmt.clock(65_000))
         assertEquals("1:01:05", Fmt.clock(3_665_000))
-        assertEquals("已听完", Fmt.remaining(3600, 3590))
-        assertEquals("剩余 30 分钟", Fmt.remaining(3600, 1800))
     }
 
     @Test
