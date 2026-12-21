@@ -814,7 +814,7 @@ class Repository(
     suspend fun topList(category: String, force: Boolean = false): TopList =
         if (demo) TopList("榜单", category, DemoData.topLists[category] ?: DemoData.episodes) else cached("top:$category", force) { api.topList(category) }
     suspend fun editorPicks(key: JsonElement?): Page<Episode> = if (demo) Page(DemoData.editorPicks, null) else api.editorPicks(key)
-    suspend fun categories(): List<Category> = if (demo) DemoData.categories else cached("cats", false) { api.categories() }
+    suspend fun categories(force: Boolean = false): List<Category> = if (demo) DemoData.categories else cached("cats", force) { api.categories() }
     /** 发现页（公共广场）：去掉个性化「为你推荐」，按 榜单 → 编辑精选 → 专题/精选节目 排布，与推荐页零重叠 */
     suspend fun discoverSquare(force: Boolean): List<DiscoverySection> {
         val all = discovery(force)
