@@ -34,6 +34,10 @@ class Repository(
     private val memCache = object : LinkedHashMap<String, Pair<Long, Any>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Any>>?) = size > MAX_CACHED
     }
+    /** 缓存失效代际：在途请求返回时若所属键在请求期间被失效过，则跳过回写内存与磁盘缓存，防旧响应回灌 */
+    private var cacheGen = 0L
+    private var clearGen = 0L
+    private val invalidatedPrefixGen = HashMap<String, Long>()
     private val progressLock = Mutex()
     /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
     private val lastHistoryEid = HashMap<String, String>()
@@ -68,32 +72,61 @@ class Repository(
         synchronized(lastHistoryEid) { lastHistoryEid.remove(account) }
     }
 
+    private fun markInvalidatedLocked(vararg prefixes: String) {
+        val gen = ++cacheGen
+        prefixes.forEach { invalidatedPrefixGen[it] = gen }
+        if (invalidatedPrefixGen.size > MAX_INVALIDATED_PREFIXES) {
+            val cutoff = invalidatedPrefixGen.values.sorted()[invalidatedPrefixGen.size - MAX_CACHED]
+            clearGen = maxOf(clearGen, cutoff)
+            invalidatedPrefixGen.entries.removeAll { it.value <= cutoff }
+        }
+    }
+
+    private fun clearMemCacheLocked() {
+        clearGen = ++cacheGen
+        invalidatedPrefixGen.clear()
+        memCache.clear()
+    }
+
+    private fun isInvalidatedSinceLocked(key: String, sinceGen: Long): Boolean =
+        clearGen > sinceGen || invalidatedPrefixGen.any { (prefix, gen) -> gen > sinceGen && key.startsWith(prefix) }
+
     fun invalidateProgressCaches() = synchronized(memCache) {
+        markInvalidatedLocked("inbox", "history", "listening", "eps:")
         memCache.keys.removeAll { it == "inbox" || it == "history" || it == "listening" || it.startsWith("eps:") }
     }
 
     @Suppress("UNCHECKED_CAST")
-    private suspend fun <T : Any> cached(key: String, force: Boolean, load: suspend () -> T): T {
+    private suspend fun <T : Any> cached(
+        key: String,
+        force: Boolean,
+        onCacheWrite: ((T) -> Unit)? = null,
+        load: suspend () -> T,
+    ): T {
         val account = tokens.activeId
-        val hit = synchronized(memCache) { memCache[key] }
+        val (hit, startGen) = synchronized(memCache) { memCache[key] to cacheGen }
         if (!force && hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) return hit.second as T
         val v = load()
         val now = System.currentTimeMillis()
         synchronized(memCache) {
             if (tokens.activeId != account) throw AccountSwitchedException()
-            memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
-            memCache[key] = now to v
+            if (!isInvalidatedSinceLocked(key, startGen)) {
+                memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
+                memCache[key] = now to v
+                onCacheWrite?.invoke(v)
+            }
         }
         return v
     }
 
     fun invalidate(prefix: String) = synchronized(memCache) {
+        markInvalidatedLocked(prefix)
         memCache.keys.removeAll { it.startsWith(prefix) }
     }
 
     /** 页面自己的状态还在，放掉列表缓存回来也不会白屏 */
     fun trimMemory() {
-        synchronized(memCache) { memCache.clear() }
+        synchronized(memCache) { clearMemCacheLocked() }
         transcriptCache = null
     }
 
@@ -105,7 +138,7 @@ class Repository(
     fun accounts(): List<Account> = tokens.accounts()
 
     private fun resetAccountCaches(profile: User? = null) {
-        synchronized(memCache) { memCache.clear() }
+        synchronized(memCache) { clearMemCacheLocked() }
         _progressFlow.value = emptyMap()
         profileCache = profile
     }
@@ -146,13 +179,18 @@ class Repository(
     data class SubscriptionPage(val items: List<Podcast>, val loadMoreKey: JsonElement?, val fromDisk: Boolean = false)
 
     suspend fun subscriptionsFirstPage(force: Boolean): SubscriptionPage = if (demo) SubscriptionPage(DemoData.podcasts, null) else try {
-        cached("subs", force) {
+        cached(
+            key = "subs",
+            force = force,
+            onCacheWrite = { page ->
+                local.putCache("subs", json.encodeToString(ListSerializer(Podcast.serializer()), page.items))
+            },
+        ) {
             val page = api.subscriptions(null)
-            local.putCache("subs", json.encodeToString(ListSerializer(Podcast.serializer()), page.items))
             SubscriptionPage(page.items, page.loadMoreKey)
         }
     } catch (e: Exception) {
-        if (e is com.ryan.xyzcar.data.api.AuthExpiredException) throw e
+        if (e is CancellationException || e is AccountSwitchedException || e is AuthExpiredException) throw e
         val disk = local.getCache("subs")?.first?.let { runCatching { json.decodeFromString(ListSerializer(Podcast.serializer()), it) }.getOrNull() }
         if (disk.isNullOrEmpty()) throw e
         SubscriptionPage(disk, null, fromDisk = true)
@@ -163,7 +201,10 @@ class Repository(
         return SubscriptionPage(page.items.filter { it.pid !in existing }, page.loadMoreKey)
     }
 
-    suspend fun setSubscribed(pid: String, on: Boolean): Podcast? = if (demo) null else api.updateSubscription(pid, on).also { invalidate("subs") }
+    suspend fun setSubscribed(pid: String, on: Boolean): Podcast? = if (demo) null else api.updateSubscription(pid, on).also {
+        invalidate("subs")
+        invalidate("inbox")
+    }
     suspend fun setStarred(pid: String, star: Boolean): Podcast? = if (demo) null else api.updateStar(pid, star).also { invalidate("subs") }
 
     suspend fun podcast(pid: String, force: Boolean = false): Podcast =
@@ -805,7 +846,7 @@ class Repository(
     fun rejectAuto(eid: String) { local.autoRejected = local.autoRejected.filter { it != eid } + eid }
 
     val queue: List<Episode> get() = local.queue
-    fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep }
+    fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
     fun moveInQueue(eid: String, delta: Int) {
         val q = local.queue.toMutableList()
@@ -826,6 +867,7 @@ class Repository(
         const val FILTER_WAVE_PAGES = 3
         const val INBOX_AUTO_FILL_CAP = 100
         const val HISTORY_AUTO_FILL_CAP = 80
+        private const val MAX_INVALIDATED_PREFIXES = 128
         private const val RECOMMEND_TARGET = 9
         private val SYNC_RETRY_DELAYS_MS = longArrayOf(400L, 800L)
 

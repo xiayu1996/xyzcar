@@ -71,8 +71,17 @@ data class SyncNotice(
     sealed interface Action {
         data class SwitchEpisode(val episode: Episode, val positionMs: Long, val playedAtMs: Long) : Action
         data class SeekEarlier(val eid: String, val positionMs: Long, val playedAtMs: Long, val serverSec: Int) : Action
+        data object RetryPlayback : Action
     }
 }
+
+/** 播放错误状态：绑定出错时的 (accountEpoch, sessionId, eid)，静默切集或切账号立即失效 */
+data class PlaybackErrorState(
+    val accountEpoch: Long,
+    val sessionId: Long,
+    val eid: String?,
+    val message: String,
+)
 
 /**
  * 进程级唯一播放与多端同步协调器（服务侧架构）：
@@ -229,7 +238,7 @@ class PlaybackCoordinator(
     val activeSession: PlaybackSession?
         get() = _activeSession
 
-    /** 统一更新活跃会话：一旦会话、写授权代次或写权限发生变化，立即清理已失效的冲突提示 */
+    /** 统一更新活跃会话：一旦会话、写授权代次或写权限发生变化，立即清理已失效的冲突提示与旧播放错误 */
     private fun setActiveSession(next: PlaybackSession?) {
         val prev = _activeSession
         _activeSession = next
@@ -238,6 +247,10 @@ class PlaybackCoordinator(
             if (cur != null && cur.action != null && (next == null || cur.accountEpoch != next.accountEpoch || cur.sessionId != next.sessionId || cur.writeEpoch != next.writeEpoch)) {
                 _notice.value = null
             }
+        }
+        val err = _playbackError.value
+        if (err != null && (next == null || err.accountEpoch != next.accountEpoch || err.sessionId != next.sessionId || err.eid != next.eid)) {
+            _playbackError.value = null
         }
     }
 
@@ -281,6 +294,10 @@ class PlaybackCoordinator(
     /** 顶层同步纠偏 / 错误提示（底栏与全屏页共用） */
     private val _notice = MutableStateFlow<SyncNotice?>(null)
     val notice: StateFlow<SyncNotice?> = _notice.asStateFlow()
+
+    /** 持久化播放错误态：绑定 (accountEpoch, sessionId, eid)，避免 Media3 stop() 残留旧 playerError 串集或串账号 */
+    private val _playbackError = MutableStateFlow<PlaybackErrorState?>(null)
+    val playbackError: StateFlow<PlaybackErrorState?> = _playbackError.asStateFlow()
 
     /** 每次与服务端完成同步后递增，驱动列表静默刷新 */
     private val _syncVersion = MutableStateFlow(0)
@@ -403,12 +420,13 @@ class PlaybackCoordinator(
         return next
     }
 
-    private fun beginResolving(intent: Long) {
+    internal fun beginResolving(intent: Long) {
+        if (accountSwitching || intent != intentId) return
         resolvingIntentId = intent
         _resolving.value = true
     }
 
-    private fun endResolving(intent: Long) {
+    internal fun endResolving(intent: Long) {
         if (resolvingIntentId == intent) {
             resolvingIntentId = null
             _resolving.value = false
@@ -452,6 +470,7 @@ class PlaybackCoordinator(
         retryLoopJob?.cancel()
         retryLoopJob = null
         _notice.value = null
+        _playbackError.value = null
         activeSession?.let { if (it.writeEpoch > 0L) revokedWriteEpochs.add(it.writeEpoch) }
         setActiveSession(null)
     }
@@ -469,6 +488,7 @@ class PlaybackCoordinator(
         suppressExternalPlayUntilMs = 0L
         userSeekProtectUntilMs = 0L
         deferredPlayAction = null
+        _playbackError.value = null
         val e = engine
         val last = store.lastPlayed
         if (e != null) {
@@ -604,8 +624,9 @@ class PlaybackCoordinator(
         val cur = _notice.value ?: return
         if (id != null && cur.id != id) return
         _notice.value = null
-        // 仅冲突类提示（含纠偏动作）在关闭/超时后视为用户选择保留车机当前进度；普通信息提示不改变写权限
+        // 仅冲突类提示（含纠偏动作）在关闭/超时后视为用户选择保留车机当前进度；普通信息与播放重试提示不改变写权限
         val action = cur.action ?: return
+        if (action is SyncNotice.Action.RetryPlayback) return
         if (accountSwitching || cur.accountEpoch != accountEpoch) return
         val s = activeSession ?: return
         if (s.accountEpoch != accountEpoch || s.sessionId != cur.sessionId || s.writeEpoch != cur.writeEpoch || s.authority != WriteAuthority.Unverified) {
@@ -617,13 +638,13 @@ class PlaybackCoordinator(
             DebugLog.kv("sync", "notice_timeout_skip_override", "eid" to s.eid.take(8), "fg" to inForeground, "playing" to (engine?.isPlaying == true))
             return
         }
-        val observedTs = when (action) {
-            is SyncNotice.Action.SeekEarlier -> maxOf(cur.currentRemotePlayedAtMs, action.playedAtMs)
-            is SyncNotice.Action.SwitchEpisode -> cur.currentRemotePlayedAtMs
-        }
-        val observedSec = when (action) {
-            is SyncNotice.Action.SeekEarlier -> if (cur.currentRemoteProgressSec >= 0) cur.currentRemoteProgressSec else action.serverSec
-            is SyncNotice.Action.SwitchEpisode -> cur.currentRemoteProgressSec
+        val (observedTs, observedSec) = when (action) {
+            is SyncNotice.Action.SeekEarlier ->
+                maxOf(cur.currentRemotePlayedAtMs, action.playedAtMs) to
+                    if (cur.currentRemoteProgressSec >= 0) cur.currentRemoteProgressSec else action.serverSec
+            is SyncNotice.Action.SwitchEpisode ->
+                cur.currentRemotePlayedAtMs to cur.currentRemoteProgressSec
+            SyncNotice.Action.RetryPlayback -> return
         }
         val nextRemoteTs = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs) observedTs else s.remotePlayedAtMs
         val nextRemoteSec = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs && observedSec >= 0) observedSec else s.remoteProgressSec
@@ -647,7 +668,16 @@ class PlaybackCoordinator(
         DebugLog.kv("sync", "user_override_dismiss", "eid" to s.eid.take(8), "sec" to (posMs / 1000), "user" to userInitiated)
     }
 
+    /** 若新提示覆盖了尚未处理的跨端同步冲突提示，重置去重键，确保后续对账可再次提醒 */
+    private fun clearConflictKeyIfReplacingNotice() {
+        val prevAction = _notice.value?.action
+        if (prevAction is SyncNotice.Action.SeekEarlier || prevAction is SyncNotice.Action.SwitchEpisode) {
+            notifiedConflictKey = null
+        }
+    }
+
     fun postMessage(text: String) {
+        clearConflictKeyIfReplacingNotice()
         _notice.value = SyncNotice(
             id = ++nextNoticeId,
             accountEpoch = accountEpoch,
@@ -658,12 +688,63 @@ class PlaybackCoordinator(
         )
     }
 
-    /** 用户点击顶层轻提示条里的「切换 / 跳转」按钮：严格校验 accountEpoch、sessionId 与 writeEpoch */
+    /** 播放出错提示：带一键重试按钮，绑定当前账号代次、会话、单集与写授权代次防跨账号/过期错触 */
+    fun postPlaybackError(message: String, eid: String? = engine?.currentEid ?: activeSession?.eid) {
+        if (accountSwitching) return
+        clearConflictKeyIfReplacingNotice()
+        val sessionId = activeSession?.sessionId ?: 0L
+        _playbackError.value = PlaybackErrorState(
+            accountEpoch = accountEpoch,
+            sessionId = sessionId,
+            eid = eid,
+            message = message,
+        )
+        _notice.value = SyncNotice(
+            id = ++nextNoticeId,
+            accountEpoch = accountEpoch,
+            sessionId = sessionId,
+            message = message,
+            actionLabel = "重试",
+            action = SyncNotice.Action.RetryPlayback,
+            durationMs = 6_000L,
+            writeEpoch = activeSession?.writeEpoch ?: 0L,
+        )
+    }
+
+    /** 仅当错误仍归属于当前 (accountEpoch, sessionId, eid) 时才暴露，防止 Media3 stop() 残留旧 playerError 串集/串账号 */
+    fun activePlaybackErrorMessage(eid: String? = activeSession?.eid): String? {
+        if (accountSwitching) return null
+        val err = _playbackError.value ?: return null
+        if (err.accountEpoch != accountEpoch) return null
+        val currentSessionId = activeSession?.sessionId ?: 0L
+        if (err.sessionId != currentSessionId) return null
+        if (err.eid != eid) return null
+        return err.message
+    }
+
+    fun hasActivePlaybackError(eid: String? = activeSession?.eid): Boolean =
+        activePlaybackErrorMessage(eid) != null
+
+    /** 清除当前播放错误态与播放重试提示，不影响跨端同步纠偏提示 */
+    fun clearPlaybackError() {
+        _playbackError.value = null
+        clearPlaybackErrorNotice()
+    }
+
+    /** 仅清除播放错误类提示，不影响跨端同步纠偏提示 */
+    fun clearPlaybackErrorNotice() {
+        if (_notice.value?.action is SyncNotice.Action.RetryPlayback) {
+            _notice.value = null
+        }
+    }
+
+    /** 用户点击顶层轻提示条里的「切换 / 跳转 / 重试」按钮：严格校验 accountEpoch、sessionId 与 writeEpoch */
     fun applyNoticeAction(noticeId: Long) {
         if (accountSwitching) return
         val cur = _notice.value ?: return
+        if (cur.id != noticeId) return
         val curSession = activeSession
-        if (cur.id != noticeId || cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId || curSession.writeEpoch != cur.writeEpoch) {
+        if (cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId || curSession.writeEpoch != cur.writeEpoch) {
             _notice.value = null
             return
         }
@@ -716,6 +797,9 @@ class PlaybackCoordinator(
                 if (e.isPlaying) {
                     markVerifiedPlayed(updated, store.activeAccountId)
                 }
+            }
+            SyncNotice.Action.RetryPlayback -> {
+                requestResume()
             }
         }
     }
@@ -773,8 +857,7 @@ class PlaybackCoordinator(
                 curSession != null &&
                 curSession.accountEpoch == epoch &&
                 curSession.authority != WriteAuthority.Unverified &&
-                e.mediaItemCount > 0 &&
-                !e.hasError
+                e.mediaItemCount > 0
             )
         if (alreadyTrusted) {
             bumpIntent(clearResolving = true)
@@ -814,7 +897,7 @@ class PlaybackCoordinator(
                 if (res != null && res.ok) {
                     val s = activeSession
                     val last = store.lastPlayed
-                    if (s != null && s.accountEpoch == epoch && e.mediaItemCount > 0 && !e.hasError) {
+                    if (s != null && s.accountEpoch == epoch && e.mediaItemCount > 0 && (!e.hasError || e.currentEid == s.eid)) {
                         e.playCurrent(resetToZero = e.isEnded)
                         return@launch
                     }
@@ -856,6 +939,8 @@ class PlaybackCoordinator(
                     postMessage("无法获取音频地址，请检查网络")
                     return@launch
                 }
+                val hadSameEpisodeError = e.mediaItemCount > 0 && e.currentEid == full.eid && e.hasError
+                val resumePosMs = if (hadSameEpisodeError && e.currentPositionMs > 0L) e.currentPositionMs else fallbackPosMs
                 e.flushBeforeSwitch(full.eid)
                 bindUnverifiedSession(
                     ep = full,
@@ -863,10 +948,10 @@ class PlaybackCoordinator(
                     remotePlayedAtMs = lastLocal?.remotePlayedAtMs ?: 0L,
                     remoteProgressSec = lastLocal?.remoteProgressSec ?: -1,
                 )
-                if (e.mediaItemCount > 0 && e.currentEid == full.eid && !e.hasError && !e.isIdle) {
+                if (e.mediaItemCount > 0 && e.currentEid == full.eid && (!e.isIdle || hadSameEpisodeError)) {
                     e.playCurrent(resetToZero = e.isEnded)
                 } else {
-                    e.playEpisode(full, fallbackPosMs)
+                    e.playEpisode(full, resumePosMs)
                 }
                 if (res == null || res.retryable) ensureRetryLoopIfNeeded()
             } finally {
