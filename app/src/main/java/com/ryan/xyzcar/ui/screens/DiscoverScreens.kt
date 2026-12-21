@@ -1,7 +1,5 @@
 package com.ryan.xyzcar.ui.screens
 
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInHorizontally
@@ -68,6 +66,7 @@ import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.PagedBody
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
+import com.ryan.xyzcar.ui.components.SectionTabHeader
 import com.ryan.xyzcar.ui.components.SectionTitle
 import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.pressable
@@ -260,36 +259,16 @@ internal fun TopListsBlock(
     modifier: Modifier = Modifier,
     onOpenFull: (DiscoverySection) -> Unit,
 ) {
-    val x = Xyz
     val sel = selected.coerceIn(0, tops.lastIndex)
+    val cur = tops[sel]
     Column(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 6.dp)) {
-            tops.forEachIndexed { i, t ->
-                val on = i == sel
-                val color by animateColorAsState(if (on) x.accent else x.sub.copy(alpha = 0.55f), tween(250), label = "topTabColor")
-                val scale by animateFloatAsState(if (on) 1f else 0.86f, tween(250), label = "topTabScale")
-                Box(
-                    contentAlignment = Alignment.CenterStart,
-                    modifier = Modifier
-                        .heightIn(min = Dims.touch)
-                        .clip(RoundedCornerShape(14.dp))
-                        .pressable(!on, pressedScale = 0.94f) { onSelect(i) }
-                        .padding(horizontal = 10.dp),
-                ) {
-                    Text(
-                        t.title, style = MaterialTheme.typography.titleLarge, color = color,
-                        modifier = Modifier.graphicsLayer { scaleX = scale; scaleY = scale },
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            val cur = tops[sel]
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(50))
-                    .pressable { onOpenFull(cur) }.padding(horizontal = 20.dp),
-            ) { Text("完整榜单", style = MaterialTheme.typography.labelLarge, color = x.sub) }
-        }
+        SectionTabHeader(
+            tabs = tops.map { it.title },
+            selected = sel,
+            onSelect = onSelect,
+            action = "完整榜单",
+            onAction = { onOpenFull(cur) },
+        )
         AnimatedContent(
             sel,
             transitionSpec = {
