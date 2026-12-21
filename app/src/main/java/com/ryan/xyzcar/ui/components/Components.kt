@@ -37,6 +37,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -84,6 +89,7 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.ui.Fmt
+import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.theme.Chroma
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
@@ -515,6 +521,35 @@ fun SkeletonRows(count: Int = 5) {
 }
 
 @Composable
+private fun AutoLoadTrigger(
+    key: Any,
+    loading: Boolean,
+    end: Boolean,
+    blocked: Boolean = false,
+    prefetchThreshold: Int,
+    lastVisibleIndex: () -> Int,
+    totalItemsCount: () -> Int,
+    onLoadMore: () -> Unit,
+) {
+    val nearEnd by remember(key, prefetchThreshold) {
+        derivedStateOf {
+            val total = totalItemsCount()
+            total > 0 && lastVisibleIndex() >= total - prefetchThreshold
+        }
+    }
+    LaunchedEffect(nearEnd, loading, end, blocked) {
+        if (nearEnd && !loading && !end && !blocked) onLoadMore()
+    }
+}
+
+@Composable
+private fun LoadingFooter() {
+    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(color = Xyz.accent)
+    }
+}
+
+@Composable
 fun AutoLoadList(
     state: LazyListState,
     loading: Boolean,
@@ -524,21 +559,106 @@ fun AutoLoadList(
     contentPadding: PaddingValues = PaddingValues(bottom = 24.dp),
     content: LazyListScope.() -> Unit,
 ) {
-    val nearEnd by remember(state) {
-        derivedStateOf {
-            val info = state.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            info.totalItemsCount > 0 && last >= info.totalItemsCount - 3
-        }
-    }
-    LaunchedEffect(nearEnd, loading, end) { if (nearEnd && !loading && !end) onLoadMore() }
+    AutoLoadTrigger(
+        key = state,
+        loading = loading,
+        end = end,
+        prefetchThreshold = 3,
+        lastVisibleIndex = { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
+        totalItemsCount = { state.layoutInfo.totalItemsCount },
+        onLoadMore = onLoadMore,
+    )
     LazyColumn(state = state, contentPadding = contentPadding, modifier = modifier.fillMaxSize()) {
         content()
         if (loading) {
-            item("__loading") {
-                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Xyz.accent) }
-            }
+            item("__loading") { LoadingFooter() }
         }
+    }
+}
+
+@Composable
+fun <T> AutoLoadGrid(
+    h: PagedHolder<T>,
+    state: LazyGridState,
+    minCell: Dp,
+    horizontalGap: Dp = 28.dp,
+    verticalGap: Dp = 0.dp,
+    content: LazyGridScope.() -> Unit,
+) {
+    AutoLoadTrigger(
+        key = state,
+        loading = h.loading,
+        end = h.end,
+        blocked = h.error != null,
+        prefetchThreshold = 4,
+        lastVisibleIndex = { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
+        totalItemsCount = { state.layoutInfo.totalItemsCount },
+        onLoadMore = h::loadMore,
+    )
+    LazyVerticalGrid(
+        state = state,
+        columns = GridCells.Adaptive(minCell),
+        horizontalArrangement = Arrangement.spacedBy(horizontalGap),
+        verticalArrangement = Arrangement.spacedBy(verticalGap),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        content()
+        if (h.loading && h.loadedOnce) item(span = { GridItemSpan(maxLineSpan) }) { LoadingFooter() }
+        if (h.error != null && h.items.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { h.retry() } }
+    }
+}
+
+@Composable
+private fun <T> PagedPhaseSwap(
+    h: PagedHolder<T>,
+    empty: String,
+    modifier: Modifier = Modifier,
+    onRetry: () -> Unit = { h.refresh() },
+    content: @Composable () -> Unit,
+) {
+    Swap(
+        loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty()),
+        modifier,
+    ) { phase ->
+        when (phase) {
+            0 -> SkeletonRows()
+            1 -> ErrorBox(h.error.orEmpty(), onRetry)
+            2 -> EmptyBox(empty)
+            else -> content()
+        }
+    }
+}
+
+@Composable
+fun <T> PagedBody(
+    h: PagedHolder<T>,
+    empty: String,
+    modifier: Modifier = Modifier,
+    onRetry: () -> Unit = { h.refresh() },
+    content: LazyListScope.() -> Unit,
+) {
+    PagedPhaseSwap(h, empty, modifier, onRetry) {
+        AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
+            content()
+            if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
+        }
+    }
+}
+
+@Composable
+fun <T> PagedGridBody(
+    h: PagedHolder<T>,
+    empty: String,
+    minCell: Dp,
+    modifier: Modifier = Modifier,
+    horizontalGap: Dp = 28.dp,
+    verticalGap: Dp = 0.dp,
+    onRetry: () -> Unit = { h.refresh() },
+    content: LazyGridScope.() -> Unit,
+) {
+    PagedPhaseSwap(h, empty, modifier, onRetry) {
+        AutoLoadGrid(h, h.gridState, minCell, horizontalGap = horizontalGap, verticalGap = verticalGap, content = content)
     }
 }
 

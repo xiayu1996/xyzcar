@@ -1,7 +1,5 @@
 package com.ryan.xyzcar.ui.screens
 
-import com.ryan.xyzcar.ui.components.loadPhase
-import com.ryan.xyzcar.ui.components.Swap
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -64,12 +62,12 @@ import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
-import com.ryan.xyzcar.ui.components.AutoLoadList
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.ErrorBox
+import com.ryan.xyzcar.ui.components.PagedBody
 import com.ryan.xyzcar.ui.components.PodcastRow
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
@@ -269,21 +267,6 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun <T> PagedBody(h: com.ryan.xyzcar.ui.PagedHolder<T>, empty: String, content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
-    Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase ->
-        when (phase) {
-            0 -> SkeletonRows()
-            1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-            2 -> EmptyBox(empty)
-            else -> AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
-                content()
-                if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
             }
         }
     }

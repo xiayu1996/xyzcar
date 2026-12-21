@@ -60,12 +60,12 @@ import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.DiscoverMode
 import com.ryan.xyzcar.ui.Route
-import com.ryan.xyzcar.ui.components.AutoLoadList
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
 import com.ryan.xyzcar.ui.components.ErrorBox
+import com.ryan.xyzcar.ui.components.PagedBody
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SectionTitle
@@ -413,16 +413,10 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
     ScreenHeader("编辑精选", onBack)
-    Swap(loadPhase(!h.loadedOnce && h.loading, h.error != null && h.items.isEmpty(), h.loadedOnce && h.items.isEmpty())) { phase -> when (phase) {
-        0 -> SkeletonRows()
-        1 -> ErrorBox(h.error.orEmpty()) { h.refresh() }
-        2 -> EmptyBox("暂时没有内容")
-        else -> AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
-            items(h.items, key = { it.eid }) { ep ->
-                EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                    playing = playingEid == ep.eid, modifier = Modifier.animateItem())
-            }
-            if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
+    PagedBody(h, "暂时没有内容") {
+        items(h.items, key = { it.eid }) { ep ->
+            EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
+                playing = playingEid == ep.eid, modifier = Modifier.animateItem())
         }
-    } }
+    }
 }
