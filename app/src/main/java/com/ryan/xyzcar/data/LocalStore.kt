@@ -2,6 +2,7 @@ package com.ryan.xyzcar.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -87,6 +88,29 @@ class LocalStore internal constructor(
     private val queueCache = HashMap<String, List<Episode>>()
     private val lastPlayedCache = HashMap<String, LastPlayed?>()
     private val playbackLock = Any()
+    private val playbackDataListeners = CopyOnWriteArrayList<PlaybackDataListener>()
+
+    interface PlaybackDataListener {
+        fun onLastPlayedChanged() = Unit
+        fun onQueueChanged() = Unit
+    }
+
+    fun addPlaybackDataListener(listener: PlaybackDataListener) {
+        playbackDataListeners.addIfAbsent(listener)
+    }
+
+    fun removePlaybackDataListener(listener: PlaybackDataListener) {
+        playbackDataListeners.remove(listener)
+    }
+
+    private fun sameLastPlayedSummary(a: LastPlayed?, b: LastPlayed?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.episode.eid == b.episode.eid &&
+            a.episode.title == b.episode.title &&
+            a.episode.podcastTitle == b.episode.podcastTitle &&
+            a.episode.coverUrl == b.episode.coverUrl
+    }
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
     private fun scoped(key: String, id: String? = account()): String = when (id) {
@@ -132,19 +156,27 @@ class LocalStore internal constructor(
             lastPlayedCache[key] = null
             null
         }
-        set(v) = synchronized(playbackLock) {
-            val key = scoped("last_played")
-            lastPlayedCache[key] = v
-            val encoded = v?.let { json.encodeToString(it) }
-            if (playbackPrefs !== prefs && prefs.contains(key)) {
-                if (v == null) {
-                    playbackPrefs.edit().putString(key, null).apply()
-                    prefs.edit().remove(key).apply()
-                } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
-                    prefs.edit().remove(key).apply()
+        set(v) {
+            val notify = synchronized(playbackLock) {
+                val key = scoped("last_played")
+                val hadCached = lastPlayedCache.containsKey(key)
+                val prev = lastPlayedCache[key]
+                lastPlayedCache[key] = v
+                val encoded = v?.let { json.encodeToString(it) }
+                if (playbackPrefs !== prefs && prefs.contains(key)) {
+                    if (v == null) {
+                        playbackPrefs.edit().putString(key, null).apply()
+                        prefs.edit().remove(key).apply()
+                    } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
+                        prefs.edit().remove(key).apply()
+                    }
+                } else {
+                    playbackPrefs.edit().putString(key, encoded).apply()
                 }
-            } else {
-                playbackPrefs.edit().putString(key, encoded).apply()
+                !hadCached || !sameLastPlayedSummary(prev, v)
+            }
+            if (notify) {
+                playbackDataListeners.forEach { it.onLastPlayedChanged() }
             }
         }
 
@@ -157,11 +189,19 @@ class LocalStore internal constructor(
                 } ?: emptyList()
             }
         }
-        set(v) = synchronized(queueCache) {
-            val key = scoped("queue")
-            val copy = v.toList()
-            queueCache[key] = copy
-            prefs.edit().putString(key, json.encodeToString(copy)).apply()
+        set(v) {
+            val notify = synchronized(queueCache) {
+                val key = scoped("queue")
+                val hadCached = queueCache.containsKey(key)
+                val prev = queueCache[key]
+                val copy = v.toList()
+                queueCache[key] = copy
+                prefs.edit().putString(key, json.encodeToString(copy)).apply()
+                !hadCached || prev != copy
+            }
+            if (notify) {
+                playbackDataListeners.forEach { it.onQueueChanged() }
+            }
         }
 
     override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())

@@ -724,6 +724,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         repo.demo = true
         if (app.local.lastPlayed == null) app.local.lastPlayed = com.ryan.xyzcar.data.LastPlayed(com.ryan.xyzcar.data.DemoData.episodes.first(), 754_000)
         loggedIn = true
+        com.ryan.xyzcar.player.PlaybackService.current?.notifyAccountChanged()
     }
 
     /** 只处理当前账号的 refresh 401；过期账号留在列表里，重新扫码后并回 */

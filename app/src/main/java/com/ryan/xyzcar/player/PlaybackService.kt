@@ -20,8 +20,11 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionError
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -30,6 +33,7 @@ import com.ryan.xyzcar.App
 import com.ryan.xyzcar.MainActivity
 import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.PlaybackSync
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -152,15 +156,22 @@ internal class VoiceBoostController(
 }
 
 @OptIn(UnstableApi::class)
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
 
     private val episodes = EpisodeReader()
     private val voiceBoost = VoiceBoostController()
-    private var session: MediaSession? = null
+    private val externalSelectionGate = ExternalSelectionGate(SystemClock::elapsedRealtime)
+    private lateinit var mediaLibrary: CarMediaLibrary
+    private var session: MediaLibrarySession? = null
     private lateinit var exo: ExoPlayer
     private val scope = MainScope()
     private var tickJob: Job? = null
     private var seekReportJob: Job? = null
+
+    private val playbackDataListener = object : LocalStore.PlaybackDataListener {
+        override fun onLastPlayedChanged() = notifyLibraryChildrenChanged(CarMediaLibrary.RESUME_ID)
+        override fun onQueueChanged() = notifyLibraryChildrenChanged(CarMediaLibrary.QUEUE_ID)
+    }
 
     /** 使用单调时钟管理节流与首报延迟，彻底免疫系统改时与初始值 0 导致的 1 秒误报 */
     private var lastReportElapsedMs = 0L
@@ -333,6 +344,14 @@ class PlaybackService : MediaSessionService() {
         }
         exo.addListener(listener)
 
+        mediaLibrary = CarMediaLibrary(
+            isAuthenticated = { app.tokens.isLoggedIn || app.repo.demo },
+            activeAccountKey = { if (app.repo.demo) "demo" else app.tokens.activeId },
+            readLastPlayed = { app.local.lastPlayed },
+            readQueue = { app.local.queue },
+            loadRecentHistory = { app.repo.history(null, force = false).items },
+        )
+
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -340,15 +359,25 @@ class PlaybackService : MediaSessionService() {
         val carPlayer = CarPlayer(
             player = exo,
             swapAuto = { swapAuto() },
-            onExternalPlay = { coordinator.onExternalPlayCommand() },
-            onExternalPause = { coordinator.requestPause() },
+            onExternalPlay = {
+                if (!externalSelectionGate.consumePlay()) coordinator.onExternalPlayCommand()
+            },
+            onExternalPause = {
+                externalSelectionGate.clear()
+                coordinator.requestPause()
+            },
             onExternalSeek = { pendingUserSeek = true },
-            allowExternalPrepare = { coordinator.activeSession?.authority != WriteAuthority.Unverified || exo.playWhenReady },
+            onExternalSetMediaItems = { externalSelectionGate.consumeSetMediaItems() },
+            allowExternalPrepare = {
+                !externalSelectionGate.shouldAbsorbPrepare() &&
+                    (coordinator.activeSession?.authority != WriteAuthority.Unverified || exo.playWhenReady)
+            },
         )
-        session = MediaSession.Builder(this, carPlayer)
+        session = MediaLibrarySession.Builder(this, carPlayer, SessionCallback())
             .setSessionActivity(openApp)
-            .setCallback(SessionCallback())
             .build()
+
+        app.local.addPlaybackDataListener(playbackDataListener)
 
         // 挂载到进程级唯一协调器：静默挂元数据（不提前 prepare），由协调器统一先读后仲裁同步
         coordinator.attachEngine(engineAdapter)
@@ -410,6 +439,8 @@ class PlaybackService : MediaSessionService() {
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
         coordinator.onAccountChanging()
         engineAdapter.clearInternal()
+        mediaLibrary.clearAccountCache()
+        notifyBrowseTreeChanged()
         if (pendingItem != null) {
             kotlinx.coroutines.withTimeoutOrNull(5_000) {
                 app.repo.uploadVerifiedProgress(pendingItem, account) { account == app.tokens.activeId }
@@ -418,10 +449,33 @@ class PlaybackService : MediaSessionService() {
     }
 
     fun attachAccount() {
+        mediaLibrary.clearAccountCache()
         coordinator.onAccountAttached()
+        notifyBrowseTreeChanged()
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+    fun notifyAccountChanged() {
+        mediaLibrary.clearAccountCache()
+        notifyBrowseTreeChanged()
+    }
+
+    private fun notifyLibraryChildrenChanged(parentId: String) {
+        scope.launch {
+            val s = session ?: return@launch
+            s.notifyChildrenChanged(parentId, mediaLibrary.childCountHint(parentId).coerceAtLeast(0), null)
+        }
+    }
+
+    private fun notifyBrowseTreeChanged() {
+        scope.launch {
+            val s = session ?: return@launch
+            for (parentId in CarMediaLibrary.ALL_PARENTS) {
+                s.notifyChildrenChanged(parentId, mediaLibrary.childCountHint(parentId).coerceAtLeast(0), null)
+            }
+        }
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         flushOnExit()
@@ -430,6 +484,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         if (current === this) current = null
+        App.instance.local.removePlaybackDataListener(playbackDataListener)
+        externalSelectionGate.clear()
         flushOnExit()
         voiceBoost.release()
         coordinator.detachEngine(engineAdapter)
@@ -743,14 +799,13 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private inner class SessionCallback : MediaSession.Callback {
+    private inner class SessionCallback : MediaLibrarySession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val base = super.onConnect(session, controller)
             if (controller.packageName != packageName) {
                 DebugLog.kv("media", "controller_connect", "pkg" to controller.packageName, "uid" to controller.uid, "version" to controller.controllerVersion, "trusted" to controller.isTrusted)
-                // M6: 禁止外部控制器直接替换播放列表绕过协调器，仅保留播控与定位命令
+                // 允许外部车机控制器点选已暴露媒体库单集（经 onSetMediaItems 路由到协调器），仍禁止直接改写播放列表
                 val restricted = base.availablePlayerCommands.buildUpon()
-                    .remove(Player.COMMAND_SET_MEDIA_ITEM)
                     .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
                     .build()
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
@@ -763,6 +818,59 @@ class PlaybackService : MediaSessionService() {
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
             if (controller.packageName != packageName) DebugLog.kv("media", "controller_disconnect", "pkg" to controller.packageName)
+        }
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> =
+            Futures.immediateFuture(LibraryResult.ofItem(mediaLibrary.rootItem(), params))
+
+        override fun onSubscribe(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<Void>> =
+            if (mediaLibrary.isKnownParent(parentId)) {
+                Futures.immediateFuture(LibraryResult.ofVoid(params))
+            } else {
+                Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if (!mediaLibrary.isKnownParent(parentId)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            }
+            if (parentId == CarMediaLibrary.HISTORY_ID) {
+                val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                val job = scope.launch {
+                    val items = mediaLibrary.getHistoryChildren(page, pageSize)
+                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
+                }
+                future.addListener({ if (future.isCancelled) job.cancel() }, MoreExecutors.directExecutor())
+                return future
+            }
+            val items = mediaLibrary.getLocalChildren(parentId, page, pageSize).orEmpty()
+            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val item = mediaLibrary.getItem(mediaId)
+                ?: return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            return Futures.immediateFuture(LibraryResult.ofItem(item, null))
         }
 
         override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: android.content.Intent): Boolean {
@@ -779,9 +887,43 @@ class PlaybackService : MediaSessionService() {
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> {
             if (controller.packageName != packageName) {
-                return Futures.immediateFailedFuture(UnsupportedOperationException("external media items disabled"))
+                val resolved = mediaItems.mapNotNull { item ->
+                    mediaLibrary.getItem(item.mediaId)?.takeIf { it.mediaMetadata.isPlayable == true }
+                }
+                if (resolved.isEmpty() || resolved.size != mediaItems.size) {
+                    return Futures.immediateFailedFuture(UnsupportedOperationException("external media item not allowed"))
+                }
+                return Futures.immediateFuture(resolved.toMutableList())
             }
             return Futures.immediateFuture(mediaItems.map { item -> episodes.read(item)?.let { buildMediaItem(it) } ?: item }.toMutableList())
+        }
+
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            if (controller.packageName == packageName) {
+                return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
+            }
+            val target = mediaItems.getOrNull(startIndex.coerceAtLeast(0)) ?: mediaItems.firstOrNull()
+                ?: return Futures.immediateFailedFuture(UnsupportedOperationException("empty external media items"))
+            val selected = mediaLibrary.dispatchSelection(
+                mediaId = target.mediaId,
+                currentEid = currentEpisode()?.eid,
+                requestResume = { coordinator.requestResume() },
+                requestPlayEpisode = { ep, origin, onAccepted ->
+                    coordinator.requestPlayEpisode(ep, origin = origin, onAccepted = onAccepted)
+                },
+                removeFromQueue = { eid -> App.instance.repo.removeFromQueue(eid) },
+            ) ?: return Futures.immediateFailedFuture(UnsupportedOperationException("external media item not allowed"))
+            externalSelectionGate.arm()
+            DebugLog.kv("media", "library_select", "from" to controller.packageName, "eid" to selected.eid.take(8))
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(listOf(buildMediaItem(selected)), 0, C.TIME_UNSET),
+            )
         }
 
         // 系统「继续播放」（空播放列表恢复入口）：异步走保守 900ms 总预算，失败时一次性拦截 Media3 onFailure 紧接着派发的 play()
@@ -853,6 +995,7 @@ class CarPlayer(
     private val onExternalPlay: (() -> Unit)? = null,
     private val onExternalPause: (() -> Unit)? = null,
     private val onExternalSeek: (() -> Unit)? = null,
+    private val onExternalSetMediaItems: (() -> Boolean)? = null,
     private val allowExternalPrepare: () -> Boolean = { true },
 ) : ForwardingPlayer(player) {
     override fun getAvailableCommands(): Player.Commands =
@@ -864,6 +1007,36 @@ class CarPlayer(
             ).build()
 
     override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
+
+    override fun setMediaItem(mediaItem: MediaItem) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItem(mediaItem)
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItem(mediaItem, startPositionMs)
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, resetPosition: Boolean) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItem(mediaItem, resetPosition)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItems(mediaItems)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItems(mediaItems, resetPosition)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
+        if (onExternalSetMediaItems?.invoke() == true) return
+        super.setMediaItems(mediaItems, startIndex, startPositionMs)
+    }
 
     override fun prepare() {
         if (allowExternalPrepare()) super.prepare()
