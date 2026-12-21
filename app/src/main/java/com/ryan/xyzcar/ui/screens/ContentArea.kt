@@ -89,7 +89,15 @@ class EpisodeActions(private val vm: AppViewModel) {
     }
     fun togglePlayed(ep: Episode) {
         val markPlayed = ep.isTodo()
-        vm.player.setEpisodePlayed(ep, markPlayed)
-        vm.player.messages.value = if (markPlayed) "已标记为已听完" else "已标记为未听"
+        vm.player.setEpisodePlayed(ep, markPlayed) { result ->
+            vm.player.messages.value = when (result) {
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Synced ->
+                    if (markPlayed) "已标记为已听完" else "已标记为未听"
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.QueuedOffline ->
+                    if (markPlayed) "已标记为已听完（离线待同步）" else "已标记为未听（离线待同步）"
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Failed ->
+                    "标记失败，无法获取单集信息"
+            }
+        }
     }
 }

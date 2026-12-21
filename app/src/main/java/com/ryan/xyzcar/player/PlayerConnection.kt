@@ -203,8 +203,15 @@ class PlayerConnection(
         coordinator.requestPlayAt(ep, ms)
     }
 
-    fun setEpisodePlayed(ep: Episode, played: Boolean) {
-        coordinator.setEpisodePlayed(ep, played)
+    fun setEpisodePlayed(
+        ep: Episode,
+        played: Boolean,
+        onResult: ((PlaybackCoordinator.ManualPlayedResult) -> Unit)? = null,
+    ) {
+        coordinator.setEpisodePlayed(ep, played) { res ->
+            refresh()
+            onResult?.invoke(res)
+        }
         refresh()
     }
 

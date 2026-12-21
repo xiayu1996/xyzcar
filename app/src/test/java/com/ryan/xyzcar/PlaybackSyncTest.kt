@@ -498,5 +498,83 @@ class PlaybackSyncTest {
         assertTrue(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = true, hasError = false))
         assertTrue(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, loading = false, end = false, hasError = false))
         assertFalse(shouldShowPodcastUnplayedEmpty(unplayedOnly = false, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = true, hasError = false))
+
+        // 达到 100 集上限且未听为空时必须停用外层 AutoLoadList 自动加载，保留手动加载更多
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = 40, shownCount = 0, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, hasError = false))
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = 20, shownCount = 20, hasError = true))
+    }
+
+    @Test
+    fun manualUnplayedOverrideSurvivesRemoteZeroAndLocalTicksUntilCompleted() = runBlocking {
+        var remoteSec = 0
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> MockResponse().setBody(
+                    """{"data":[{"eid":"e1","progress":$remoteSec,"playedAt":"2026-12-17T09:00:00.000Z"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val memKv = object : KeyValue {
+                private val map = HashMap<String, String>()
+                override fun get(key: String): String? = map[key]
+                override fun put(vararg pairs: Pair<String, String?>) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = AccountStore(memKv).apply { save("tokA", "refA") }
+            val local = object : RepoLocalStore {
+                override val pendingProgress: List<PendingProgress> = emptyList()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) = Unit
+                override fun dropAccount(id: String) = Unit
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+
+            // 列表中的原条目仍带 finished = true
+            val staleListItem = ep("e1", durationSec = 1800, finished = true).copy(progressSec = 1800)
+
+            // 1. 手动标记未听
+            repo.recordLocalProgress("e1", progressSec = 0, durationSec = 1800, finished = false, manualOverride = true)
+            assertTrue(staleListItem.withLiveProgress(repo.progressFlow.value).isTodo())
+
+            // 2. 远端确认返回 0s（即便传入的 Episode 仍带 finished=true），publishProgress 不得清掉 manualOverride 或盖回已听
+            remoteSec = 0
+            repo.withProgress(listOf(staleListItem))
+            val afterRemoteZero = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(0, afterRemoteZero.progressSec)
+            assertFalse("remote 0s must not revert manually unplayed item back to finished", afterRemoteZero.finished)
+            assertTrue(afterRemoteZero.isTodo())
+
+            // 3. 本端继续播放到 120s（普通进度上报）仍保留未听覆盖，不被旧列表 finished=true 盖回
+            repo.recordLocalProgress("e1", progressSec = 120, durationSec = 1800, finished = false, manualOverride = false)
+            val afterLocalTick = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(120, afterLocalTick.progressSec)
+            assertFalse(afterLocalTick.finished)
+            assertTrue(afterLocalTick.isTodo())
+
+            // 4. 远端按位置重新播满（1790s >= 1800 - 30）时自然结束覆盖，恢复已听完
+            remoteSec = 1790
+            repo.withProgress(listOf(staleListItem))
+            val afterRemoteDone = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(1790, afterRemoteDone.progressSec)
+            assertTrue(afterRemoteDone.finished)
+            assertFalse(afterRemoteDone.isTodo())
+            assertFalse(repo.progressFlow.value["e1"]!!.manualOverride)
+        } finally {
+            server.shutdown()
+        }
     }
 }

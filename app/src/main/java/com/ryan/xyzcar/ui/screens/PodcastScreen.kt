@@ -1,10 +1,14 @@
 package com.ryan.xyzcar.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -88,6 +92,27 @@ internal fun shouldShowPodcastUnplayedEmpty(
     return !willAutoPage
 }
 
+internal fun shouldBlockPodcastAutoLoad(
+    unplayedOnly: Boolean,
+    totalItems: Int,
+    shownCount: Int,
+    hasError: Boolean,
+): Boolean = hasError || (unplayedOnly && shownCount == 0 && totalItems >= Repository.PODCAST_AUTO_FILL_CAP)
+
+internal fun podcastListStatePhase(
+    loadedOnce: Boolean,
+    loading: Boolean,
+    hasError: Boolean,
+    totalItems: Int,
+    showUnplayedEmpty: Boolean,
+): Int = when {
+    !loadedOnce && loading -> 0
+    hasError && totalItems == 0 -> 1
+    loadedOnce && totalItems == 0 -> 2
+    showUnplayedEmpty -> 3
+    else -> 4
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PodcastFilterBar(
@@ -146,80 +171,111 @@ private fun PodcastUnplayedEmptyBox(
 fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val st = vm.holder("pod:$pid:state") { PodcastListState() }
     val info = vm.loadHolder("pod:$pid:info") { force -> vm.repo.podcast(pid, force) }
-    val eps = vm.pagedHolder<Episode>("pod:$pid:eps:${st.order}", { it.eid }) { key ->
-        vm.repo.episodes(pid, key, st.order)
-    }
-    LaunchedEffect(pid, st.order) { info.ensureLoaded(); eps.ensureLoaded() }
+    LaunchedEffect(pid) { info.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val actions = EpisodeActions(vm)
 
-    val epsWithLive = eps.items.map { it.withLiveProgress(liveProgress) }
-    val shownEps = if (st.unplayedOnly) epsWithLive.filter { it.isTodo() } else epsWithLive
-    // 只看未听时一页可能大半已听完：自动向后补页，最多到 PODCAST_AUTO_FILL_CAP 集
-    LaunchedEffect(st.order, st.unplayedOnly, shownEps.size, eps.items.size, eps.loading, eps.end, eps.error, eps.loadedOnce) {
-        if (st.unplayedOnly && eps.loadedOnce && shownEps.size < 8 && !eps.end && !eps.loading && eps.error == null && eps.items.size < Repository.PODCAST_AUTO_FILL_CAP) {
-            eps.loadMore()
-        }
-    }
-    val showUnplayedEmpty = shouldShowPodcastUnplayedEmpty(
-        unplayedOnly = st.unplayedOnly,
-        loadedOnce = eps.loadedOnce,
-        totalItems = eps.items.size,
-        shownCount = shownEps.size,
-        loading = eps.loading,
-        end = eps.end,
-        hasError = eps.error != null,
-    )
-
     Accented(info.data?.color) { Column {
     ScreenHeader(info.data?.title ?: "节目", onBack)
-    AutoLoadList(eps.listState, eps.loading && eps.loadedOnce, eps.end, eps::loadMore) {
-        item("header") {
-            Swap(podcastHeaderPhase(info.data != null, info.loading, info.error != null)) { phase ->
-                when (phase) {
-                    0 -> info.data?.let { PodcastHeader(vm, it) { updated -> info.data = updated } }
-                    1 -> PodcastHeaderSkeleton()
-                    2 -> info.error?.let { ErrorBox(it) { info.load(true) } }
-                    else -> Unit
+    AnimatedContent(
+        targetState = st.order,
+        transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
+        label = "podcastOrder",
+        modifier = Modifier.weight(1f),
+    ) { order ->
+        val eps = vm.pagedHolder<Episode>("pod:$pid:eps:$order", { it.eid }) { key ->
+            vm.repo.episodes(pid, key, order)
+        }
+        LaunchedEffect(pid, order) { eps.ensureLoaded() }
+
+        val epsWithLive = eps.items.map { it.withLiveProgress(liveProgress) }
+        val shownEps = if (st.unplayedOnly) epsWithLive.filter { it.isTodo() } else epsWithLive
+        // 只看未听时一页可能大半已听完：自动向后补页，最多到 PODCAST_AUTO_FILL_CAP 集
+        LaunchedEffect(order, st.unplayedOnly, shownEps.size, eps.items.size, eps.loading, eps.end, eps.error, eps.loadedOnce) {
+            if (st.unplayedOnly && eps.loadedOnce && shownEps.size < 8 && !eps.end && !eps.loading && eps.error == null && eps.items.size < Repository.PODCAST_AUTO_FILL_CAP) {
+                eps.loadMore()
+            }
+        }
+        val showUnplayedEmpty = shouldShowPodcastUnplayedEmpty(
+            unplayedOnly = st.unplayedOnly,
+            loadedOnce = eps.loadedOnce,
+            totalItems = eps.items.size,
+            shownCount = shownEps.size,
+            loading = eps.loading,
+            end = eps.end,
+            hasError = eps.error != null,
+        )
+        val blockAutoLoad = shouldBlockPodcastAutoLoad(
+            unplayedOnly = st.unplayedOnly,
+            totalItems = eps.items.size,
+            shownCount = shownEps.size,
+            hasError = eps.error != null,
+        )
+        val listStatePhase = podcastListStatePhase(
+            loadedOnce = eps.loadedOnce,
+            loading = eps.loading,
+            hasError = eps.error != null,
+            totalItems = eps.items.size,
+            showUnplayedEmpty = showUnplayedEmpty,
+        )
+
+        AutoLoadList(
+            state = eps.listState,
+            loading = eps.loading && eps.loadedOnce,
+            end = eps.end,
+            onLoadMore = eps::loadMore,
+            blocked = blockAutoLoad,
+        ) {
+            item("header") {
+                Swap(podcastHeaderPhase(info.data != null, info.loading, info.error != null)) { phase ->
+                    when (phase) {
+                        0 -> info.data?.let { PodcastHeader(vm, it) { updated -> info.data = updated } }
+                        1 -> PodcastHeaderSkeleton()
+                        2 -> info.error?.let { ErrorBox(it) { info.load(true) } }
+                        else -> Unit
+                    }
                 }
             }
-        }
-        item("filters") {
-            PodcastFilterBar(
-                order = st.order,
-                unplayedOnly = st.unplayedOnly,
-                onSelectOrder = { st.order = it },
-                onToggleUnplayed = { st.unplayedOnly = !st.unplayedOnly },
-            )
-        }
-        when {
-            !eps.loadedOnce && eps.loading -> item { SkeletonRows() }
-            eps.error != null && eps.items.isEmpty() -> item { ErrorBox(eps.error!!) { eps.refresh() } }
-            eps.loadedOnce && eps.items.isEmpty() -> item { EmptyBox("还没有单集") }
-            showUnplayedEmpty -> item("unplayed_empty") {
-                PodcastUnplayedEmptyBox(
-                    loadedCount = eps.items.size,
-                    end = eps.end,
-                    onShowAll = { st.unplayedOnly = false },
-                    onLoadMore = { eps.loadMore() },
+            item("filters") {
+                PodcastFilterBar(
+                    order = st.order,
+                    unplayedOnly = st.unplayedOnly,
+                    onSelectOrder = { st.order = it },
+                    onToggleUnplayed = { st.unplayedOnly = !st.unplayedOnly },
                 )
             }
+            item("list_state") {
+                Swap(listStatePhase, Modifier.animateItem()) { phase ->
+                    when (phase) {
+                        0 -> SkeletonRows()
+                        1 -> ErrorBox(eps.error.orEmpty()) { eps.refresh() }
+                        2 -> EmptyBox("还没有单集")
+                        3 -> PodcastUnplayedEmptyBox(
+                            loadedCount = eps.items.size,
+                            end = eps.end,
+                            onShowAll = { st.unplayedOnly = false },
+                            onLoadMore = { eps.loadMore() },
+                        )
+                        else -> Unit
+                    }
+                }
+            }
+            items(shownEps, key = { it.eid }) { ep ->
+                val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
+                EpisodeRow(
+                    e,
+                    onOpen = { actions.open(e) },
+                    onPlay = { actions.play(e) },
+                    onEnqueue = { actions.enqueue(e) },
+                    onTogglePlayed = { actions.togglePlayed(e) },
+                    showPodcast = false,
+                    playing = playingEid == e.eid,
+                    modifier = Modifier.animateItem(),
+                )
+            }
+            if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
         }
-        items(shownEps, key = { it.eid }) { ep ->
-            val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
-            EpisodeRow(
-                e,
-                onOpen = { actions.open(e) },
-                onPlay = { actions.play(e) },
-                onEnqueue = { actions.enqueue(e) },
-                onTogglePlayed = { actions.togglePlayed(e) },
-                showPodcast = false,
-                playing = playingEid == e.eid,
-                modifier = Modifier.animateItem(),
-            )
-        }
-        if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
     }
     } }
 }

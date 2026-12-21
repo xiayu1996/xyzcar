@@ -88,8 +88,50 @@ class Repository(
 
     /** 全应用实时进度表（eid → 秒数 / 是否听完）：本端播放或远端同步后即时反映到所有列表页 */
     data class EpisodeProgress(val progressSec: Int, val finished: Boolean = false, val manualOverride: Boolean = false)
+    data class RemoteBaseline(val playedAtMs: Long = 0L, val progressSec: Int = -1, val confirmedEmpty: Boolean = false)
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
+    private val remoteBaselines = ConcurrentHashMap<String, RemoteBaseline>()
+
+    fun knownRemoteBaseline(eid: String): RemoteBaseline? =
+        if (eid.isEmpty()) null else remoteBaselines[eid]
+
+    private fun recordRemoteBaselines(
+        queriedEids: Collection<String>,
+        progMap: Map<String, Pair<Int, String>>,
+    ) {
+        for (eid in queriedEids) {
+            if (eid.isEmpty()) continue
+            val entry = progMap[eid]
+            if (entry != null) {
+                val ts = PlaybackSync.parseIsoMs(entry.second) ?: 0L
+                val sec = entry.first
+                remoteBaselines.compute(eid) { _, prev ->
+                    when {
+                        ts > 0L && (prev == null || ts >= prev.playedAtMs) ->
+                            RemoteBaseline(playedAtMs = ts, progressSec = sec, confirmedEmpty = false)
+                        prev != null && prev.playedAtMs > 0L -> prev
+                        else -> RemoteBaseline(playedAtMs = 0L, progressSec = sec, confirmedEmpty = false)
+                    }
+                }
+            } else {
+                remoteBaselines.computeIfAbsent(eid) {
+                    RemoteBaseline(playedAtMs = 0L, progressSec = -1, confirmedEmpty = true)
+                }
+            }
+        }
+    }
+
+    private fun advanceRemoteBaseline(eid: String, playedAtMs: Long, progressSec: Int) {
+        if (eid.isEmpty() || playedAtMs <= 0L) return
+        remoteBaselines.compute(eid) { _, prev ->
+            if (prev == null || playedAtMs >= prev.playedAtMs) {
+                RemoteBaseline(playedAtMs = playedAtMs, progressSec = progressSec, confirmedEmpty = false)
+            } else {
+                prev
+            }
+        }
+    }
 
     fun recordLocalProgress(
         eid: String,
@@ -102,8 +144,10 @@ class Repository(
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
         val cur = _progressFlow.value
         val prev = cur[eid]
-        if (!manualOverride && prev != null && prev.finished == done && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
-        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done, manualOverride))
+        val keepUnplayedOverride = !manualOverride && prev != null && prev.manualOverride && !prev.finished && !done
+        val nextManualOverride = manualOverride || keepUnplayedOverride
+        if (!manualOverride && prev != null && prev.finished == done && prev.manualOverride == nextManualOverride && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) return
+        _progressFlow.value = cur + (eid to EpisodeProgress(progressSec, done, nextManualOverride))
     }
 
     private fun publishProgress(entries: Map<String, Int>, eps: List<Episode> = emptyList()) {
@@ -111,7 +155,18 @@ class Repository(
         val byEid = eps.associateBy { it.eid }
         val next = _progressFlow.value.toMutableMap()
         entries.forEach { (eid, sec) ->
-            next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+            val prev = next[eid]
+            if (prev != null && prev.manualOverride && !prev.finished) {
+                // 手动标记未听后，原列表条目可能仍带 finished=true；在远端按位置重新播满前必须保留 manualOverride
+                val doneByPos = byEid[eid]?.let { isEpisodeCompleted(it.durationSec, sec, finished = false) } == true
+                next[eid] = if (doneByPos) {
+                    EpisodeProgress(sec, finished = true, manualOverride = false)
+                } else {
+                    EpisodeProgress(sec, finished = false, manualOverride = true)
+                }
+            } else {
+                next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+            }
         }
         _progressFlow.value = next
     }
@@ -190,6 +245,7 @@ class Repository(
     private fun resetAccountCaches(profile: User? = null) {
         synchronized(memCache) { clearMemCacheLocked() }
         _progressFlow.value = emptyMap()
+        remoteBaselines.clear()
         profileCache = profile
     }
 
@@ -374,6 +430,7 @@ class Repository(
             api.progressWithTime(listOf(ep.eid), fast = true, expectedAccount = account)
         }
         if (tokens.activeId != account) throw AccountSwitchedException()
+        recordRemoteBaselines(listOf(ep.eid), map)
         val entry = map[ep.eid] ?: return null
         publishProgress(mapOf(ep.eid to entry.first), listOf(ep))
         return entry.first to (PlaybackSync.parseIsoMs(entry.second) ?: 0L)
@@ -408,6 +465,7 @@ class Repository(
 
     private suspend fun acknowledgeUploadedProgress(account: String, uploaded: List<PendingProgress>) {
         val byEid = uploaded.associate { it.eid to ((PlaybackSync.parseIsoMs(it.playedAt) ?: 0L) to it.progressSec) }
+        byEid.forEach { (eid, pair) -> advanceRemoteBaseline(eid, pair.first, pair.second) }
         stateLock.withLock {
             local.updatePending(account) { q ->
                 PlaybackSync.acknowledge(q, uploaded).map { cur ->
@@ -466,6 +524,7 @@ class Repository(
         val batchMap = fetchRemoteProgressChunked(missingEids, account)
         if (tokens.activeId != account) throw AccountSwitchedException()
         val progMap = fastCurMap + batchMap
+        recordRemoteBaselines(allEids, progMap)
         publishProgress(progMap.mapValues { it.value.first }, history)
         val latest = PlaybackSync.pickLatest(history, progMap)
         return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
@@ -482,9 +541,11 @@ class Repository(
             for (pageIdx in 0 until 2) {
                 val page = api.history(key)
                 collected += page.items
-                val prog = fetchProgressChunksParallel(collected.map { it.eid }.distinct()) { chunk ->
+                val eids = collected.map { it.eid }.distinct()
+                val prog = fetchProgressChunksParallel(eids) { chunk ->
                     api.progressWithTime(chunk)
                 }
+                recordRemoteBaselines(eids, prog)
                 publishProgress(prog.mapValues { it.value.first }, collected)
                 result = PlaybackSync.filterListening(collected, prog)
                 key = page.loadMoreKey
@@ -649,6 +710,7 @@ class Repository(
                         addAll(missing)
                     }
                     val remoteMap = if (knownRemoteMap != null) knownRemoteMap + fetched else fetched
+                    recordRemoteBaselines(queriedEids, remoteMap)
                     val currentPending = stateLock.withLock {
                         if (!isSlotActive(acct, slot) || !tokens.isLoggedIn) return@withLock null
                         local.pendingProgress
