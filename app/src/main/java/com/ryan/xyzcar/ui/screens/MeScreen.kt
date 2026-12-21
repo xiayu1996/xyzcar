@@ -740,6 +740,8 @@ private fun PlaybackSettings(vm: AppViewModel) {
     val local = vm.app.local
     var auto by remember { mutableStateOf(local.autoContinue) }
     var fresh by remember { mutableStateOf(local.autoFresh) }
+    var voiceBoost by remember { mutableStateOf(local.voiceBoost) }
+    var skipSilence by remember { mutableStateOf(local.skipSilence) }
     Text("播放", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 12.dp))
     CarToggleCard(
         title = "播完自动连播",
@@ -760,6 +762,28 @@ private fun PlaybackSettings(vm: AppViewModel) {
             )
         }
     }
+    Spacer(Modifier.height(12.dp))
+    CarToggleCard(
+        title = "人声增强",
+        hint = "提升人声响度，行车嘈杂环境下更清晰",
+        checked = voiceBoost,
+        onCheckedChange = {
+            voiceBoost = it
+            local.voiceBoost = it
+            com.ryan.xyzcar.player.PlaybackService.current?.setVoiceBoost(it)
+        },
+    )
+    Spacer(Modifier.height(12.dp))
+    CarToggleCard(
+        title = "跳过静音",
+        hint = "自动缩短停顿与空白片段，收听更紧凑",
+        checked = skipSilence,
+        onCheckedChange = {
+            skipSilence = it
+            local.skipSilence = it
+            com.ryan.xyzcar.player.PlaybackService.current?.setSkipSilence(it)
+        },
+    )
 }
 
 @Composable

@@ -82,6 +82,7 @@ import com.ryan.xyzcar.ui.components.PlayerActions
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.screens.ContentArea
 import com.ryan.xyzcar.ui.theme.Dims
+import com.ryan.xyzcar.ui.theme.LocalOnDarkBackdrop
 import com.ryan.xyzcar.ui.theme.Xyz
 
 internal val MotionEase = CubicBezierEasing(0.35f, 0f, 0.35f, 1f)
@@ -210,7 +211,8 @@ fun MainLayout(vm: AppViewModel) {
             enter = slideInVertically(tween(300, easing = PlayerEase)) { it * 12 / 100 } + fadeIn(tween(220, easing = PlayerEase)),
             exit = slideOutVertically(tween(220, easing = PlayerEase)) { it * 12 / 100 } + fadeOut(tween(180, easing = PlayerEase)),
         ) {
-            Box(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalOnDarkBackdrop provides true) {
+                Box(Modifier.fillMaxSize()) {
                 val ps = discretePlayer.value
                 val curEp = ps.episode
                 val trEid = curEp?.eid
@@ -267,6 +269,7 @@ fun MainLayout(vm: AppViewModel) {
                             )
                         }
                     }
+                }
                 }
             }
         }

@@ -2,6 +2,8 @@ package com.ryan.xyzcar.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -75,10 +77,85 @@ internal inline fun shouldPlanAutoNext(
     return true
 }
 
+/** 封装人声增强（LoudnessEnhancer）生命周期，不支持该音效的音频 HAL 安全降级为空操作。 */
+internal interface VoiceBoostHandle {
+    fun setTargetGain(gainMb: Int)
+    fun setEnabled(enabled: Boolean): Int
+    fun release()
+}
+
+@OptIn(UnstableApi::class)
+internal class VoiceBoostController(
+    private val gainMb: Int = PlaybackService.VOICE_BOOST_GAIN_MB,
+    private val factory: (Int) -> VoiceBoostHandle = { sessionId ->
+        val enhancer = LoudnessEnhancer(sessionId)
+        object : VoiceBoostHandle {
+            override fun setTargetGain(gainMb: Int) = enhancer.setTargetGain(gainMb)
+            override fun setEnabled(enabled: Boolean): Int = enhancer.setEnabled(enabled)
+            override fun release() = enhancer.release()
+        }
+    },
+) {
+    private var handle: VoiceBoostHandle? = null
+    private var attachedSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+
+    val isAttached: Boolean get() = handle != null
+    val sessionId: Int get() = attachedSessionId
+
+    fun update(enabled: Boolean, sessionId: Int) {
+        if (!enabled) {
+            release()
+            return
+        }
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) {
+            release()
+            return
+        }
+        if (handle != null && attachedSessionId == sessionId) {
+            val status = runCatching { handle!!.setEnabled(true) }.getOrNull()
+            if (status != AudioEffect.SUCCESS) {
+                release()
+            }
+            return
+        }
+        release()
+        var created: VoiceBoostHandle? = null
+        runCatching {
+            val next = factory(sessionId)
+            created = next
+            next.setTargetGain(gainMb)
+            val status = next.setEnabled(true)
+            if (status != AudioEffect.SUCCESS) {
+                runCatching { next.release() }
+                handle = null
+                attachedSessionId = C.AUDIO_SESSION_ID_UNSET
+                return
+            }
+            handle = next
+            attachedSessionId = sessionId
+        }.onFailure {
+            runCatching { created?.release() }
+            handle = null
+            attachedSessionId = C.AUDIO_SESSION_ID_UNSET
+        }
+    }
+
+    fun release() {
+        val current = handle
+        handle = null
+        attachedSessionId = C.AUDIO_SESSION_ID_UNSET
+        if (current != null) {
+            runCatching { current.setEnabled(false) }
+            runCatching { current.release() }
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private val episodes = EpisodeReader()
+    private val voiceBoost = VoiceBoostController()
     private var session: MediaSession? = null
     private lateinit var exo: ExoPlayer
     private val scope = MainScope()
@@ -250,6 +327,10 @@ class PlaybackService : MediaSessionService() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
             .build()
         exo.playbackParameters = PlaybackParameters(app.local.speed)
+        exo.skipSilenceEnabled = app.local.skipSilence
+        if (app.local.voiceBoost) {
+            voiceBoost.update(enabled = true, sessionId = exo.audioSessionId)
+        }
         exo.addListener(listener)
 
         val openApp = PendingIntent.getActivity(
@@ -272,6 +353,15 @@ class PlaybackService : MediaSessionService() {
         // 挂载到进程级唯一协调器：静默挂元数据（不提前 prepare），由协调器统一先读后仲裁同步
         coordinator.attachEngine(engineAdapter)
         current = this
+    }
+
+    fun setSkipSilence(enabled: Boolean) {
+        if (::exo.isInitialized) exo.skipSilenceEnabled = enabled
+    }
+
+    fun setVoiceBoost(enabled: Boolean) {
+        val sessionId = if (::exo.isInitialized) exo.audioSessionId else C.AUDIO_SESSION_ID_UNSET
+        voiceBoost.update(enabled = enabled, sessionId = sessionId)
     }
 
     /** 退到后台/熄火前的兜底同步：仅在具备写权限且本端真实产生过新进度时上报；仍在播且未满 3 秒首报窗时不提前旁路上报 */
@@ -341,6 +431,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         if (current === this) current = null
         flushOnExit()
+        voiceBoost.release()
         coordinator.detachEngine(engineAdapter)
         session?.run {
             player.release()
@@ -435,6 +526,12 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlaybackParametersChanged(params: PlaybackParameters) {
             App.instance.local.speed = params.speed
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            if (App.instance.local.voiceBoost) {
+                voiceBoost.update(enabled = true, sessionId = audioSessionId)
+            }
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -720,6 +817,7 @@ class PlaybackService : MediaSessionService() {
         const val SEEK_FORWARD_MS = 30_000L
         const val REPORT_INTERVAL_MS = 30_000L
         const val FIRST_REPORT_DELAY_MS = 3_000L
+        const val VOICE_BOOST_GAIN_MB = 600
 
         fun buildMediaItem(ep: Episode): MediaItem {
             val extras = Bundle().apply { putString(KEY_EPISODE, episodeJson.encodeToString(Episode.serializer(), ep)) }

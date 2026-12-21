@@ -1,5 +1,8 @@
 package com.ryan.xyzcar.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -75,6 +78,7 @@ import com.ryan.xyzcar.ui.components.LocalCoverOverride
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 internal fun ShownotesView(
@@ -229,6 +233,33 @@ internal val XYZ_LINK = Regex(
     """^(?i:(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*xiaoyuzhoufm\.com)/(podcast|episode)/([0-9a-zA-Z]+)(?=[/?#]|$)""",
 )
 
+internal fun normalizeSafeExternalUrl(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val authorityStart = when {
+        trimmed.startsWith("http://", ignoreCase = true) -> 7
+        trimmed.startsWith("https://", ignoreCase = true) -> 8
+        else -> return null
+    }
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    // 拦截 OkHttp 静默折叠多余斜杠/反斜杠导致把路径首段解析成 host 的畸形 URL
+    val firstAuthorityChar = trimmed.getOrNull(authorityStart) ?: return null
+    if (firstAuthorityChar in "/\\?#@:") return null
+    val parsed = trimmed.toHttpUrlOrNull() ?: return null
+    if ((parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.isEmpty()) return null
+    return parsed.toString()
+}
+
+internal fun launchExternalActivitySafely(launch: () -> Unit): Boolean = try {
+    launch()
+    true
+} catch (_: ActivityNotFoundException) {
+    // 车机多半没有浏览器，静默忽略避免崩溃
+    false
+} catch (_: SecurityException) {
+    // 车机系统限制外部 Activity 启动时静默忽略避免崩溃
+    false
+}
+
 private fun buildSpannedBlock(
     html: String,
     onSeek: (Long) -> Unit,
@@ -238,21 +269,36 @@ private fun buildSpannedBlock(
     val spanned = SpannableStringBuilder(HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT))
     while (spanned.isNotEmpty() && spanned.first().isWhitespace()) spanned.delete(0, 1)
     while (spanned.isNotEmpty() && spanned.last().isWhitespace()) spanned.delete(spanned.length - 1, spanned.length)
-    // 小宇宙节目 / 单集链接在应用内打开：车机多半没有浏览器
+    // 小宇宙节目 / 单集链接在应用内打开；外部链接仅放行 http(s) 且限制可浏览目标，其余协议移除点击行为
     spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
-        val m = XYZ_LINK.find(span.url) ?: return@forEach
-        val (kind, id) = m.destructured
         val start = spanned.getSpanStart(span)
         val end = spanned.getSpanEnd(span)
         spanned.removeSpan(span)
-        spanned.setSpan(object : ClickableSpan() {
-            override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
-            override fun updateDrawState(ds: TextPaint) {
-                super.updateDrawState(ds)
-                ds.isUnderlineText = false
-                ds.isFakeBoldText = true
+        if (start < 0 || end < start) return@forEach
+        val rawUrl = span.url?.trim().orEmpty()
+        val m = XYZ_LINK.find(rawUrl)
+        if (m != null) {
+            val (kind, id) = m.destructured
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
+                override fun updateDrawState(ds: TextPaint) {
+                    super.updateDrawState(ds)
+                    ds.isUnderlineText = false
+                    ds.isFakeBoldText = true
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else {
+            val safeUrl = normalizeSafeExternalUrl(rawUrl)
+            if (safeUrl != null) {
+                spanned.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                        launchExternalActivitySafely { widget.context.startActivity(intent) }
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-        }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
     ShownotesParser.timestamps(spanned.toString()).forEach { st ->
         spanned.setSpan(object : ClickableSpan() {
