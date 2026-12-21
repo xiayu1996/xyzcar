@@ -75,8 +75,9 @@ fun Episode.withLiveProgress(live: Map<String, Repository.EpisodeProgress>): Epi
         return if (progressSec == 0 && !finished) this
         else copy(progressSec = 0, finished = false)
     }
-    return if (p.progressSec == progressSec && (p.finished == finished || !p.finished)) this
-    else copy(progressSec = p.progressSec, finished = finished || p.finished)
+    val nextFinished = if (p.manualOverride) p.finished else (finished || p.finished)
+    return if (p.progressSec == progressSec && nextFinished == finished) this
+    else copy(progressSec = p.progressSec, finished = nextFinished)
 }
 
 /** 接口还返回手机号等，一律不解析、不保存 */

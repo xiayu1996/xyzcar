@@ -322,6 +322,24 @@ class PlaybackService : MediaLibraryService() {
             exo.pause()
         }
 
+        override fun pauseSilent(positionMs: Long?) {
+            if (!::exo.isInitialized) return
+            seekReportJob?.cancel()
+            tickJob?.cancel()
+            runSuppressed {
+                sessionDirty = false
+                reportedCurrentOnce = false
+                pendingUserSeek = false
+                exo.pause()
+                if (positionMs != null) {
+                    val pos = positionMs.coerceAtLeast(0L)
+                    exo.seekTo(pos)
+                    trackedPositionMs = pos
+                }
+                trackedSession = coordinator.activeSession
+            }
+        }
+
         override fun clearInternal() {
             if (!::exo.isInitialized) return
             seekReportJob?.cancel()

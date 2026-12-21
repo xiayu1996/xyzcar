@@ -130,7 +130,7 @@ class PlaybackErrorAndSwapTest {
         ): PendingProgress? = null
         override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean = true
         override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) = Unit
-        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) = Unit
+        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) = Unit
         override fun resetHistoryMark(account: String?) = Unit
         override fun invalidateProgressCaches() = Unit
     }
