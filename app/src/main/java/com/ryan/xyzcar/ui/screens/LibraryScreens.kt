@@ -356,10 +356,10 @@ private fun HistoryListeningEmptyBox(
 fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("history:list", { it.eid }) { key -> vm.repo.history(key) }
     val st = vm.holder("history:state") { HistoryState() }
-    val syncVersion by vm.player.syncVersion.collectAsState()
+    val historyRevision by vm.player.historyRevision.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     LaunchedEffect(Unit) { h.ensureLoaded() }
-    LaunchedEffect(syncVersion) { if (syncVersion > 0 && h.loadedOnce) h.refreshSilent() }
+    LaunchedEffect(historyRevision) { if (historyRevision > 0 && h.loadedOnce) h.refreshSilent() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
     ScreenHeader("收听历史", onBack) {
