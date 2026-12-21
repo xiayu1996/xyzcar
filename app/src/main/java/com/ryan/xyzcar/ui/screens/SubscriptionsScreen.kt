@@ -3,6 +3,10 @@ package com.ryan.xyzcar.ui.screens
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -15,15 +19,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,10 +49,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,12 +67,17 @@ import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.SubsFeedFilter
 import com.ryan.xyzcar.ui.SubsView
+import com.ryan.xyzcar.ui.components.AutoLoadGrid
+import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
+import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.PagedGridBody
 import com.ryan.xyzcar.ui.components.RoundIconButton
+import com.ryan.xyzcar.ui.components.Swap
+import com.ryan.xyzcar.ui.components.loadPhase
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.isCompactSubsBar
 import com.ryan.xyzcar.ui.theme.Dims
@@ -188,6 +202,74 @@ private fun SubsFilterOptionRow(
 }
 
 @Composable
+private fun ShowsSkeletonGrid(count: Int = 10) {
+    val t = rememberInfiniteTransition(label = "showsSkeleton")
+    val a by t.animateFloat(0.45f, 1f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "alpha")
+    val c = Xyz.fill
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(180.dp),
+        horizontalArrangement = Arrangement.spacedBy(28.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
+        userScrollEnabled = false,
+        modifier = Modifier.fillMaxSize().alpha(a),
+    ) {
+        items(count) {
+            Column(Modifier.padding(bottom = 20.dp).padding(4.dp)) {
+                Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(18.dp)).background(c))
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth(0.8f).height(22.dp).clip(RoundedCornerShape(6.dp)).background(c))
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth(0.5f).height(18.dp).clip(RoundedCornerShape(6.dp)).background(c))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SubscriptionsTodoEmptyBox(
+    loadedCount: Int,
+    end: Boolean,
+    onShowAll: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    ) {
+        Text(
+            if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
+            style = MaterialTheme.typography.titleMedium,
+            color = Xyz.sub,
+        )
+        Spacer(Modifier.height(Dims.gap))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BigButton("查看全部", onClick = onShowAll)
+            if (!end) {
+                BigButton("加载更多", secondary = true, onClick = onLoadMore)
+            }
+        }
+    }
+}
+
+internal fun shouldShowSubsTodoEmpty(
+    filter: SubsFeedFilter,
+    loadedOnce: Boolean,
+    totalItems: Int,
+    shownCount: Int,
+    loading: Boolean,
+    end: Boolean,
+    hasError: Boolean,
+): Boolean {
+    if (filter != SubsFeedFilter.Todo || !loadedOnce || totalItems == 0 || shownCount > 0 || loading || hasError) return false
+    val willAutoPage = !end && totalItems < 100
+    return !willAutoPage
+}
+
+@Composable
 fun SubscriptionsScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Subscriptions:state") { SubsState() }
     val inbox = vm.pagedHolder<Episode>("tab:Subscriptions:inbox", { it.eid }) { key ->
@@ -278,61 +360,80 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                             modifier = Modifier.padding(bottom = 8.dp),
                         )
                     }
-                    PagedGridBody(
-                        h = shows,
-                        empty = "还没有订阅节目",
-                        minCell = 180.dp,
-                        modifier = Modifier.weight(1f),
-                        onRetry = { st.forceShows = true; shows.refresh() },
-                    ) {
-                        items(shows.items, key = { it.pid }) { p ->
-                            Column(
-                                Modifier
-                                    .animateItem()
-                                    .padding(bottom = 20.dp)
-                                    .clip(RoundedCornerShape(Dims.radius))
-                                    .pressable { vm.push(Route.PodcastDetail(p.pid)) }
-                                    .padding(4.dp),
-                            ) {
-                                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                    Cover(p.coverUrl, maxWidth, title = p.title, color = p.color)
-                                    if (p.starred) {
-                                        Icon(
-                                            Icons.Filled.Star,
-                                            "星标",
-                                            tint = x.accent,
-                                            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
-                                        )
+                    Swap(
+                        loadPhase(!shows.loadedOnce && shows.loading, shows.error != null && shows.items.isEmpty(), shows.loadedOnce && shows.items.isEmpty()),
+                        Modifier.weight(1f),
+                    ) { phase ->
+                        when (phase) {
+                            0 -> ShowsSkeletonGrid()
+                            1 -> ErrorBox(shows.error.orEmpty()) { st.forceShows = true; shows.refresh() }
+                            2 -> EmptyBox("还没有订阅节目")
+                            else -> AutoLoadGrid(shows, shows.gridState, 180.dp) {
+                                items(shows.items, key = { it.pid }) { p ->
+                                    Column(
+                                        Modifier
+                                            .animateItem()
+                                            .padding(bottom = 20.dp)
+                                            .clip(RoundedCornerShape(Dims.radius))
+                                            .pressable { vm.push(Route.PodcastDetail(p.pid)) }
+                                            .padding(4.dp),
+                                    ) {
+                                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                            Cover(p.coverUrl, maxWidth, title = p.title, color = p.color)
+                                            if (p.starred) {
+                                                Icon(
+                                                    Icons.Filled.Star,
+                                                    "星标",
+                                                    tint = x.accent,
+                                                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                        Text(p.title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Fmt.date(p.latestEpisodePubDate).takeIf { it.isNotEmpty() }?.let {
+                                            Text("$it 更新", style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1)
+                                        }
                                     }
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Text(p.title, style = MaterialTheme.typography.titleSmall, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Fmt.date(p.latestEpisodePubDate).takeIf { it.isNotEmpty() }?.let {
-                                    Text("$it 更新", style = MaterialTheme.typography.bodySmall, color = x.sub, maxLines = 1)
                                 }
                             }
                         }
                     }
                 }
             } else {
-                PagedGridBody(
-                    h = inbox,
-                    empty = "暂无更新",
-                    minCell = 560.dp,
-                    onRetry = { st.forceInbox = true; inbox.refresh() },
-                ) {
-                    if (shownInbox.isEmpty() && inbox.end) {
-                        item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂无未听单集") }
-                    }
-                    items(shownInbox, key = { it.eid }) { ep ->
-                        EpisodeRow(
-                            ep,
-                            onOpen = { actions.open(ep) },
-                            onPlay = { actions.play(ep) },
-                            onEnqueue = { actions.enqueue(ep) },
-                            playing = playingEid == ep.eid,
-                            modifier = Modifier.animateItem(),
-                        )
+                val showTodoEmpty = shouldShowSubsTodoEmpty(
+                    filter = st.filter,
+                    loadedOnce = inbox.loadedOnce,
+                    totalItems = inbox.items.size,
+                    shownCount = shownInbox.size,
+                    loading = inbox.loading,
+                    end = inbox.end,
+                    hasError = inbox.error != null,
+                )
+                if (showTodoEmpty) {
+                    SubscriptionsTodoEmptyBox(
+                        loadedCount = inbox.items.size,
+                        end = inbox.end,
+                        onShowAll = { st.filter = SubsFeedFilter.All },
+                        onLoadMore = { inbox.loadMore() },
+                    )
+                } else {
+                    PagedGridBody(
+                        h = inbox,
+                        empty = "暂无更新",
+                        minCell = 560.dp,
+                        onRetry = { st.forceInbox = true; inbox.refresh() },
+                    ) {
+                        items(shownInbox, key = { it.eid }) { ep ->
+                            EpisodeRow(
+                                ep,
+                                onOpen = { actions.open(ep) },
+                                onPlay = { actions.play(ep) },
+                                onEnqueue = { actions.enqueue(ep) },
+                                playing = playingEid == ep.eid,
+                                modifier = Modifier.animateItem(),
+                            )
+                        }
                     }
                 }
             }

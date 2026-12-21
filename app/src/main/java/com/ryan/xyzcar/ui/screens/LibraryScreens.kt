@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -81,9 +82,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private enum class SearchTab(val label: String) { All("综合"), Podcasts("节目"), Episodes("单集") }
+internal enum class SearchTab(val label: String) { All("综合"), Podcasts("节目"), Episodes("单集") }
 
-private class SearchState {
+internal class SearchState {
     var query by mutableStateOf("")
     var submitted by mutableStateOf("")
     var result by mutableStateOf<SearchResult?>(null)
@@ -111,6 +112,10 @@ private class SearchState {
                 recentVersion++
             }
         }
+    }
+
+    fun onQueryChange(value: String) {
+        if (value.isEmpty()) clear() else query = value
     }
 
     fun clear() { job?.cancel(); query = ""; submitted = ""; result = null; error = null; loading = false }
@@ -155,7 +160,7 @@ fun SearchScreen(vm: AppViewModel) {
     fun go(k: String) { focus.clearFocus(); st.search(vm, scope, k) }
 
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        SearchField(st.query, { st.query = it }, { go(st.query) }, { st.clear() }, Modifier.weight(1f))
+        SearchField(st.query, { st.onQueryChange(it) }, { go(st.query) }, { st.clear() }, Modifier.weight(1f))
         Spacer(Modifier.width(Dims.gap))
         BigButton("搜索", enabled = st.query.isNotBlank()) { go(st.query) }
     }
@@ -219,6 +224,7 @@ private fun LazyListScope.searchEpisodeSection(
     actions: EpisodeActions,
     onMore: () -> Unit,
 ) {
+    if (episodes.isEmpty()) return
     item { SectionTitle("单集", "更多") { onMore() } }
     items(episodes, key = { "e-${it.eid}" }) { ep ->
         EpisodeRow(
@@ -246,14 +252,16 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                 SearchTab.All -> {
                     if (result.podcasts.isEmpty() && result.episodes.isEmpty()) { EmptyBox("没有找到「${st.submitted}」相关内容"); return@AnimatedContent }
                     BoxWithConstraints(Modifier.fillMaxSize()) {
-                        if (maxWidth >= Dims.wide && result.podcasts.isNotEmpty()) {
+                        if (maxWidth >= Dims.wide && result.podcasts.isNotEmpty() && result.episodes.isNotEmpty()) {
                             val gap = if (maxWidth < 1120.dp) 20.dp else 32.dp
                             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
                                 LazyColumn(Modifier.weight(0.38f)) {
                                     searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
                                 LazyColumn(Modifier.weight(0.62f), contentPadding = PaddingValues(bottom = 24.dp)) {
-                                    searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                    if (result.episodes.isNotEmpty()) {
+                                        searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                    }
                                 }
                             }
                         } else {
@@ -261,7 +269,9 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 if (result.podcasts.isNotEmpty()) {
                                     searchPodcastSection(result.podcasts, words, { st.tab = SearchTab.Podcasts }) { vm.push(Route.PodcastDetail(it)) }
                                 }
-                                searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                if (result.episodes.isNotEmpty()) {
+                                    searchEpisodeSection(result.episodes, playingEid, words, actions) { st.tab = SearchTab.Episodes }
+                                }
                             }
                         }
                     }
@@ -292,10 +302,58 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
     }
 }
 
+internal class HistoryState {
+    var listeningOnly by mutableStateOf(false)
+}
+
+internal fun shouldShowHistoryListeningEmpty(
+    listeningOnly: Boolean,
+    loadedOnce: Boolean,
+    totalItems: Int,
+    shownCount: Int,
+    loading: Boolean,
+    end: Boolean,
+    hasError: Boolean,
+): Boolean {
+    if (!listeningOnly || !loadedOnce || totalItems == 0 || shownCount > 0 || loading || hasError) return false
+    val willAutoPage = !end && totalItems < 80
+    return !willAutoPage
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HistoryListeningEmptyBox(
+    loadedCount: Int,
+    end: Boolean,
+    onShowAll: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    ) {
+        Text(
+            if (end) "暂无正在听的单集" else "已加载的 $loadedCount 条记录中暂无正在听的单集",
+            style = MaterialTheme.typography.titleMedium,
+            color = Xyz.sub,
+        )
+        Spacer(Modifier.height(Dims.gap))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BigButton("查看全部", onClick = onShowAll)
+            if (!end) {
+                BigButton("加载更多", secondary = true, onClick = onLoadMore)
+            }
+        }
+    }
+}
+
 @Composable
 fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("history:list", { it.eid }) { key -> vm.repo.history(key) }
-    var listeningOnly by remember { mutableStateOf(false) }
+    val st = vm.holder("history:state") { HistoryState() }
     val syncVersion by vm.player.syncVersion.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     LaunchedEffect(Unit) { h.ensureLoaded() }
@@ -306,19 +364,36 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-        Chip("全部", selected = !listeningOnly) { listeningOnly = false }
-        Chip("正在听", selected = listeningOnly) { listeningOnly = true }
+        Chip("全部", selected = !st.listeningOnly) { st.listeningOnly = false }
+        Chip("正在听", selected = st.listeningOnly) { st.listeningOnly = true }
     }
     val itemsWithLive = h.items.map { it.withLiveProgress(liveProgress) }
-    val shown = if (listeningOnly) itemsWithLive.filter { it.progressSec > 0 && it.isTodo() } else itemsWithLive
-    LaunchedEffect(listeningOnly, shown.size, h.loading, h.end) {
-        if (listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < 80) h.loadMore()
+    val shown = if (st.listeningOnly) itemsWithLive.filter { it.progressSec > 0 && it.isTodo() } else itemsWithLive
+    LaunchedEffect(st.listeningOnly, shown.size, h.loading, h.end) {
+        if (st.listeningOnly && h.loadedOnce && shown.size < 6 && !h.end && !h.loading && h.error == null && h.items.size < 80) h.loadMore()
     }
-    PagedBody(h, "还没有收听记录") {
-        if (listeningOnly && shown.isEmpty() && h.end) item { EmptyBox("暂无正在听的单集") }
-        items(shown, key = { it.eid }) { ep ->
-            EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+    val showListeningEmpty = shouldShowHistoryListeningEmpty(
+        listeningOnly = st.listeningOnly,
+        loadedOnce = h.loadedOnce,
+        totalItems = h.items.size,
+        shownCount = shown.size,
+        loading = h.loading,
+        end = h.end,
+        hasError = h.error != null,
+    )
+    if (showListeningEmpty) {
+        HistoryListeningEmptyBox(
+            loadedCount = h.items.size,
+            end = h.end,
+            onShowAll = { st.listeningOnly = false },
+            onLoadMore = { h.loadMore() },
+        )
+    } else {
+        PagedBody(h, "还没有收听记录") {
+            items(shown, key = { it.eid }) { ep ->
+                EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
+                    playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+            }
         }
     }
 }
