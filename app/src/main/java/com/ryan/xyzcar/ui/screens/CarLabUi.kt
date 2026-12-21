@@ -62,6 +62,7 @@ import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.LanShare
 import com.ryan.xyzcar.data.PublicFiles
+import com.ryan.xyzcar.ui.ErrorMapper
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
@@ -145,7 +146,7 @@ internal suspend fun executeMusicRoleChange(
             isSelf = prevState.isSelf,
             currentPkg = prevState.currentPkg,
             currentLabel = prevState.currentLabel,
-            message = "操作失败，请稍后重试",
+            message = ErrorMapper.map(it).message,
             logReason = "exception:${it.javaClass.simpleName}",
         )
     }.also { res ->
@@ -305,14 +306,20 @@ internal fun ExportBar() {
     val ctx = LocalContext.current
     var share by remember { mutableStateOf<LanShare.Session?>(null) }
     var status by remember { mutableStateOf("") }
+    var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) { onDispose { LanShare.stop() } }
     fun task(working: String, block: suspend () -> String) = scope.launch {
         if (busy) return@launch
         busy = true
+        statusIsError = false
         status = working
-        status = runCatching { block() }.getOrElse { "出错：${it.javaClass.simpleName}" }
+        status = runCatching { block() }.getOrElse {
+            ErrorMapper.logDiagnostic("lab", "export_failed", it)
+            statusIsError = true
+            ErrorMapper.map(it).message
+        }
         busy = false
     }
     suspend fun report(): String = withContext(Dispatchers.IO) {
@@ -335,7 +342,7 @@ internal fun ExportBar() {
             }
         }, modifier = Modifier.heightIn(min = Dims.touch)) { Text("手机扫码下载", style = MaterialTheme.typography.titleSmall) }
     }
-    ResultBox(status)
+    ResultBox(status, isError = statusIsError)
     share?.let { s -> LanShareDialog(s) { LanShare.stop(); share = null } }
 }
 

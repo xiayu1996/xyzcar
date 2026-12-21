@@ -1,8 +1,6 @@
 package com.ryan.xyzcar.ui.screens
 
 import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.net.Uri
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -14,8 +12,9 @@ import android.view.View
 import android.widget.TextView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -26,6 +25,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,23 +34,33 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -77,10 +87,15 @@ import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
 import com.ryan.xyzcar.ui.components.LocalCoverOverride
 import com.ryan.xyzcar.ui.components.pressable
+import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
+import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+internal val SHOWNOTES_IMAGE_HEIGHT = 240.dp
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ShownotesView(
     ep: Episode,
@@ -101,15 +116,59 @@ internal fun ShownotesView(
     val heading = if (darkGlass) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge
     val titleColor = if (darkGlass) Color.White.copy(alpha = 0.90f) else Color.Unspecified
     val weight = if (darkGlass) FontWeight.Bold else null
+    var qrLinkUrl by remember { mutableStateOf<String?>(null) }
+    val chaptersRequester = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
     val seekEnabled = !ep.paid
+
     if (blocks.isNotEmpty() || chapters.isEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(if (darkGlass) 12.dp else 10.dp)) {
-            Text("节目简介", color = titleColor, style = heading, fontWeight = weight)
-            RichShownotesContent(ep.eid, blocks, darkGlass, accent, seekEnabled, onSeek, onOpenPodcast, onOpenEpisode)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("节目简介", color = titleColor, style = heading, fontWeight = weight, modifier = Modifier.weight(1f))
+                if (chapters.isNotEmpty()) {
+                    val chipBg = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.accentFill
+                    val chipFg = if (darkGlass) Color.White.copy(alpha = 0.90f) else Xyz.accentText
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .heightIn(min = Dims.touch)
+                            .clip(RoundedCornerShape(50))
+                            .background(chipBg)
+                            .pressable(pressedScale = 0.95f) {
+                                scope.launch { chaptersRequester.bringIntoView() }
+                            }
+                            .padding(horizontal = 18.dp),
+                    ) {
+                        Text(
+                            "跳转章节 (${chapters.size})",
+                            color = chipFg,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = chipFg, modifier = Modifier.size(22.dp))
+                    }
+                }
+            }
+            RichShownotesContent(
+                eid = ep.eid,
+                blocks = blocks,
+                darkGlass = darkGlass,
+                linkColor = accent,
+                seekEnabled = seekEnabled,
+                onSeek = onSeek,
+                onOpenPodcast = onOpenPodcast,
+                onOpenEpisode = onOpenEpisode,
+                onOpenExternalLink = { qrLinkUrl = it },
+            )
         }
     }
     if (chapters.isNotEmpty()) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.bringIntoViewRequester(chaptersRequester),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("章节", color = titleColor, style = heading, fontWeight = weight, modifier = Modifier.weight(1f))
                 Text(
@@ -120,6 +179,10 @@ internal fun ShownotesView(
             ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, seekEnabled, onSeek)
         }
     }
+    PhoneQrLinkDialog(
+        url = qrLinkUrl,
+        onClose = { qrLinkUrl = null },
+    )
 }
 
 @Composable
@@ -132,10 +195,12 @@ private fun RichShownotesContent(
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
+    onOpenExternalLink: (String) -> Unit,
 ) {
     val latestOnSeek by rememberUpdatedState(onSeek)
     val latestOnOpenPodcast by rememberUpdatedState(onOpenPodcast)
     val latestOnOpenEpisode by rememberUpdatedState(onOpenEpisode)
+    val latestOnOpenExternalLink by rememberUpdatedState(onOpenExternalLink)
     val textColor = if (darkGlass) Color.White.copy(alpha = 0.84f) else MaterialTheme.colorScheme.onSurface
     val imagePlaceholder = if (darkGlass) Color.White.copy(alpha = 0.08f) else Xyz.fill
     val imageBorder = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.border
@@ -160,6 +225,7 @@ private fun RichShownotesContent(
                             onSeek = { latestOnSeek(it) },
                             onOpenPodcast = { latestOnOpenPodcast(it) },
                             onOpenEpisode = { latestOnOpenEpisode(it) },
+                            onOpenExternalLink = { latestOnOpenExternalLink(it) },
                         )
                     }
                     AndroidView(
@@ -191,20 +257,23 @@ private fun RichShownotesContent(
 
 @Composable
 private fun ShownotesImage(url: String, placeholderBg: Color, borderColor: Color) {
+    val shape = RoundedCornerShape(14.dp)
     val override = LocalCoverOverride.current?.invoke(url)
     if (override != null) {
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .height(SHOWNOTES_IMAGE_HEIGHT)
+                .clip(shape)
                 .background(placeholderBg)
-                .border(1.dp, borderColor, RoundedCornerShape(14.dp)),
+                .border(1.dp, borderColor, shape),
         ) {
             Image(
                 override,
                 contentDescription = null,
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
             )
         }
         return
@@ -218,24 +287,29 @@ private fun ShownotesImage(url: String, placeholderBg: Color, borderColor: Color
             .build()
     }
     val painter = rememberAsyncImagePainter(model = request)
-    val loaded = painter.state is AsyncImagePainter.State.Success
-    // 图片加载失败或尚未完成时不占大块灰底占位框，加载成功后平滑展开
+    val state = painter.state
+    val failed = state is AsyncImagePainter.State.Error
+    val loaded = state is AsyncImagePainter.State.Success
+    val imgAlpha by animateFloatAsState(if (loaded) 1f else 0f, tween(220), label = "shownotesImgAlpha")
+    // 加载中预留固定高度容器，解码完成仅淡入不改变高度，避免把下方章节列表顶走；仅解码失败时收起
     AnimatedVisibility(
-        visible = loaded,
-        enter = fadeIn(tween(240)) + expandVertically(tween(240)),
+        visible = !failed,
+        exit = fadeOut(tween(180)) + shrinkVertically(tween(200)),
     ) {
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .height(SHOWNOTES_IMAGE_HEIGHT)
+                .clip(shape)
                 .background(placeholderBg)
-                .border(1.dp, borderColor, RoundedCornerShape(14.dp)),
+                .border(1.dp, borderColor, shape),
         ) {
             Image(
                 painter = painter,
                 contentDescription = null,
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().alpha(imgAlpha),
             )
         }
     }
@@ -272,45 +346,71 @@ internal fun launchExternalActivitySafely(launch: () -> Unit): Boolean = try {
     false
 }
 
+internal sealed interface ShownotesLinkTarget {
+    data class Podcast(val pid: String) : ShownotesLinkTarget
+    data class Episode(val eid: String) : ShownotesLinkTarget
+    data class ExternalQr(val url: String) : ShownotesLinkTarget
+}
+
+internal fun classifyShownotesLink(rawUrl: String?): ShownotesLinkTarget? {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val m = XYZ_LINK.find(trimmed)
+    if (m != null) {
+        val (kind, id) = m.destructured
+        return if (kind == "podcast") ShownotesLinkTarget.Podcast(id) else ShownotesLinkTarget.Episode(id)
+    }
+    return normalizeSafeExternalUrl(trimmed)?.let(ShownotesLinkTarget::ExternalQr)
+}
+
 private fun buildSpannedBlock(
     html: String,
     seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
+    onOpenExternalLink: (String) -> Unit,
 ): CharSequence {
     val spanned = SpannableStringBuilder(HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT))
     while (spanned.isNotEmpty() && spanned.first().isWhitespace()) spanned.delete(0, 1)
     while (spanned.isNotEmpty() && spanned.last().isWhitespace()) spanned.delete(spanned.length - 1, spanned.length)
-    // 小宇宙节目 / 单集链接在应用内打开；外部链接仅放行 http(s) 且限制可浏览目标，其余协议移除点击行为
+    // 小宇宙节目 / 单集链接在应用内打开；外部 http(s) 链接改为车机内手机扫码接力弹窗，绝不拉起外部浏览器
     spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
         val start = spanned.getSpanStart(span)
         val end = spanned.getSpanEnd(span)
         spanned.removeSpan(span)
         if (start < 0 || end < start) return@forEach
-        val rawUrl = span.url?.trim().orEmpty()
-        val m = XYZ_LINK.find(rawUrl)
-        if (m != null) {
-            val (kind, id) = m.destructured
-            spanned.setSpan(object : ClickableSpan() {
-                override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
-                override fun updateDrawState(ds: TextPaint) {
-                    super.updateDrawState(ds)
-                    ds.isUnderlineText = false
-                    ds.isFakeBoldText = true
-                }
-            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        } else {
-            val safeUrl = normalizeSafeExternalUrl(rawUrl)
-            if (safeUrl != null) {
+        when (val target = classifyShownotesLink(span.url)) {
+            is ShownotesLinkTarget.Podcast -> {
                 spanned.setSpan(object : ClickableSpan() {
-                    override fun onClick(widget: View) {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))
-                            .addCategory(Intent.CATEGORY_BROWSABLE)
-                        launchExternalActivitySafely { widget.context.startActivity(intent) }
+                    override fun onClick(widget: View) = onOpenPodcast(target.pid)
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.isUnderlineText = false
+                        ds.isFakeBoldText = true
                     }
                 }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+            is ShownotesLinkTarget.Episode -> {
+                spanned.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) = onOpenEpisode(target.eid)
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.isUnderlineText = false
+                        ds.isFakeBoldText = true
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is ShownotesLinkTarget.ExternalQr -> {
+                spanned.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) = onOpenExternalLink(target.url)
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.isUnderlineText = true
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            null -> Unit
         }
     }
     if (seekEnabled) {

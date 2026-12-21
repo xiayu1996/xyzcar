@@ -12,6 +12,7 @@ import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.LoadHolder
 import com.ryan.xyzcar.ui.PagedHolder
+import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.components.retryPagedFooter
 import com.ryan.xyzcar.ui.screens.CategoryDetailState
 import com.ryan.xyzcar.ui.screens.DiscoverState
@@ -302,7 +303,7 @@ class DiscoverRefreshAndStateTest {
             onAuthExpired = { authExpiredCount++ },
         )
         assertEquals(1, authExpiredCount)
-        assertEquals(authErr.message.orEmpty(), rec.batchError)
+        assertEquals(errorText(authErr), rec.batchError)
         assertTrue(rec.lastBatchPrepend)
         assertFalse(rec.refreshing)
         assertFalse(rec.loadingMore)

@@ -49,9 +49,18 @@ import java.util.zip.GZIPInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-class ApiException(val status: Int, message: String, val retryable: Boolean = false) : IOException(message)
+class ApiException(
+    val status: Int,
+    message: String,
+    val retryable: Boolean = false,
+    val diagnostic: String = "",
+) : IOException(message)
 
-class ResponseFormatException(message: String) : IOException(message)
+class ResponseFormatException(
+    message: String,
+    val diagnostic: String = "",
+    val oversized: Boolean = false,
+) : IOException(message)
 
 class AuthExpiredException : IOException("登录已过期，请重新登录")
 
@@ -227,7 +236,7 @@ class XyzApi(
             val second = client.awaitExecuteAndRead(secondReq)
             if (second.code == 401) {
                 // 刚刷新成功还被拒：登录态本身是好的（刷新接口认它），是这个接口不认，不能因此退出登录
-                throw ApiException(401, "这个功能暂时用不了（服务端拒绝，HTTP 401）")
+                throw ApiException(401, "当前内容暂无法访问", diagnostic = "endpoint_rejected_401")
             }
             return@withContext parse(second).also { if (tokens.accountId != account) throw AccountSwitchedException() }
         }
@@ -239,10 +248,16 @@ class XyzApi(
         val text = resp.body
         if (!resp.successful) {
             val retryable = resp.code == 408 || resp.code >= 500
-            throw ApiException(resp.code, "请求失败（HTTP ${resp.code}）", retryable = retryable)
+            val message = when {
+                resp.code == 408 -> "请求超时，请稍后重试"
+                resp.code == 429 -> "操作过于频繁，请稍后再试"
+                resp.code >= 500 -> "服务暂时不可用，请稍后重试"
+                else -> "加载失败，请稍后重试"
+            }
+            throw ApiException(resp.code, message, retryable = retryable, diagnostic = "http_${resp.code}")
         }
         if (text.isBlank()) return JsonObject(emptyMap())
-        val el = runCatching { json.parseToJsonElement(text) }.getOrElse { throw ResponseFormatException("返回内容无法解析") }
+        val el = runCatching { json.parseToJsonElement(text) }.getOrElse { throw ResponseFormatException("返回内容无法解析", diagnostic = "json_parse_failed") }
         return el as? JsonObject ?: JsonObject(mapOf("data" to el))
     }
 
@@ -390,7 +405,7 @@ class XyzApi(
                 val account = tokens.accountId
                 val last = lastRefreshAttempt[account] ?: 0L
                 if (last != 0L && clock() - last < MIN_REFRESH_INTERVAL_MS * 1_000_000) {
-                    throw ApiException(429, "刚刷新过登录态，请稍后再试")
+                    throw ApiException(429, "刚刷新过登录态，请稍后再试", diagnostic = "refresh_cooldown")
                 }
                 lastRefreshAttempt[account] = clock()
                 val refresh = tokens.refreshToken ?: throw AuthExpiredException()
@@ -404,10 +419,17 @@ class XyzApi(
                 val resp = refreshHttp.awaitExecuteAndRead(req)
                 val text = resp.body
                 if (resp.code == 401) { tokens.expire(account); throw AuthExpiredException() }
-                if (!resp.successful) throw ApiException(resp.code, "刷新登录态失败（HTTP ${resp.code}），稍后会自动重试", retryable = resp.code == 408 || resp.code >= 500)
+                if (!resp.successful) {
+                    throw ApiException(
+                        resp.code,
+                        "刷新登录态失败，请稍后重试",
+                        retryable = resp.code == 408 || resp.code >= 500,
+                        diagnostic = "refresh_http_${resp.code}",
+                    )
+                }
                 val o = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
                 val (access, newRefresh) = tokensFrom(resp.headers, o)
-                if (access.isEmpty()) throw ResponseFormatException("刷新登录态失败：响应里没有新的 token")
+                if (access.isEmpty()) throw ResponseFormatException("返回内容格式异常", diagnostic = "refresh_missing_token")
                 if (tokens.accountId == account) {
                     tokens.save(access, newRefresh.ifEmpty { refresh })
                 }
@@ -446,7 +468,7 @@ class XyzApi(
     }
 
     suspend fun podcast(pid: String): Podcast =
-        parsePodcast(exec(Call("GET", "/v1/podcast/get", query = mapOf("pid" to pid))).obj("data") ?: throw ApiException(0, "节目不存在"))
+        parsePodcast(exec(Call("GET", "/v1/podcast/get", query = mapOf("pid" to pid))).obj("data") ?: throw ApiException(0, "节目不存在", diagnostic = "podcast_not_found"))
 
     suspend fun episodes(pid: String, loadMoreKey: JsonElement? = null, order: String = "desc"): Page<Episode> {
         val body = buildJsonObject {
@@ -458,8 +480,8 @@ class XyzApi(
     }
 
     suspend fun episode(eid: String, fast: Boolean = false): Episode {
-        val ep = parseEpisode(exec(Call("GET", "/v1/episode/get", query = mapOf("eid" to eid)), fast = fast).obj("data") ?: throw ApiException(0, "单集不存在"))
-        if (ep.eid != eid) throw ResponseFormatException("单集详情 eid 与请求不一致")
+        val ep = parseEpisode(exec(Call("GET", "/v1/episode/get", query = mapOf("eid" to eid)), fast = fast).obj("data") ?: throw ApiException(0, "单集不存在", diagnostic = "episode_not_found"))
+        if (ep.eid != eid) throw ResponseFormatException("单集详情 eid 与请求不一致", diagnostic = "episode_eid_mismatch")
         return ep
     }
 
@@ -639,11 +661,22 @@ class XyzApi(
                 .header("Accept-Encoding", "identity")
                 .build()
             mediaHttp.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) throw ApiException(r.code, "文字稿下载失败（HTTP ${r.code}）")
+                if (!r.isSuccessful) {
+                    throw ApiException(
+                        r.code,
+                        "文字稿加载失败",
+                        retryable = r.code == 408 || r.code >= 500,
+                        diagnostic = "transcript_http_${r.code}",
+                    )
+                }
                 val respBody = r.body ?: return@use emptyList()
                 val contentLength = respBody.contentLength()
                 if (contentLength > XyzParser.MAX_TRANSCRIPT_BYTES) {
-                    throw ResponseFormatException("文字稿体积超过上限（${XyzParser.MAX_TRANSCRIPT_BYTES} 字节）")
+                    throw ResponseFormatException(
+                        "文字稿体积超过上限（${XyzParser.MAX_TRANSCRIPT_BYTES} 字节）",
+                        diagnostic = "transcript_oversized",
+                        oversized = true,
+                    )
                 }
                 val bytes = respBody.byteStream().use { XyzParser.gunzipIfNeeded(it) }
                 XyzParser.parseTranscript(bytes.decodeToString())

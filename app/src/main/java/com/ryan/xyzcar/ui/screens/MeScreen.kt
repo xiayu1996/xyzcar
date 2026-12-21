@@ -78,7 +78,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -157,6 +156,35 @@ private fun AccountColumn(vm: AppViewModel) {
             }
         }
     }
+    val profileError = profile.uiError
+    AnimatedVisibility(
+        visible = profileError != null,
+        enter = expandVertically(tween(240)) + fadeIn(tween(220)),
+        exit = shrinkVertically(tween(200)) + fadeOut(tween(160)),
+    ) {
+        if (profileError != null) {
+            val errColor = MaterialTheme.colorScheme.error
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 14.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(errColor.copy(alpha = if (x.dark) 0.16f else 0.08f))
+                    .border(1.dp, errColor.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(profileError.title, style = MaterialTheme.typography.titleSmall, color = errColor, fontWeight = FontWeight.SemiBold)
+                    if (profileError.hint.isNotBlank()) {
+                        Text(profileError.hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
+                    }
+                }
+                com.ryan.xyzcar.ui.components.BigButton("重试", tinted = true) { profile.load(force = true) }
+            }
+        }
+    }
     AccountSwitcher(vm)
     MeGroupTitle("我的收听")
     MenuRow(Icons.Filled.History, "收听历史") { vm.push(Route.History) }
@@ -174,11 +202,17 @@ private fun AccountColumn(vm: AppViewModel) {
     Spacer(Modifier.height(16.dp))
     Hairline()
     Spacer(Modifier.height(8.dp))
-    val uri = LocalUriHandler.current
+    var qrLinkUrl by remember { mutableStateOf<String?>(null) }
     InfoRow("版本", BuildConfigInfo.VERSION)
-    InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { runCatching { uri.openUri(REPO_URL) } }
+    InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { qrLinkUrl = REPO_URL }
     InfoRow("许可协议", LICENSE_NAME)
     Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp))
+    PhoneQrLinkDialog(
+        url = qrLinkUrl,
+        title = "手机扫码查看源码",
+        subtitle = "车机端不直接打开外部网页，请使用手机扫描二维码访问项目仓库。",
+        onClose = { qrLinkUrl = null },
+    )
 }
 
 @Composable
