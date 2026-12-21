@@ -580,7 +580,28 @@ class PlaybackCoordinator(
 
     fun dismissNotice(id: Long? = null) {
         val cur = _notice.value ?: return
-        if (id == null || cur.id == id) _notice.value = null
+        if (id != null && cur.id != id) return
+        _notice.value = null
+        // 仅冲突类提示（含纠偏动作）在关闭/超时后视为用户选择保留车机当前进度；普通信息提示不改变写权限
+        if (cur.action == null) return
+        if (accountSwitching || cur.accountEpoch != accountEpoch) return
+        val s = activeSession ?: return
+        if (s.accountEpoch != accountEpoch || s.sessionId != cur.sessionId || s.authority != WriteAuthority.Unverified) return
+        userMutationSeq++
+        val updated = s.copy(
+            authority = WriteAuthority.UserOverride,
+            remoteConfirmedEmpty = false,
+            writeEpoch = ++nextWriteEpoch,
+        )
+        activeSession = updated
+        retryLoopJob?.cancel()
+        retryLoopJob = null
+        val posMs = (engine?.currentPositionMs ?: store.lastPlayed?.takeIf { it.episode.eid == s.eid }?.positionMs ?: 0L).coerceAtLeast(0L)
+        saveVerifiedLocal(updated, posMs, engine?.currentSpeed ?: store.speed)
+        if (engine?.isPlaying == true) {
+            markVerifiedPlayed(updated, store.activeAccountId)
+        }
+        DebugLog.kv("sync", "user_override_dismiss", "eid" to s.eid.take(8), "sec" to (posMs / 1000))
     }
 
     fun postMessage(text: String) {
@@ -624,6 +645,8 @@ class PlaybackCoordinator(
                         }
                         e.flushBeforeSwitch(full.eid)
                         val s = bindVerifiedSession(full, PlayOrigin.Resume, action.playedAtMs, (action.positionMs / 1000).toInt())
+                        retryLoopJob?.cancel()
+                        retryLoopJob = null
                         saveVerifiedLocal(s, action.positionMs, e.currentSpeed)
                         e.playEpisode(full, action.positionMs)
                     } finally {
@@ -642,6 +665,8 @@ class PlaybackCoordinator(
                     writeEpoch = ++nextWriteEpoch,
                 )
                 activeSession = updated
+                retryLoopJob?.cancel()
+                retryLoopJob = null
                 e.seekSilent(action.positionMs)
                 saveVerifiedLocal(updated, action.positionMs, e.currentSpeed)
                 if (e.isPlaying) {
@@ -1585,7 +1610,7 @@ class PlaybackCoordinator(
                             message = "其他端进度在 ${Fmt.clock(action.positionMs)}",
                             actionLabel = "跳转",
                             action = SyncNotice.Action.SeekEarlier(curSession.eid, action.positionMs, action.playedAtMs, action.serverSec),
-                            durationMs = 6_000L,
+                            durationMs = CONFLICT_NOTICE_DURATION_MS,
                         )
                         DebugLog.kv("sync", "reconcile_suggest_earlier", "eid" to curSession.eid.take(8), "sec" to (action.positionMs / 1000))
                     }
@@ -1603,7 +1628,7 @@ class PlaybackCoordinator(
                             message = "手机上次听到《$title》$posText",
                             actionLabel = "切换",
                             action = SyncNotice.Action.SwitchEpisode(action.episode, action.positionMs, action.playedAtMs),
-                            durationMs = 6_500L,
+                            durationMs = CONFLICT_NOTICE_DURATION_MS,
                         )
                         DebugLog.kv("sync", "reconcile_suggest_switch", "to" to action.episode.eid.take(8))
                     }
@@ -1708,6 +1733,7 @@ class PlaybackCoordinator(
         const val SYNC_FRESH_MS = 5 * 60 * 1_000L
         const val SKELETON_SHOW_DELAY_MS = 180L
         const val SKELETON_MAX_MS = 1_500L
+        const val CONFLICT_NOTICE_DURATION_MS = 9_000L
         private val DEFAULT_RETRY_LOOP_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L, 30_000L, 30_000L)
     }
 }

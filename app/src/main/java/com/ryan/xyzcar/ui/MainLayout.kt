@@ -224,14 +224,22 @@ fun MainLayout(vm: AppViewModel) {
                 )
             }
         }
-        // 顶层同步提示条：底栏与全屏播放页共用，不被遮挡；退场保留末帧确保退出动画完整
+        // 顶层同步提示条：全屏播放页置顶让开底部操作栏与左上角收起键，折叠态贴底栏上方；退场保留末帧确保退出动画完整
+        val noticeModifier = if (vm.playerExpanded) {
+            Modifier
+                .align(Alignment.TopCenter)
+                .padding(start = if (narrow) 96.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp)
+        } else {
+            Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 24.dp, end = 24.dp, bottom = if (narrow) 172.dp else 112.dp)
+        }
+        val noticeSlideSign = if (vm.playerExpanded) -1 else 1
         AnimatedVisibility(
             visible = notice != null,
-            enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
-            exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = if (vm.playerExpanded) 28.dp else if (narrow) 172.dp else 112.dp),
+            enter = slideInVertically(tween(260, easing = PlayerEase)) { noticeSlideSign * (it / 2) } + fadeIn(tween(220)),
+            exit = slideOutVertically(tween(200, easing = PlayerEase)) { noticeSlideSign * (it / 2) } + fadeOut(tween(160)),
+            modifier = noticeModifier,
         ) {
             shownNotice?.let { cur ->
                 SyncNoticePill(
@@ -244,8 +252,9 @@ fun MainLayout(vm: AppViewModel) {
     }
 }
 
+/** 按钮在左（驾驶位一侧，遵循 AutoNextBanner 规范），触控高度 ≥ 72dp，深浅主题均采用 onPrimary 保证对比度 */
 @Composable
-private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
+internal fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
     val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -255,8 +264,26 @@ private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: 
             .clip(RoundedCornerShape(50))
             .background(x.text.copy(alpha = 0.94f))
             .pressable(pressedScale = 0.985f) { onDismiss() }
-            .padding(start = 24.dp, end = if (notice.actionLabel != null) 8.dp else 24.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = if (notice.actionLabel != null) 8.dp else 24.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
     ) {
+        notice.actionLabel?.let { label ->
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 88.dp, minHeight = Dims.touch)
+                    .clip(RoundedCornerShape(50))
+                    .background(x.accent)
+                    .pressable(pressedScale = 0.94f) { onAction() }
+                    .padding(horizontal = 22.dp),
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
         Text(
             notice.message,
             style = MaterialTheme.typography.bodyLarge,
@@ -265,19 +292,6 @@ private fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: 
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
         )
-        notice.actionLabel?.let { label ->
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 84.dp, minHeight = 64.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(x.accent)
-                    .pressable(pressedScale = 0.94f) { onAction() }
-                    .padding(horizontal = 22.dp),
-            ) {
-                Text(label, style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.Bold)
-            }
-        }
     }
 }
 

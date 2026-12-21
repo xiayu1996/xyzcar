@@ -1457,4 +1457,174 @@ class PlaybackCoordinatorTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun dismissingConflictNoticesPromotesToUserOverrideSavesLocalAndAllowsWrites() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            val t3 = PlaybackSync.parseIsoMs("2026-12-17T10:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 1800_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 1800, verified = true)
+
+            // 1. SuggestSeekEarlier：车机在 1800s 未验证起播，手机回拖到 600s -> 弹出冲突提示（8~10s）
+            val snapGate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> snapGate.await() }
+            store.episodeProgImpl = { _, _ -> throw IOException("offline") }
+
+            val coord = newCoord(store, scope)
+            coord.onForeground()
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            engine.currentPositionMs = 1800_000L
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            assertFalse(coord.canWrite(coord.activeSession, "accA"))
+
+            snapGate.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 600, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (600 to "2026-12-17T09:00:00.000Z")),
+                ),
+            )
+            val seekNotice = coord.notice.value
+            assertNotNull(seekNotice)
+            assertTrue(seekNotice!!.action is com.ryan.xyzcar.player.SyncNotice.Action.SeekEarlier)
+            assertTrue(seekNotice.durationMs in 8_000L..10_000L)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            val prevEpoch = coord.activeSession!!.writeEpoch
+
+            // 关闭提示（等同点击提示条或 MainLayout 计时器到期调 dismissNotice(cur.id)）-> 升级 UserOverride + 新 writeEpoch + 立即落盘
+            coord.dismissNotice(seekNotice.id)
+            assertNull(coord.notice.value)
+            val upgraded = coord.activeSession!!
+            assertEquals(WriteAuthority.UserOverride, upgraded.authority)
+            assertTrue(upgraded.writeEpoch > prevEpoch)
+            assertTrue(coord.canWrite(upgraded, "accA"))
+            assertEquals(1800_000L, store.lastPlayed?.positionMs)
+            assertTrue(store.lastPlayed!!.verified)
+            coord.submitVerifiedProgress(upgraded, 1820, "accA")
+            assertEquals(listOf(1820), store.uploadedItems.map { it.progressSec })
+
+            // 2. SuggestSwitchEpisode：续播 A 时手机切去听 B -> 弹出跨集提示（8~10s），关闭/超时后同样解锁 A 写入
+            store.uploadedItems.clear()
+            engine.pauseInternal()
+            coord.onBackground()
+            val switchGate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> switchGate.await() }
+            // 直接触发降级续播 A（Unverified）
+            val resumeSession = coord.bindUnverifiedSession(epA, PlaybackSync.PlayOrigin.Resume, t2, 1800)
+            engine.playEpisode(epA, 1900_000L)
+            coord.onForeground()
+            switchGate.complete(
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epB, 1200, t3),
+                    queriedEids = setOf("eA", "eB"),
+                    rawProgressMap = mapOf(
+                        "eA" to (1800 to "2026-12-17T09:00:00.000Z"),
+                        "eB" to (1200 to "2026-12-17T10:00:00.000Z"),
+                    ),
+                ),
+            )
+            val switchNotice = coord.notice.value
+            assertNotNull(switchNotice)
+            assertTrue(switchNotice!!.action is com.ryan.xyzcar.player.SyncNotice.Action.SwitchEpisode)
+            assertTrue(switchNotice.durationMs in 8_000L..10_000L)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            assertEquals(resumeSession.sessionId, coord.activeSession?.sessionId)
+            val switchPrevEpoch = coord.activeSession!!.writeEpoch
+
+            coord.dismissNotice(switchNotice.id)
+            assertNull(coord.notice.value)
+            val switchUpgraded = coord.activeSession!!
+            assertEquals(WriteAuthority.UserOverride, switchUpgraded.authority)
+            assertTrue(switchUpgraded.writeEpoch > switchPrevEpoch)
+            assertTrue(coord.canWrite(switchUpgraded, "accA"))
+            assertEquals(1900_000L, store.lastPlayed?.positionMs)
+            coord.submitVerifiedProgress(switchUpgraded, 1915, "accA")
+            assertEquals(listOf(1915), store.uploadedItems.map { it.progressSec })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nonConflictAndStaleNoticesNeverUpgradeAuthority() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val epA = ep("eA")
+            val epB = ep("eB")
+            val t1 = PlaybackSync.parseIsoMs("2026-12-17T08:00:00.000Z")!!
+            val t2 = PlaybackSync.parseIsoMs("2026-12-17T09:00:00.000Z")!!
+            store.lastPlayed = LastPlayed(epA, 1800_000L, savedAt = t1, remotePlayedAtMs = t1, remoteProgressSec = 1800, verified = true)
+
+            // 1. 普通信息提示（action == null）关闭时不得解锁 StayUnverified 会话
+            store.episodeProgImpl = { _, _ -> throw IOException("offline") }
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 600, 0L),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (600 to "")), // 缺时间戳 -> StayUnverified
+                )
+            }
+            val coord = newCoord(store, scope)
+            coord.onForeground()
+            coord.attachEngine(engine)
+            coord.requestPlayEpisode(epA)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            coord.postMessage("同步暂不可用")
+            val infoNotice = coord.notice.value
+            assertNotNull(infoNotice)
+            assertNull(infoNotice!!.action)
+            coord.dismissNotice(infoNotice.id)
+            assertNull(coord.notice.value)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            assertFalse(coord.canWrite(coord.activeSession, "accA"))
+
+            // 2. 冲突提示被传入错误 noticeId 时不清除也不升级
+            store.snapshotImpl = { _, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(epA, 600, t2),
+                    queriedEids = setOf("eA"),
+                    rawProgressMap = mapOf("eA" to (600 to "2026-12-17T09:00:00.000Z")),
+                )
+            }
+            engine.currentPositionMs = 1800_000L
+            coord.onNetworkAvailable()
+            val conflict = coord.notice.value!!
+            assertNotNull(conflict.action)
+            coord.dismissNotice(conflict.id + 999L)
+            assertNotNull(coord.notice.value)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 3. 切到新单集 B（Unverified）后，旧会话 A 的残留提示绝不能升级 B 的写权限
+            val snapBGate = CompletableDeferred<Repository.RemoteSyncSnapshot>()
+            store.snapshotImpl = { _, _ -> snapBGate.await() }
+            coord.requestPlayEpisode(epB)
+            assertEquals("eB", coord.activeSession?.eid)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            // 残留提示仍属于旧 sessionId，关闭后仅清理提示，绝不升级 B
+            coord.dismissNotice(conflict.id)
+            assertNull(coord.notice.value)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+
+            // 4. 切账号窗口内不会误升级新账号会话
+            coord.onAccountChanging()
+            store.activeAccountId = "accB"
+            store.lastPlayed = LastPlayed(epB, 100_000L)
+            coord.onAccountAttached()
+            coord.dismissNotice()
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+            snapBGate.cancel()
+        } finally {
+            scope.cancel()
+        }
+    }
 }
