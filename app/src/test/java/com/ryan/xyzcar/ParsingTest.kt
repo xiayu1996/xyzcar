@@ -8,6 +8,7 @@ import com.ryan.xyzcar.data.api.XyzParser
 import com.ryan.xyzcar.player.PlayerConnection
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
+import com.ryan.xyzcar.ui.screens.isSafeExternalUrl
 import com.ryan.xyzcar.ui.components.TranscriptUi
 import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.transcriptErrorUi
@@ -26,6 +27,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -383,6 +385,51 @@ class ParsingTest {
         // 纯章节简介剔除后无残留块
         val onlyChapters = "<p>00:00 开场</p><p>10:00 正题</p>"
         assertTrue(ShownotesParser.parseBlocks(onlyChapters, omitChapters = true).isEmpty())
+    }
+
+    @Test
+    fun shownotesExternalUrlAllowlistOnlyPermitsHttpAndHttps() {
+        val allowed = listOf(
+            "http://example.com",
+            "https://example.com",
+            "https://example.com/path/to/page?a=1&b=2#section",
+            "HTTP://EXAMPLE.COM/UPPER",
+            "HtTpS://Example.Com:8443/mixed",
+            "  https://example.com/trimmed  ",
+            "\thttp://example.com/中文?q=播客\n",
+        )
+        for (url in allowed) {
+            assertTrue("expected safe external URL: $url", isSafeExternalUrl(url))
+        }
+
+        val rejected = listOf(
+            null,
+            "",
+            "   ",
+            "tel:10086",
+            "Tel:10086",
+            "  tel:10086  ",
+            "sms:10086",
+            "geo:37.7749,-122.4194",
+            "file:///etc/passwd",
+            "content://com.ryan.xyzcar/private",
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "custom-ivi://TEST_TARGET",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "mailto:test@example.com",
+            "/relative/path",
+            "example.com/no-scheme",
+            "//example.com/protocol-relative",
+            "http:example.com",
+            "http://",
+            "https:///",
+            "https://?query=only",
+            "https://#fragment",
+        )
+        for (url in rejected) {
+            assertFalse("expected rejected URL: $url", isSafeExternalUrl(url))
+        }
     }
 
     // 以下样例结构照 2026-11 实测，内容是编的

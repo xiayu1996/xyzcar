@@ -1,5 +1,8 @@
 package com.ryan.xyzcar.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -229,6 +232,13 @@ internal val XYZ_LINK = Regex(
     """^(?i:(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*xiaoyuzhoufm\.com)/(podcast|episode)/([0-9a-zA-Z]+)(?=[/?#]|$)""",
 )
 
+private val SAFE_EXTERNAL_URL = Regex("""^(?i:https?)://[^/\s?#]+""")
+
+internal fun isSafeExternalUrl(url: String?): Boolean {
+    val trimmed = url?.trim() ?: return false
+    return SAFE_EXTERNAL_URL.containsMatchIn(trimmed)
+}
+
 private fun buildSpannedBlock(
     html: String,
     onSeek: (Long) -> Unit,
@@ -238,21 +248,37 @@ private fun buildSpannedBlock(
     val spanned = SpannableStringBuilder(HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT))
     while (spanned.isNotEmpty() && spanned.first().isWhitespace()) spanned.delete(0, 1)
     while (spanned.isNotEmpty() && spanned.last().isWhitespace()) spanned.delete(spanned.length - 1, spanned.length)
-    // 小宇宙节目 / 单集链接在应用内打开：车机多半没有浏览器
+    // 小宇宙节目 / 单集链接在应用内打开；外部链接仅放行 http(s) 且限制可浏览目标，其余协议移除点击行为
     spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
-        val m = XYZ_LINK.find(span.url) ?: return@forEach
-        val (kind, id) = m.destructured
         val start = spanned.getSpanStart(span)
         val end = spanned.getSpanEnd(span)
         spanned.removeSpan(span)
-        spanned.setSpan(object : ClickableSpan() {
-            override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
-            override fun updateDrawState(ds: TextPaint) {
-                super.updateDrawState(ds)
-                ds.isUnderlineText = false
-                ds.isFakeBoldText = true
-            }
-        }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (start < 0 || end < start) return@forEach
+        val rawUrl = span.url?.trim().orEmpty()
+        val m = XYZ_LINK.find(rawUrl)
+        if (m != null) {
+            val (kind, id) = m.destructured
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) = if (kind == "podcast") onOpenPodcast(id) else onOpenEpisode(id)
+                override fun updateDrawState(ds: TextPaint) {
+                    super.updateDrawState(ds)
+                    ds.isUnderlineText = false
+                    ds.isFakeBoldText = true
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else if (isSafeExternalUrl(rawUrl)) {
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl))
+                        .addCategory(Intent.CATEGORY_BROWSABLE)
+                    try {
+                        widget.context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        // 车机多半没有浏览器，静默忽略避免崩溃
+                    }
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
     ShownotesParser.timestamps(spanned.toString()).forEach { st ->
         spanned.setSpan(object : ClickableSpan() {
