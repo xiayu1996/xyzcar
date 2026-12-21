@@ -479,6 +479,20 @@ class UiSnapshots {
             Column(Modifier.fillMaxSize().padding(32.dp)) {
                 com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("即将连播 · 同节目下一集", "vol.276 一个很长很长的单集标题，用来看截断效果是否正常", "取消", false)) {}
                 com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("已连播 · 未听完单集", "vol.275 桃酥辣条干脆面", "换一集", true)) {}
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(androidx.compose.ui.graphics.Color(0xFF141B24))
+                        .padding(24.dp),
+                ) {
+                    CompositionLocalProvider(com.ryan.xyzcar.ui.theme.LocalOnDarkBackdrop provides true) {
+                        com.ryan.xyzcar.ui.components.AutoNextBar(
+                            com.ryan.xyzcar.ui.components.AutoNextNotice("即将连播 · 全屏常暗底叠加", "vol.276 深色氛围底自动切换不透明暗色卡片", "取消", false),
+                        ) {}
+                    }
+                }
             }
         } } }
     }

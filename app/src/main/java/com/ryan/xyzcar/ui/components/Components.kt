@@ -18,8 +18,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -197,8 +199,9 @@ fun PlayButton(
     enabled: Boolean = true,
     description: String = if (playing) "暂停" else "播放",
 ) {
-    val x = Xyz
-    val accent = MaterialTheme.colorScheme.primary
+    val cs = MaterialTheme.colorScheme
+    val accent = cs.primary
+    val container = cs.primaryContainer
     val p by animateFloatAsState(progress ?: 0f, tween(600), label = "ring")
     Box(
         contentAlignment = Alignment.Center,
@@ -208,7 +211,7 @@ fun PlayButton(
             .alpha(if (enabled) 1f else 0.4f)
             .pressable(enabled, pressedScale = 0.88f, onClick = onClick),
     ) {
-        Box(Modifier.size(size).clip(CircleShape).background(x.accentFill))
+        Box(Modifier.size(size).clip(CircleShape).background(container))
         if (progress != null && progress > 0f) {
             Canvas(Modifier.size(size - 6.dp).rotate(-90f)) {
                 val w = 3.5.dp.toPx()
@@ -233,19 +236,24 @@ fun BigButton(
     secondary: Boolean = false,
     tinted: Boolean = false,
     icon: ImageVector? = null,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    borderColor: Color? = null,
     onClick: () -> Unit,
 ) {
     val x = Xyz
     val cs = MaterialTheme.colorScheme
-    val bg = when { tinted -> x.accentFill; secondary -> x.fill; else -> cs.primary }
-    val fg = when { tinted -> x.accentText; secondary -> x.text; else -> cs.onPrimary }
+    val bg = containerColor ?: when { tinted -> x.accentFill; secondary -> x.fill; else -> cs.primary }
+    val fg = contentColor ?: when { tinted -> x.accentText; secondary -> x.text; else -> cs.onPrimary }
+    val shape = RoundedCornerShape(18.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
             .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(shape)
             .background(bg)
+            .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
             .pressable(enabled) { onClick() }
             .alpha(if (enabled) 1f else 0.45f)
             .padding(horizontal = 28.dp),
@@ -395,6 +403,79 @@ fun SectionTitle(text: String, action: String? = null, onAction: (() -> Unit)? =
                 modifier = Modifier.heightIn(min = Dims.touch).clip(RoundedCornerShape(50)).pressable { onAction() }.padding(horizontal = 20.dp),
             ) {
                 Text(action, style = MaterialTheme.typography.labelLarge, color = Xyz.sub)
+            }
+        }
+    }
+}
+
+/** 响应式分段标题栏：未选态用语义 token tabInactive 保证 ≥4.5:1 对比度；窄分屏下操作按钮自动换行且标签横向可滚不裁切 */
+@Composable
+fun SectionTabHeader(
+    tabs: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    action: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val x = Xyz
+    val hasAction = action != null && onAction != null
+    val tabRow: @Composable (Modifier) -> Unit = { rowModifier ->
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = rowModifier.horizontalScroll(rememberScrollState()),
+        ) {
+            tabs.forEachIndexed { i, label ->
+                val on = i == selected
+                val color by animateColorAsState(if (on) x.accent else x.tabInactive, tween(250), label = "sectionTabColor")
+                val scale by animateFloatAsState(if (on) 1f else 0.86f, tween(250), label = "sectionTabScale")
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .heightIn(min = Dims.touch)
+                        .clip(RoundedCornerShape(14.dp))
+                        .pressable(!on, pressedScale = 0.94f) { onSelect(i) }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = color,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.graphicsLayer { scaleX = scale; scaleY = scale },
+                    )
+                }
+            }
+        }
+    }
+    val actionButton: @Composable () -> Unit = {
+        if (action != null && onAction != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = Dims.touch)
+                    .clip(RoundedCornerShape(50))
+                    .pressable { onAction() }
+                    .padding(horizontal = 20.dp),
+            ) {
+                Text(action, style = MaterialTheme.typography.labelLarge, color = x.sub, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+    BoxWithConstraints(modifier.fillMaxWidth().padding(top = 20.dp, bottom = 6.dp)) {
+        val narrow = maxWidth < 520.dp
+        if (narrow && hasAction) {
+            Column(Modifier.fillMaxWidth()) {
+                tabRow(Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    actionButton()
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                tabRow(Modifier.weight(1f))
+                if (hasAction) actionButton()
             }
         }
     }
