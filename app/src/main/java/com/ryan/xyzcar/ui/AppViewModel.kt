@@ -51,6 +51,29 @@ fun errorText(e: Throwable): String = when (e) {
     else -> "出错了：${e.message ?: e.javaClass.simpleName}"
 }
 
+internal fun updateErrorText(e: Throwable, isDownload: Boolean): String =
+    when ((e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)) {
+        Updater.ErrorKind.NetworkUnreachable -> "网络不可用，请检查车机网络"
+        Updater.ErrorKind.Timeout -> if (isDownload) "下载超时，请稍后重试" else "连接超时，请稍后重试"
+        Updater.ErrorKind.ServerError -> "更新服务暂时不可用，请稍后重试"
+        Updater.ErrorKind.ChecksumMismatch -> "安装包校验失败，请重新下载"
+        Updater.ErrorKind.StorageFailure -> "无法保存安装包，请检查存储空间后重试"
+    }
+
+internal fun fileManagerFallbackMessage(copies: List<String>): String =
+    if (copies.isNotEmpty()) "无法打开文件管理，请手动前往「${copies.first()}」安装或使用 U 盘安装"
+    else "无法打开文件管理，请通过 U 盘安装"
+
+internal fun UpdateState.skippableRelease(): Updater.Release? = when (this) {
+    is UpdateState.Available -> release
+    is UpdateState.Ready -> release
+    is UpdateState.Failed -> release
+    else -> null
+}
+
+internal val UpdateState.hasBadge: Boolean
+    get() = this is UpdateState.Available || this is UpdateState.Ready
+
 internal fun transcriptErrorUi(e: Throwable): com.ryan.xyzcar.ui.components.TranscriptUi.None = when (e) {
     is com.ryan.xyzcar.data.api.ApiException ->
         com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集暂时没有文字稿", retryable = false)
@@ -244,15 +267,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     !silent -> update = UpdateState.Latest
                 }
             }.onFailure { e ->
+                val kind = (e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)
+                val detail = (e as? Updater.UpdateException)?.diagnostics ?: (e.message ?: e.javaClass.simpleName)
+                DebugLog.kv("update", "check_failed", "silent" to silent, "kind" to kind.name, "error" to detail)
                 if (silent) app.local.lastUpdateFailure = System.currentTimeMillis()
-                else update = UpdateState.Failed("检查失败：${e.message}", null)
+                else update = UpdateState.Failed(updateErrorText(e, isDownload = false), null)
             }
         }
     }
 
     fun skipUpdate() {
-        val rel = (update as? UpdateState.Available)?.release ?: return
+        val rel = update.skippableRelease() ?: return
         app.local.skippedUpdate = rel.tag
+        pendingAutoInstall = null
         update = UpdateState.Idle
         player.messages.value = "已跳过 ${rel.tag}，有更新的版本时再提示"
     }
@@ -269,9 +296,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun startDownload(rel: Updater.Release, autoLaunch: Boolean, notifyReady: Boolean) {
-        update = UpdateState.Downloading(rel, 0f)
+        update = UpdateState.Downloading(rel, progress = null, downloadedBytes = 0L)
         runCatching {
-            withContext(Dispatchers.IO) { app.updater.download(rel) { p -> update = UpdateState.Downloading(rel, p) } }
+            withContext(Dispatchers.IO) {
+                app.updater.downloadWithProgress(rel) { p ->
+                    update = UpdateState.Downloading(rel, p.fraction, p.downloadedBytes)
+                }
+            }
         }.onSuccess { apk ->
             DebugLog.kv("update", "ready", "tag" to rel.tag, "auto_launch" to autoLaunch, "can_install" to Updater.canInstall(app))
             update = UpdateState.Ready(rel, apk)
@@ -281,12 +312,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 app.local.notifiedUpdate = rel.tag
                 player.messages.value = "新版本 ${rel.tag} 已下载就绪，前往「我的」一键更新"
             }
-        }.onFailure {
+        }.onFailure { e ->
+            val kind = (e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)
+            val detail = (e as? Updater.UpdateException)?.diagnostics ?: (e.message ?: e.javaClass.simpleName)
+            DebugLog.kv("update", "download_failed", "tag" to rel.tag, "silent" to notifyReady, "kind" to kind.name, "error" to detail)
             if (notifyReady) {
                 app.local.lastUpdateFailure = System.currentTimeMillis()
                 update = UpdateState.Available(rel)
             } else {
-                update = UpdateState.Failed("下载失败：${it.message}", rel)
+                update = UpdateState.Failed(updateErrorText(e, isDownload = true), rel)
             }
         }
     }
@@ -312,6 +346,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val fm = Updater.fileManagerIntent(ctx)
         val r = runCatching { ctx.startActivity(fm ?: Updater.installIntent(ctx, file)) }
         DebugLog.kv("update", "install_click", "via" to (fm?.component?.packageName ?: fm?.`package` ?: "installer"), "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
+        if (r.isFailure) {
+            val copies = (update as? UpdateState.Ready)?.copies.orEmpty()
+            player.messages.value = fileManagerFallbackMessage(copies)
+        }
     }
 
     /** 全屏播放页不进路由栈，返回键先关它 */
@@ -557,7 +595,7 @@ sealed interface UpdateState {
     data object Checking : UpdateState
     data object Latest : UpdateState
     data class Available(val release: Updater.Release) : UpdateState
-    data class Downloading(val release: Updater.Release, val progress: Float) : UpdateState
+    data class Downloading(val release: Updater.Release, val progress: Float? = null, val downloadedBytes: Long = 0L) : UpdateState
     /** [directFailed]：仅在系统安装器确实拒绝拉起时才降级保存到 [copies] 供文件管理安装 */
     data class Ready(val release: Updater.Release, val file: java.io.File, val copies: List<String> = emptyList(), val directFailed: Boolean = false) : UpdateState
     data class Failed(val message: String, val release: Updater.Release?) : UpdateState

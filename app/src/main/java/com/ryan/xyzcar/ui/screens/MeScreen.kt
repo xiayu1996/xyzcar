@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.LinearProgressIndicator
 import com.ryan.xyzcar.ui.UpdateState
+import com.ryan.xyzcar.ui.skippableRelease
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -218,6 +219,15 @@ private fun AccountSwitcher(vm: AppViewModel) {
     MenuRow(Icons.Filled.PersonAdd, "添加账号") { vm.addAccount() }
 }
 
+internal fun formatDownloadProgress(progress: Float?, downloadedBytes: Long): String = when {
+    progress != null -> "${(progress.coerceIn(0f, 1f) * 100).toInt()}%"
+    downloadedBytes > 0L -> {
+        val mb = (downloadedBytes / (1024.0 * 1024.0)).coerceAtLeast(0.1)
+        "已下载 %.1f MB".format(java.util.Locale.US, mb)
+    }
+    else -> "正在连接…"
+}
+
 /** 优先直接调起系统更新弹窗（海豹 08 实测一步完成覆盖更新）；仅系统拒绝时才降级到文件管理 */
 @Composable
 private fun UpdateRow(vm: AppViewModel) {
@@ -235,7 +245,7 @@ private fun UpdateRow(vm: AppViewModel) {
     }
     val hint = when (s) {
         is UpdateState.Available -> "点击下载并更新"
-        is UpdateState.Downloading -> "${(s.progress * 100).toInt()}%"
+        is UpdateState.Downloading -> formatDownloadProgress(s.progress, s.downloadedBytes)
         is UpdateState.Ready -> when {
             !s.directFailed -> "已就绪，点击更新"
             s.copies.isEmpty() -> "请通过 U 盘安装"
@@ -256,11 +266,12 @@ private fun UpdateRow(vm: AppViewModel) {
             else -> Unit
         }
     }
-    val progress by animateFloatAsState((s as? UpdateState.Downloading)?.progress ?: 1f, tween(300), label = "updateProgress")
+    val progress by animateFloatAsState((s as? UpdateState.Downloading)?.progress ?: 0f, tween(300), label = "updateProgress")
     val rel = when (s) {
         is UpdateState.Available -> s.release
         is UpdateState.Downloading -> s.release
         is UpdateState.Ready -> s.release
+        is UpdateState.Failed -> s.release
         else -> null
     }
     AnimatedVisibility(rel != null, enter = expandVertically(tween(300)) + fadeIn(tween(260)), exit = shrinkVertically(tween(240)) + fadeOut(tween(180))) {
@@ -273,11 +284,12 @@ private fun UpdateRow(vm: AppViewModel) {
                 onUpdate = {
                     when (s) {
                         is UpdateState.Available -> vm.downloadUpdate(autoLaunch = true)
+                        is UpdateState.Failed -> if (s.release != null) vm.downloadUpdate(autoLaunch = true)
                         is UpdateState.Ready -> if (s.directFailed) vm.launchFileManagerInstall(ctx, s.file) else vm.launchDirectInstall(ctx, s.file)
                         else -> Unit
                     }
                 },
-                onSkip = if (s is UpdateState.Available) vm::skipUpdate else null,
+                onSkip = if (s.skippableRelease() != null) vm::skipUpdate else null,
             )
         }
     }
@@ -455,23 +467,45 @@ private fun UpdateActionBar(
     val x = Xyz
     if (state is UpdateState.Downloading) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            LinearProgressIndicator(
-                progress = { progress },
-                color = x.accent,
-                trackColor = x.accentFill,
-                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+            if (state.progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    color = x.accent,
+                    trackColor = x.accentFill,
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = x.accent,
+                    trackColor = x.accentFill,
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                )
+            }
+            Text(
+                if (state.progress != null) "正在下载 ${formatDownloadProgress(progress, state.downloadedBytes)}"
+                else "正在下载 · ${formatDownloadProgress(null, state.downloadedBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = x.sub,
             )
-            Text("正在下载 ${(progress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, color = x.sub)
         }
     } else {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            com.ryan.xyzcar.ui.components.BigButton(
-                text = if (state is UpdateState.Ready && state.directFailed) "打开文件管理" else "立即更新",
-                onClick = onUpdate,
-            )
-            if (onSkip != null) {
-                TextButton(onClick = onSkip, modifier = Modifier.heightIn(min = Dims.touch)) {
-                    Text("跳过此版本", style = MaterialTheme.typography.titleSmall, color = x.sub)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state is UpdateState.Failed) {
+                Text(state.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                com.ryan.xyzcar.ui.components.BigButton(
+                    text = when {
+                        state is UpdateState.Ready && state.directFailed -> "打开文件管理"
+                        state is UpdateState.Failed -> "重试下载"
+                        else -> "立即更新"
+                    },
+                    onClick = onUpdate,
+                )
+                if (onSkip != null) {
+                    TextButton(onClick = onSkip, modifier = Modifier.heightIn(min = Dims.touch)) {
+                        Text("跳过此版本", style = MaterialTheme.typography.titleSmall, color = x.sub)
+                    }
                 }
             }
         }
