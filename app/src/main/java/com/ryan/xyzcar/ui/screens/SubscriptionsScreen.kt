@@ -287,20 +287,12 @@ fun SubscriptionsScreen(vm: AppViewModel) {
             Page(more.items, more.loadMoreKey)
         }
     }
-    val syncVersion by vm.player.syncVersion.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val playingEid by vm.player.playingEid.collectAsState()
 
     LaunchedEffect(Unit) { inbox.ensureLoaded() }
     LaunchedEffect(st.view) {
         if (st.view == SubsView.Shows) shows.ensureLoaded()
-    }
-    // 回到前台 / 登录 / 切账号 / 网络恢复完成多端同步后，静默刷新最新列表与进度
-    LaunchedEffect(syncVersion) {
-        if (syncVersion > 0) {
-            if (inbox.loadedOnce) { st.forceInbox = true; inbox.refreshSilent() }
-            if (shows.loadedOnce) { st.forceShows = true; shows.refreshSilent() }
-        }
     }
 
     val actions = EpisodeActions(vm)

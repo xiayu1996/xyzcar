@@ -6,6 +6,10 @@ import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -42,6 +46,9 @@ class Repository(
     private var cacheGen = 0L
     private var clearGen = 0L
     private val invalidatedPrefixGen = HashMap<String, Long>()
+    /** 非强制读缓存的按 key 单飞合并表（由 memCache 锁统一保护），单调用方取消不影响其他等待者 */
+    private val inFlight: MutableMap<String, Deferred<Any>> = HashMap()
+    private val cacheFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class AccountSyncSlot(
         val uploadLock: Mutex = Mutex(),
         val historyLock: Mutex = Mutex(),
@@ -130,6 +137,7 @@ class Repository(
         clearGen = ++cacheGen
         invalidatedPrefixGen.clear()
         memCache.clear()
+        inFlight.clear()
     }
 
     private fun isInvalidatedSinceLocked(key: String, sinceGen: Long): Boolean =
@@ -138,6 +146,7 @@ class Repository(
     fun invalidateProgressCaches() = synchronized(memCache) {
         markInvalidatedLocked("inbox", "history", "listening", "eps:")
         memCache.keys.removeAll { it == "inbox" || it == "history" || it == "listening" || it.startsWith("eps:") }
+        inFlight.keys.removeAll { it == "inbox" || it == "history" || it == "listening" || it.startsWith("eps:") }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -148,24 +157,65 @@ class Repository(
         load: suspend () -> T,
     ): T {
         val account = tokens.activeId
-        val (hit, startGen) = synchronized(memCache) { memCache[key] to cacheGen }
-        if (!force && hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) return hit.second as T
-        val v = load()
-        val now = System.currentTimeMillis()
-        synchronized(memCache) {
-            if (tokens.activeId != account) throw AccountSwitchedException()
-            if (!isInvalidatedSinceLocked(key, startGen)) {
-                memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
-                memCache[key] = now to v
-                onCacheWrite?.invoke(v)
+        if (force) {
+            val startGen = synchronized(memCache) { cacheGen }
+            val v = load()
+            val now = System.currentTimeMillis()
+            synchronized(memCache) {
+                if (tokens.activeId != account) throw AccountSwitchedException()
+                if (!isInvalidatedSinceLocked(key, startGen)) {
+                    memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
+                    memCache[key] = now to v
+                    onCacheWrite?.invoke(v)
+                }
             }
+            return v
         }
-        return v
+        var created: Deferred<Any>? = null
+        val deferred: Deferred<Any> = synchronized(memCache) {
+            val hit = memCache[key]
+            if (hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) {
+                return hit.second as T
+            }
+            inFlight[key]?.takeIf { !it.isCompleted && !it.isCancelled }?.let { return@synchronized it }
+            val startGen = cacheGen
+            val d = cacheFetchScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val v = load()
+                    val now = System.currentTimeMillis()
+                    synchronized(memCache) {
+                        if (tokens.activeId != account) throw AccountSwitchedException()
+                        if (!isInvalidatedSinceLocked(key, startGen)) {
+                            memCache.entries.removeAll { now - it.value.first >= CACHE_MS }
+                            memCache[key] = now to v
+                            onCacheWrite?.invoke(v)
+                        }
+                    }
+                    v
+                } finally {
+                    synchronized(memCache) {
+                        if (inFlight[key] === created) {
+                            inFlight.remove(key)
+                        }
+                    }
+                }
+            }
+            created = d
+            inFlight[key] = d
+            d
+        }
+        if (created != null) {
+            deferred.start()
+        }
+        val result = deferred.await() as T
+        if (tokens.activeId != account) throw AccountSwitchedException()
+        return result
     }
 
     fun invalidate(prefix: String) = synchronized(memCache) {
         markInvalidatedLocked(prefix)
         memCache.keys.removeAll { it.startsWith(prefix) }
+        inFlight.keys.removeAll { it.startsWith(prefix) }
     }
 
     /** 页面自己的状态还在，放掉列表缓存回来也不会白屏 */
