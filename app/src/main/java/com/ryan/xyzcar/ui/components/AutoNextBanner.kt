@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -37,7 +38,14 @@ import kotlinx.coroutines.delay
 data class AutoNextNotice(val label: String, val title: String, val action: String, val swap: Boolean)
 
 @Composable
-fun AutoNextBanner(state: PlayerUi, queueSize: Int, onCancel: (String) -> Unit, onSwap: () -> Unit, modifier: Modifier = Modifier) {
+fun AutoNextBanner(
+    state: PlayerUi,
+    queueSize: Int,
+    onCancel: (String) -> Unit,
+    onSwap: () -> Unit,
+    modifier: Modifier = Modifier,
+    positionMsProvider: () -> Long = { state.positionMs },
+) {
     val plan by AutoNext.plan.collectAsState()
     val cancelled by AutoNext.cancelledAfter.collectAsState()
     val started by AutoNext.started.collectAsState()
@@ -45,13 +53,18 @@ fun AutoNextBanner(state: PlayerUi, queueSize: Int, onCancel: (String) -> Unit, 
         while (started != null) { value = SystemClock.elapsedRealtime(); delay(500) }
     }
     val ep = state.episode
-    val upcoming = plan?.takeIf {
-        ep != null && it.afterEid == ep.eid && queueSize == 0 && cancelled != ep.eid &&
-            state.durationMs > 0 && state.durationMs - state.positionMs <= AutoNext.ANNOUNCE_MS
+    val upcoming by remember(plan, ep?.eid, queueSize, cancelled, state.durationMs, positionMsProvider) {
+        derivedStateOf {
+            plan?.takeIf {
+                ep != null && it.afterEid == ep.eid && queueSize == 0 && cancelled != ep.eid &&
+                    state.durationMs > 0 && state.durationMs - positionMsProvider() <= AutoNext.ANNOUNCE_MS
+            }
+        }
     }
     val justStarted = started?.takeIf { ep?.eid == it.eid && now - it.atElapsed <= AutoNext.SWAP_WINDOW_MS }
+    val curUpcoming = upcoming
     val notice = when {
-        upcoming != null -> AutoNextNotice("即将连播 · ${upcoming.reason.label}", upcoming.next.title, "取消", swap = false)
+        curUpcoming != null -> AutoNextNotice("即将连播 · ${curUpcoming.reason.label}", curUpcoming.next.title, "取消", swap = false)
         justStarted != null && ep != null -> AutoNextNotice("已连播 · ${justStarted.reason.label}", ep.title, "换一集", swap = true)
         else -> null
     }
