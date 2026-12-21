@@ -12,10 +12,12 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -59,7 +61,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -68,7 +72,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -581,7 +587,7 @@ fun EpisodeRow(
             val compact = maxWidth < 460.dp
             val effectiveCover = if (compact) Dims.cover.coerceAtMost(72.dp) else Dims.cover
             val playSize = if (compact) 56.dp else 68.dp
-            val touch = if (compact) 58.dp else Dims.touch
+            val touch = if (compact) 64.dp else Dims.touch
             val gapAfterPlay = if (compact) 6.dp else 10.dp
             val gapAfterCover = if (compact) 10.dp else Dims.gap
             Row(
@@ -698,6 +704,71 @@ fun ErrorBox(message: String, onRetry: () -> Unit) {
     }
 }
 
+/** 缓存页手动刷新失败时的内联提示条：保留已有内容，提供 ≥64dp 大触控「重试」按钮，下次刷新成功自动消失 */
+@Composable
+fun RefreshErrorBanner(
+    message: String?,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    retrying: Boolean = false,
+) {
+    val x = Xyz
+    val errColor = MaterialTheme.colorScheme.error
+    var lastMessage by remember { mutableStateOf("") }
+    if (!message.isNullOrBlank()) lastMessage = message
+    AnimatedVisibility(
+        visible = !message.isNullOrBlank(),
+        enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+        exit = fadeOut(tween(160)) + shrinkVertically(tween(160)),
+        modifier = modifier,
+    ) {
+        val shape = RoundedCornerShape(18.dp)
+        val bg = errColor.copy(alpha = if (x.dark) 0.16f else 0.08f)
+        val border = errColor.copy(alpha = if (x.dark) 0.42f else 0.28f)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
+                .clip(shape)
+                .background(bg)
+                .border(1.dp, border, shape)
+                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Icon(
+                Icons.Outlined.ErrorOutline,
+                contentDescription = null,
+                tint = errColor,
+                modifier = Modifier.size(26.dp),
+            )
+            Text(
+                lastMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = x.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .heightIn(min = 64.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(errColor.copy(alpha = if (x.dark) 0.24f else 0.14f))
+                    .pressable(enabled = !retrying) { onRetry() }
+                    .alpha(if (retrying) 0.45f else 1f)
+                    .padding(horizontal = 20.dp),
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, tint = errColor, modifier = Modifier.size(24.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("重试", style = MaterialTheme.typography.labelLarge, color = errColor, maxLines = 1)
+            }
+        }
+    }
+}
+
 @Composable
 fun EmptyBox(text: String) {
     Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
@@ -784,6 +855,10 @@ fun AutoLoadList(
     }
 }
 
+internal fun <T> retryPagedFooter(h: PagedHolder<T>, onRefreshRetry: (() -> Unit)? = null) {
+    if (h.lastErrorWasRefresh && onRefreshRetry != null) onRefreshRetry() else h.retry()
+}
+
 @Composable
 fun <T> AutoLoadGrid(
     h: PagedHolder<T>,
@@ -791,6 +866,7 @@ fun <T> AutoLoadGrid(
     minCell: Dp,
     horizontalGap: Dp = 28.dp,
     verticalGap: Dp = 0.dp,
+    onRetry: (() -> Unit)? = null,
     content: LazyGridScope.() -> Unit,
 ) {
     AutoLoadTrigger(
@@ -813,7 +889,9 @@ fun <T> AutoLoadGrid(
     ) {
         content()
         if (h.loading && h.loadedOnce) item(span = { GridItemSpan(maxLineSpan) }) { LoadingFooter() }
-        if (h.error != null && h.items.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { h.retry() } }
+        if (h.error != null && h.items.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
+        }
     }
 }
 
@@ -849,7 +927,7 @@ fun <T> PagedBody(
     PagedPhaseSwap(h, empty, modifier, onRetry) {
         AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
             content()
-            if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
+            if (h.error != null) item { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
         }
     }
 }
@@ -866,7 +944,13 @@ fun <T> PagedGridBody(
     content: LazyGridScope.() -> Unit,
 ) {
     PagedPhaseSwap(h, empty, modifier, onRetry) {
-        AutoLoadGrid(h, h.gridState, minCell, horizontalGap = horizontalGap, verticalGap = verticalGap, content = content)
+        AutoLoadGrid(
+            h, h.gridState, minCell,
+            horizontalGap = horizontalGap,
+            verticalGap = verticalGap,
+            onRetry = onRetry,
+            content = content,
+        )
     }
 }
 

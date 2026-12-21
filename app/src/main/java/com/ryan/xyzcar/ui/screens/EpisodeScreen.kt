@@ -3,10 +3,14 @@ package com.ryan.xyzcar.ui.screens
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.components.SeekBar
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -33,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,18 +53,41 @@ import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Cover
+import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.ScreenHeader
+import com.ryan.xyzcar.ui.components.Swap
 import com.ryan.xyzcar.ui.theme.Dims
 import kotlinx.coroutines.flow.StateFlow
+
+internal fun episodeShownotesPhase(hasText: Boolean, loading: Boolean, hasError: Boolean): Int = when {
+    !hasText && loading -> 0
+    !hasText && hasError -> 1
+    else -> 2
+}
+
+internal fun showInlineShownotesRetry(hasText: Boolean, loading: Boolean, hasError: Boolean): Boolean =
+    hasText && !loading && hasError
+
+internal fun episodePlayButtonLabel(ep: Episode, playingEid: String?): String = when {
+    ep.paid -> "付费单集 · 暂不支持播放"
+    playingEid == ep.eid -> "暂停"
+    ep.progressSec > 0 -> "继续播放"
+    else -> "播放"
+}
+
+internal fun guardEpisodeSeek(paid: Boolean, onSeek: (Long) -> Unit): (Long) -> Unit =
+    { ms -> if (!paid) onSeek(ms) }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
     val h = vm.loadHolder("ep:${initial.eid}") { _ -> vm.repo.episode(initial.eid) }
     LaunchedEffect(initial.eid) { h.ensureLoaded() }
+    val playingEid by vm.player.playingEid.collectAsState()
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val ep = (h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial).withLiveProgress(liveProgress)
     val actions = EpisodeActions(vm)
+    val hasShownotesText = ep.shownotes.isNotEmpty() || ep.description.isNotEmpty()
 
     Accented(ep.color) {
         Column {
@@ -93,14 +121,93 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                     }
                 }
                 item {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        BigButton(if (ep.progressSec > 0) "继续播放" else "播放") { actions.play(ep) }
-                        BigButton("加入播放列表", secondary = true) { actions.enqueue(ep) }
-                        if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true) { vm.push(Route.PodcastDetail(ep.pid)) }
-                    }
+                    EpisodeActionBar(
+                        ep = ep,
+                        playingEid = playingEid,
+                        onPlay = { actions.play(ep) },
+                        onEnqueue = { actions.enqueue(ep) },
+                        onOpenPodcast = { vm.push(Route.PodcastDetail(ep.pid)) },
+                    )
                 }
                 item { NowPlayingSeek(vm, ep.eid) }
-                item { Shownotes(vm, ep) }
+                item {
+                    EpisodeShownotesSection(
+                        hasText = hasShownotesText,
+                        loading = h.loading,
+                        error = h.error,
+                        onRetry = { h.load(force = true) },
+                    ) {
+                        Shownotes(vm, ep)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun EpisodeActionBar(
+    ep: Episode,
+    playingEid: String?,
+    onPlay: () -> Unit,
+    onEnqueue: () -> Unit,
+    onOpenPodcast: () -> Unit,
+) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        BigButton(episodePlayButtonLabel(ep, playingEid), enabled = !ep.paid, onClick = onPlay)
+        if (!ep.paid) BigButton("加入播放列表", secondary = true, onClick = onEnqueue)
+        if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true, onClick = onOpenPodcast)
+    }
+}
+
+@Composable
+internal fun EpisodeShownotesSection(
+    hasText: Boolean,
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var lastError by remember { mutableStateOf("") }
+    val trimmedError = error?.trim().orEmpty()
+    if (trimmedError.isNotEmpty()) lastError = trimmedError
+
+    Swap(episodeShownotesPhase(hasText, loading, error != null)) { phase ->
+        when (phase) {
+            0 -> Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Xyz.accent)
+            }
+            1 -> ErrorBox(error.orEmpty(), onRetry)
+            else -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                AnimatedVisibility(
+                    visible = showInlineShownotesRetry(hasText, loading, error != null),
+                    enter = expandVertically(tween(240)) + fadeIn(tween(220)),
+                    exit = shrinkVertically(tween(200)) + fadeOut(tween(160)),
+                ) {
+                    val prompt = if (lastError.isEmpty()) "完整详情加载失败" else "完整详情加载失败：$lastError"
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Xyz.card)
+                            .border(1.dp, Xyz.border, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = prompt,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        BigButton("重试", tinted = true, onClick = onRetry)
+                    }
+                }
+                content()
             }
         }
     }
@@ -130,7 +237,7 @@ private fun NowPlayingSeek(vm: AppViewModel, eid: String) {
 
 @Composable
 fun Shownotes(vm: AppViewModel, ep: Episode) {
-    val onSeek = remember(vm, ep) { { ms: Long -> vm.player.playAt(ep, ms) } }
+    val onSeek = remember(vm, ep) { { ms: Long -> if (!ep.paid) vm.player.playAt(ep, ms) } }
     Shownotes(
         ep = ep,
         currentEidFlow = vm.player.currentEid,
@@ -150,6 +257,7 @@ internal fun Shownotes(
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
 ) {
+    val guardedOnSeek = remember(ep.paid, onSeek) { guardEpisodeSeek(ep.paid, onSeek) }
     val chapters = remember(ep.eid, ep.shownotes, ep.description) {
         com.ryan.xyzcar.ui.ShownotesParser.chapters(ep.shownotes.ifEmpty { ep.description })
     }
@@ -167,7 +275,7 @@ internal fun Shownotes(
     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
         ShownotesView(
             ep, chapters, positionMs, durMs, isPlaying, MaterialTheme.colorScheme.primary, darkGlass = false,
-            onSeek = onSeek, onOpenPodcast = onOpenPodcast, onOpenEpisode = onOpenEpisode,
+            onSeek = guardedOnSeek, onOpenPodcast = onOpenPodcast, onOpenEpisode = onOpenEpisode,
         )
     }
 }
