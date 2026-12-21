@@ -24,6 +24,12 @@ data class LastPlayed(
 )
 
 @Serializable
+data class AuthExpiryNotice(
+    val accountNickname: String,
+    val expiredAtMs: Long,
+)
+
+@Serializable
 data class PendingProgress(
     val eid: String,
     val pid: String,
@@ -259,6 +265,16 @@ class LocalStore internal constructor(
     var speed: Float
         get() = prefs.getFloat("speed", 1f)
         set(v) = prefs.edit().putFloat("speed", v).apply()
+
+    /** 单账号登录过期提示：整机持久化，直至重新登录成功或进演示模式后清除 */
+    var authExpiryNotice: AuthExpiryNotice?
+        get() = prefs.getString("auth_expiry_notice", null)?.let { runCatching { json.decodeFromString<AuthExpiryNotice>(it) }.getOrNull() }
+        set(v) = prefs.edit().putString("auth_expiry_notice", v?.let { json.encodeToString(it) }).apply()
+
+    /** 是否已向系统申请过通知权限（API 33+ 首次起播时最多申请一次） */
+    var notificationPermissionRequested: Boolean
+        get() = prefs.getBoolean("notification_permission_requested", false)
+        set(v) = prefs.edit().putBoolean("notification_permission_requested", v).apply()
 
     override fun putCache(key: String, value: String) = prefs.edit().putString(scoped("cache_$key"), value).putLong(scoped("cache_ts_$key"), System.currentTimeMillis()).apply()
     override fun getCache(key: String): Pair<String, Long>? {

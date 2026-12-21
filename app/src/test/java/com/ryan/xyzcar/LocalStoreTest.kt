@@ -2,6 +2,7 @@ package com.ryan.xyzcar
 
 import android.content.SharedPreferences
 import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.AuthExpiryNotice
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.LocalStore
@@ -500,5 +501,34 @@ class LocalStoreTest {
         assertFalse(playbackPrefs.contains("last_played"))
         assertFalse(localPrefs.contains("queue"))
         assertFalse(localPrefs.contains("cache_subs"))
+    }
+
+    @Test
+    fun authExpiryNoticeAndNotificationFlagPersistAcrossAccountsAndRestarts() {
+        val prefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(prefs) { activeAccount }
+
+        assertNull(store.authExpiryNotice)
+        assertFalse(store.notificationPermissionRequested)
+
+        val notice = AuthExpiryNotice(accountNickname = "小明", expiredAtMs = 1_700_000_000_000L)
+        store.authExpiryNotice = notice
+        store.notificationPermissionRequested = true
+
+        // Survives switching to null account (logged-out LoginScreen) and new LocalStore instance (activity/process restart)
+        activeAccount = null
+        val recreated = LocalStore(prefs) { activeAccount }
+        assertEquals(notice, recreated.authExpiryNotice)
+        assertTrue(recreated.notificationPermissionRequested)
+
+        // Clearing notice removes preference entry
+        recreated.authExpiryNotice = null
+        assertNull(recreated.authExpiryNotice)
+        assertFalse(prefs.contains("auth_expiry_notice"))
+
+        // Corrupt JSON falls back to null
+        prefs.edit().putString("auth_expiry_notice", "{broken-json").apply()
+        assertNull(recreated.authExpiryNotice)
     }
 }
