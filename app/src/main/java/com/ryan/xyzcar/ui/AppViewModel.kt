@@ -1,6 +1,10 @@
 package com.ryan.xyzcar.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
@@ -10,16 +14,20 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.App
+import com.ryan.xyzcar.data.AuthExpiryNotice
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.player.PlayerConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import com.ryan.xyzcar.BuildConfig
 import com.ryan.xyzcar.data.Updater
 import com.ryan.xyzcar.data.PublicFiles
@@ -50,6 +58,22 @@ fun errorText(e: Throwable): String = when (e) {
     is com.ryan.xyzcar.data.api.ResponseFormatException -> e.message.orEmpty().ifEmpty { "返回内容格式异常" }
     is IOException -> "网络不可用，请检查车机网络"
     else -> "出错了：${e.message ?: e.javaClass.simpleName}"
+}
+
+internal sealed interface LoginCompletionResult {
+    data object Success : LoginCompletionResult
+    data class RetryCompletion(val message: String) : LoginCompletionResult
+    data class RestartQr(val message: String) : LoginCompletionResult
+}
+
+internal fun evaluateLoginCompletion(err: Throwable?, isLoggedIn: Boolean): LoginCompletionResult = when {
+    err == null && isLoggedIn -> LoginCompletionResult.Success
+    err != null && isLoggedIn -> LoginCompletionResult.RetryCompletion(
+        qrErrorText(err).ifBlank { "获取账号信息失败，请点击重试" },
+    )
+    else -> LoginCompletionResult.RestartQr(
+        err?.let(::qrErrorText)?.takeIf { it.isNotBlank() } ?: "登录校验失败，请重新扫码登录",
+    )
 }
 
 internal fun updateErrorText(e: Throwable, isDownload: Boolean): String =
@@ -128,17 +152,23 @@ class LoadHolder<T : Any>(
 
     fun ensureLoaded() { if (data == null && !loading) load() }
 
-    /** 回到前台 / 多端同步后静默刷新：不闪骨架屏，失败时保留旧数据 */
+    /** 回到前台 / 多端同步后静默刷新：不闪骨架屏，失败时保留旧数据；401 登录过期交由统一恢复流程处理 */
     fun refreshSilent() {
         if (loading) return
         if (data == null) { load(force = true); return }
         val seq = ++loadSeq
         job?.cancel()
         job = scope.launch {
-            val res = runCatching { loader(true) }
-            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-            if (seq != loadSeq) return@launch
-            res.onSuccess { data = it; error = null }
+            try {
+                val res = loader(true)
+                if (seq != loadSeq) return@launch
+                data = res
+                error = null
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
+                if (e is AuthExpiredException) onAuthExpired()
+            }
         }
     }
 }
@@ -198,7 +228,7 @@ class PagedHolder<T>(
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
 
-    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容与滚动位 */
+    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容与滚动位；401 登录过期交由统一恢复流程处理 */
     fun refreshSilent(cancelInFlight: Boolean = false) {
         if (!cancelInFlight && loading) return
         if (!loadedOnce) {
@@ -209,11 +239,10 @@ class PagedHolder<T>(
         job?.cancel()
         loading = false
         job = scope.launch {
-            val res = runCatching { loader(null) }
-            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-            if (seq != loadSeq) return@launch
-            res.onSuccess { page ->
-                if (page.items.isEmpty()) return@onSuccess
+            try {
+                val page = loader(null)
+                if (seq != loadSeq) return@launch
+                if (page.items.isEmpty()) return@launch
                 val seen = HashSet<String>()
                 val fresh = page.items.filter { seen.add(dedupeKey(it)) }
                 val tail = items.filter { seen.add(dedupeKey(it)) }
@@ -225,6 +254,10 @@ class PagedHolder<T>(
                     end = page.loadMoreKey == null
                 }
                 error = null
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
+                if (e is AuthExpiredException) onAuthExpired()
             }
         }
     }
@@ -258,10 +291,50 @@ class PagedHolder<T>(
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val app = App.instance
     val repo = app.repo
-    val player = PlayerConnection(application)
+    val player = PlayerConnection(application, onPlaybackInitiated = ::onPlaybackInitiated)
+    val authController = AuthSessionController(
+        scope = viewModelScope,
+        createQr = { repo.api.createLoginQr() },
+        pollQr = { id, commit -> repo.api.pollLoginQr(id, commit) },
+        onConfirmed = ::onLoggedIn,
+        networkMonitor = ConnectivityNetworkMonitor(application),
+    )
 
     var loggedIn by mutableStateOf(repo.isLoggedIn)
         private set
+
+    /** 单账号登录过期提示：跨旋转和进程重启保留，直至重新登录成功 */
+    var authExpiryNotice by mutableStateOf(app.local.authExpiryNotice)
+        private set
+
+    /** 首次起播时由 UI 拉起一次性通知权限申请，不阻塞音频播放 */
+    var pendingNotificationPermission by mutableStateOf(false)
+        private set
+
+    private fun onPlaybackInitiated() {
+        if (pendingNotificationPermission) return
+        val granted = Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (Build.VERSION.SDK_INT >= 33 && !app.local.notificationPermissionRequested) {
+                app.local.notificationPermissionRequested = true
+            }
+            return
+        }
+        if (NotificationPermissionGate.shouldRequest(
+                sdkInt = Build.VERSION.SDK_INT,
+                alreadyRequested = app.local.notificationPermissionRequested,
+                alreadyGranted = false,
+            )
+        ) {
+            app.local.notificationPermissionRequested = true
+            pendingNotificationPermission = true
+        }
+    }
+
+    fun consumePendingNotificationPermission() {
+        pendingNotificationPermission = false
+    }
 
     /** 队列存在 prefs 里，改动后 +1 触发界面刷新 */
     var queueVersion by mutableStateOf(0)
@@ -540,6 +613,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var switching: Job? = null
+    private var loginCompletionJob: Job? = null
 
     init {
         // 迁移来的账号缺 uid / 昵称：补取一次，账号列表才有名字，过期重扫也能并回原账号
@@ -602,20 +676,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelAddAccount() {
         val from = addingFrom ?: return
+        loginCompletionJob?.cancel()
+        loginCompletionJob = null
+        authController.reset()
         addingFrom = null
         changeAccount(from)
     }
 
     fun onLoggedIn() {
-        viewModelScope.launch {
+        val epoch = authController.currentResetEpoch()
+        loginCompletionJob?.cancel()
+        loginCompletionJob = viewModelScope.launch {
             repo.demo = false
-            repo.finishLogin()?.let { DebugLog.kv("auth", "profile_after_login_failed", "error" to it.javaClass.simpleName) }
-            addingFrom = null
-            enterAccount()
+            runLoginCompletion(
+                authController = authController,
+                expectedResetEpoch = epoch,
+                finishLogin = { repo.finishLogin() },
+                isLoggedIn = { repo.isLoggedIn },
+                onError = { err ->
+                    DebugLog.kv("auth", "profile_after_login_failed", "error" to err.javaClass.simpleName)
+                },
+                onSuccess = {
+                    app.local.authExpiryNotice = null
+                    authExpiryNotice = null
+                    addingFrom = null
+                    enterAccount()
+                },
+            )
         }
     }
 
     fun enableDemo() {
+        loginCompletionJob?.cancel()
+        loginCompletionJob = null
+        authController.reset()
+        app.local.authExpiryNotice = null
+        authExpiryNotice = null
         // debug 包有真实内容快照时优先用快照，否则用合成数据
         runCatching {
             app.assets.open("demo_snapshot.json").bufferedReader().use { r ->
@@ -635,8 +731,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (repo.demo || !loggedIn || repo.isLoggedIn || addingFrom != null || switching?.isActive == true) return
         val expired = accounts.firstOrNull { it.id == repo.accountId }
         val next = repo.accounts().firstOrNull { it.loggedIn }
+        val expiredName = expired?.nickname?.ifEmpty { null } ?: "原账号"
+        if (next == null) {
+            val notice = AuthExpiryNotice(accountNickname = expiredName, expiredAtMs = System.currentTimeMillis())
+            app.local.authExpiryNotice = notice
+            authExpiryNotice = notice
+        }
         changeAccount(next?.id) {
-            if (next != null) player.messages.value = "「${expired?.nickname?.ifEmpty { null } ?: "原账号"}」登录已过期，已切换到「${next.nickname.ifEmpty { "小宇宙账号" }}」"
+            if (next != null) player.messages.value = "「$expiredName」登录已过期，已切换到「${next.nickname.ifEmpty { "小宇宙账号" }}」"
         }
     }
 
@@ -656,6 +758,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        authController.reset()
         player.release()
     }
 
@@ -683,6 +786,47 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             shows ?: return
             shows.updateItem(pid) { it.copy(starred = starred) }
             shows.refreshSilent(cancelInFlight = true)
+        }
+    }
+}
+
+internal suspend fun runLoginCompletion(
+    authController: AuthSessionController,
+    expectedResetEpoch: Long,
+    finishLogin: suspend () -> Throwable?,
+    isLoggedIn: () -> Boolean,
+    onError: (Throwable) -> Unit = {},
+    onSuccess: () -> Unit,
+) {
+    val err = try {
+        finishLogin()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        e
+    }
+    coroutineContext.ensureActive()
+    if (!authController.isResetEpochCurrent(expectedResetEpoch)) return
+    if (err != null) onError(err)
+    when (val result = evaluateLoginCompletion(err, isLoggedIn())) {
+        LoginCompletionResult.Success -> {
+            if (!authController.isResetEpochCurrent(expectedResetEpoch)) return
+            authController.reset()
+            onSuccess()
+        }
+        is LoginCompletionResult.RetryCompletion -> {
+            authController.failAndRecover(
+                message = result.message,
+                retryCompletion = true,
+                expectedResetEpoch = expectedResetEpoch,
+            )
+        }
+        is LoginCompletionResult.RestartQr -> {
+            authController.failAndRecover(
+                message = result.message,
+                retryCompletion = false,
+                expectedResetEpoch = expectedResetEpoch,
+            )
         }
     }
 }

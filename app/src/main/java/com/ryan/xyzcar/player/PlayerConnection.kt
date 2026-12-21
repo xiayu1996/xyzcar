@@ -42,7 +42,10 @@ data class PlayerUi(
  * - 播放意图与多端同步全部收口到进程级唯一的 [PlaybackCoordinator]（服务侧）
  * - 自身仅负责绑定 MediaController、刷新进度显示与转发用户交互
  */
-class PlayerConnection(private val context: Context) {
+class PlayerConnection(
+    private val context: Context,
+    private val onPlaybackInitiated: () -> Unit = {},
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val app = App.instance
     private val coordinator = app.coordinator
@@ -174,15 +177,18 @@ class PlayerConnection(private val context: Context) {
     }
 
     fun play(ep: Episode) {
+        onPlaybackInitiated()
         coordinator.requestPlayEpisode(ep, origin = PlaybackSync.PlayOrigin.ExplicitEpisode)
     }
 
     /** 队列点播：仅在意图有效且音频可播后才回调 [onAccepted] 移除队列项 */
     fun playFromQueue(ep: Episode, onAccepted: () -> Unit) {
+        onPlaybackInitiated()
         coordinator.requestPlayEpisode(ep, origin = PlaybackSync.PlayOrigin.QueueNext, onAccepted = onAccepted)
     }
 
     fun playAt(ep: Episode, ms: Long) {
+        onPlaybackInitiated()
         coordinator.requestPlayAt(ep, ms)
     }
 
@@ -194,6 +200,7 @@ class PlayerConnection(private val context: Context) {
         if (activePlayback) {
             coordinator.requestPause()
         } else {
+            onPlaybackInitiated()
             coordinator.requestResume()
         }
         refresh()
@@ -206,7 +213,10 @@ class PlayerConnection(private val context: Context) {
         val c = controller
         if (c == null || c.mediaItemCount == 0) {
             val ep = _state.value.episode ?: app.local.lastPlayed?.episode
-            if (ep != null) coordinator.requestPlayAt(ep, ms)
+            if (ep != null) {
+                onPlaybackInitiated()
+                coordinator.requestPlayAt(ep, ms)
+            }
             return
         }
         c.seekTo(ms)
