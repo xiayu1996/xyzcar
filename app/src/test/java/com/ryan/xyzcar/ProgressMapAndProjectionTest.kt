@@ -347,6 +347,68 @@ class ProgressMapAndProjectionTest {
     }
 
     @Test
+    fun remoteReplayAfterFullFinishedCacheEvictionUpdatesRetainedProjection() = runBlocking {
+        val (repo, _, _) = newRepo()
+        val cap = Repository.MAX_PROGRESS_ENTRIES
+        val targetEid = "eTarget"
+        val initialEp = ep(targetEid, durationSec = 1800, progressSec = 0, finished = false)
+
+        var latestRelevant: Map<String, Repository.EpisodeProgress> = emptyMap()
+        var latestEpisode: Repository.EpisodeProgress? = null
+        val listJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(repo.progressFlow, setOf(targetEid)).collect { latestRelevant = it }
+        }
+        val epJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(repo.progressFlow, targetEid).collect { latestEpisode = it }
+        }
+
+        // 1. Target episode (1800s) is heard remotely to 1790s (finished)
+        repo.publishProgress(mapOf(targetEid to 1790), listOf(initialEp))
+        yield()
+        assertEquals(Repository.EpisodeProgress(1790, true), repo.progressFlow.value[targetEid])
+        assertEquals(Repository.EpisodeProgress(1790, true), latestRelevant[targetEid])
+        assertEquals(Repository.EpisodeProgress(1790, true), latestEpisode)
+        assertTrue(projectSubscriptionsInbox(listOf(initialEp), SubsFeedFilter.Todo, latestRelevant).isEmpty())
+
+        // 2. Write 600 unrelated remote finished records -> fills global cache with 500 finished entries
+        //    and evicts eTarget from global cache while page projection retains 1790s finished
+        val remoteFinished = (0 until 600).map { ep("remote-done-$it", durationSec = 1800) }
+        repo.publishProgress(remoteFinished.associate { it.eid to 1790 }, remoteFinished)
+        yield()
+        assertEquals(cap, repo.progressFlow.value.size)
+        assertFalse("eTarget should be evicted from global cache", targetEid in repo.progressFlow.value)
+        assertTrue("Global cache should be full of finished entries", repo.progressFlow.value.values.all { it.finished })
+        assertEquals(Repository.EpisodeProgress(1790, true), latestRelevant[targetEid])
+        assertEquals(Repository.EpisodeProgress(1790, true), latestEpisode)
+
+        // 3. Phone replays eTarget from 300s (unfinished); car refreshes and publishes 300s
+        val refreshedEp = ep(targetEid, durationSec = 1800, progressSec = 300, finished = false)
+        repo.publishProgress(mapOf(targetEid to 300), listOf(refreshedEp))
+        yield()
+
+        // Newly written 300s entry must NOT be immediately evicted before emitting _progressFlow
+        assertEquals(cap, repo.progressFlow.value.size)
+        assertEquals(Repository.EpisodeProgress(300, false), repo.progressFlow.value[targetEid])
+        assertEquals(Repository.EpisodeProgress(300, false), latestRelevant[targetEid])
+        assertEquals(Repository.EpisodeProgress(300, false), latestEpisode)
+
+        // Page projections must reflect 300s unfinished (Todo), NOT be overwritten by stale 1790s snapshot
+        val projectedTodo = projectSubscriptionsInbox(listOf(refreshedEp), SubsFeedFilter.Todo, latestRelevant)
+        assertEquals(1, projectedTodo.size)
+        assertEquals(300, projectedTodo.single().progressSec)
+        assertFalse(projectedTodo.single().finished)
+        assertTrue(projectedTodo.single().isTodo())
+
+        val projectedDetail = refreshedEp.withLiveProgress(latestRelevant)
+        assertEquals(300, projectedDetail.progressSec)
+        assertFalse(projectedDetail.finished)
+        assertTrue(projectedDetail.isTodo())
+
+        listJob.cancel()
+        epJob.cancel()
+    }
+
+    @Test
     fun publishProgressSuppressesIdenticalUpdates() {
         val (repo, _, _) = newRepo()
         val eps = listOf(ep("e1", durationSec = 1000), ep("e2", durationSec = 1000))

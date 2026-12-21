@@ -87,14 +87,24 @@ class Repository(
                 }
             }
             if (changed) {
-                evictIfNeededLocked()
+                evictIfNeededLocked(protectedEids = entries.keys)
                 _progressFlow.value = LinkedHashMap(progressCache)
             }
         }
     }
 
-    private fun evictIfNeededLocked() {
+    private fun evictIfNeededLocked(protectedEids: Set<String> = emptySet()) {
         if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, p) -> eid !in protectedEids && eid != activeLocalEid && !p.finished && eid !in localProgressEids }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, _) -> eid !in protectedEids && eid != activeLocalEid && eid !in localProgressEids }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        if (protectedEids.size < MAX_PROGRESS_ENTRIES) {
+            evictMatchingLocked { (eid, p) -> eid !in protectedEids && eid != activeLocalEid && !p.finished }
+            if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+            evictMatchingLocked { (eid, _) -> eid !in protectedEids && eid != activeLocalEid }
+            if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        }
         evictMatchingLocked { (eid, p) -> eid != activeLocalEid && !p.finished && eid !in localProgressEids }
         if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
         evictMatchingLocked { (eid, _) -> eid != activeLocalEid && eid !in localProgressEids }
