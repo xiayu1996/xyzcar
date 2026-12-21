@@ -52,13 +52,7 @@ sealed class Route(val key: String) {
 
 enum class NavDir { Forward, Back, TabUp, TabDown }
 
-fun errorText(e: Throwable): String = when (e) {
-    is AuthExpiredException -> e.message.orEmpty()
-    is com.ryan.xyzcar.data.api.ApiException -> e.message.orEmpty()
-    is com.ryan.xyzcar.data.api.ResponseFormatException -> e.message.orEmpty().ifEmpty { "返回内容格式异常" }
-    is IOException -> "网络不可用，请检查车机网络"
-    else -> "出错了：${e.message ?: e.javaClass.simpleName}"
-}
+fun errorText(e: Throwable): String = ErrorMapper.map(e).message
 
 internal sealed interface LoginCompletionResult {
     data object Success : LoginCompletionResult
@@ -104,10 +98,10 @@ internal fun transcriptErrorUi(e: Throwable): com.ryan.xyzcar.ui.components.Tran
         com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集暂时没有文字稿", retryable = false)
     is com.ryan.xyzcar.data.api.ResponseFormatException ->
         com.ryan.xyzcar.ui.components.TranscriptUi.None(
-            if (e.message?.contains("上限") == true) "文字稿体积过大，暂不支持加载" else "文字稿格式异常，暂不支持加载",
+            if (e.oversized || e.message?.contains("上限") == true) "文字稿体积过大，暂不支持加载" else "文字稿格式异常，暂不支持加载",
             retryable = false,
         )
-    else -> com.ryan.xyzcar.ui.components.TranscriptUi.None(errorText(e), retryable = true)
+    else -> com.ryan.xyzcar.ui.components.TranscriptUi.None(ErrorMapper.map(e).message, retryable = true)
 }
 
 class LoadHolder<T : Any>(
@@ -117,7 +111,9 @@ class LoadHolder<T : Any>(
 ) {
     var data by mutableStateOf<T?>(null)
     var loading by mutableStateOf(false)
-    var error by mutableStateOf<String?>(null)
+    var uiError by mutableStateOf<UiError?>(null)
+        private set
+    val error: String? get() = uiError?.message
     val listState = LazyListState()
     private var job: Job? = null
     private var loadSeq = 0L
@@ -133,7 +129,7 @@ class LoadHolder<T : Any>(
         if (loading && !force) return
         val seq = ++loadSeq
         job?.cancel()
-        loading = true; error = null
+        loading = true; uiError = null
         job = scope.launch {
             try {
                 val res = loader(force)
@@ -143,7 +139,8 @@ class LoadHolder<T : Any>(
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
-                error = errorText(e)
+                ErrorMapper.logDiagnostic("ui", "load_failed", e)
+                uiError = ErrorMapper.map(e)
             } finally {
                 if (seq == loadSeq) loading = false
             }
@@ -163,11 +160,12 @@ class LoadHolder<T : Any>(
                 val res = loader(true)
                 if (seq != loadSeq) return@launch
                 data = res
-                error = null
+                uiError = null
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
+                ErrorMapper.logDiagnostic("ui", "load_silent_failed", e)
             }
         }
     }
@@ -181,7 +179,9 @@ class PagedHolder<T>(
 ) {
     val items = mutableStateListOf<T>()
     var loading by mutableStateOf(false)
-    var error by mutableStateOf<String?>(null)
+    var uiError by mutableStateOf<UiError?>(null)
+        private set
+    val error: String? get() = uiError?.message
     var end by mutableStateOf(false)
     var loadedOnce by mutableStateOf(false)
     val listState = LazyListState()
@@ -205,24 +205,23 @@ class PagedHolder<T>(
     }
 
     fun refresh() {
-        key = null; end = false
         fetch(reset = true)
     }
 
     /** 失败后不自动重试，等用户点「重试」，否则断网或筛选不满一屏时会不停发请求 */
     fun loadMore() {
-        if (loading || end || !loadedOnce || error != null) return
+        if (loading || end || !loadedOnce || uiError != null) return
         fetch(reset = false)
     }
 
     /** 筛选自动补页时按波次拉取多页后统一补进度，仍遵守失败即停与手动重试语义 */
     fun loadMoreBatch(batchLoader: suspend (key: JsonElement?) -> Page<T>) {
-        if (loading || end || !loadedOnce || error != null) return
+        if (loading || end || !loadedOnce || uiError != null) return
         fetch(reset = false, pageLoader = batchLoader)
     }
 
     fun retry() {
-        error = null
+        uiError = null
         loadMore()
     }
 
@@ -253,11 +252,12 @@ class PagedHolder<T>(
                     key = page.loadMoreKey
                     end = page.loadMoreKey == null
                 }
-                error = null
+                uiError = null
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
+                ErrorMapper.logDiagnostic("ui", "page_silent_failed", e)
             }
         }
     }
@@ -265,7 +265,7 @@ class PagedHolder<T>(
     private fun fetch(reset: Boolean, pageLoader: suspend (key: JsonElement?) -> Page<T> = loader) {
         val seq = ++loadSeq
         job?.cancel()
-        loading = true; error = null
+        loading = true; uiError = null
         job = scope.launch {
             try {
                 val page = pageLoader(if (reset) null else key)
@@ -280,7 +280,8 @@ class PagedHolder<T>(
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
-                error = errorText(e)
+                ErrorMapper.logDiagnostic("ui", "page_load_failed", e, "reset" to reset)
+                uiError = ErrorMapper.map(e)
             } finally {
                 if (seq == loadSeq) loading = false
             }

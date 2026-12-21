@@ -663,6 +663,22 @@ fun ErrorBox(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
+fun ErrorBox(error: com.ryan.xyzcar.ui.UiError, onRetry: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    ) {
+        Text(error.title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+        if (error.hint.isNotBlank()) {
+            Text(error.hint, style = MaterialTheme.typography.bodyMedium, color = Xyz.sub)
+        }
+        Spacer(Modifier.height(Dims.gap - 6.dp))
+        BigButton("重试", tinted = true, onClick = onRetry)
+    }
+}
+
+@Composable
 fun EmptyBox(text: String) {
     Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
         Text(text, style = MaterialTheme.typography.titleMedium, color = Xyz.sub)

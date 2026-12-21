@@ -78,6 +78,8 @@ object NotificationPermissionGate {
 /** 二维码登录流程专用错误映射：始终返回固定中文提示，不透传原始异常或 JSON 片段 */
 internal fun qrErrorText(e: Throwable): String = when (e) {
     is com.ryan.xyzcar.data.api.AuthExpiredException -> "登录已过期，请重新扫码登录"
+    is com.ryan.xyzcar.data.api.AccountSwitchedException -> ErrorMapper.map(e).message
+    is com.ryan.xyzcar.data.api.ResponseFormatException -> ErrorMapper.map(e).message
     is com.ryan.xyzcar.data.api.ApiException -> e.message.orEmpty().ifBlank { "获取登录二维码失败，请稍后重试" }
     is java.io.IOException -> "网络不可用，请检查车机网络"
     else -> "获取登录二维码失败，请稍后重试"

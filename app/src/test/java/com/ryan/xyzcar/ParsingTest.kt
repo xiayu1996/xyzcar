@@ -258,13 +258,13 @@ class ParsingTest {
 
     @Test
     fun transcriptErrorUiMapsOversizedAndFormatErrorsNonRetryable() {
-        val oversized = ResponseFormatException("文字稿体积超过上限（${XyzParser.MAX_TRANSCRIPT_BYTES} 字节）")
+        val oversized = ResponseFormatException("文字稿体积超过上限（${XyzParser.MAX_TRANSCRIPT_BYTES} 字节）", oversized = true)
         assertEquals(TranscriptUi.None("文字稿体积过大，暂不支持加载", retryable = false), transcriptErrorUi(oversized))
-        assertEquals(oversized.message, errorText(oversized))
+        assertEquals("内容体积过大，暂不支持加载", errorText(oversized))
 
         val badFormat = ResponseFormatException("返回内容无法解析")
         assertEquals(TranscriptUi.None("文字稿格式异常，暂不支持加载", retryable = false), transcriptErrorUi(badFormat))
-        assertEquals("返回内容无法解析", errorText(badFormat))
+        assertEquals("返回内容格式异常，请稍后重试", errorText(badFormat))
 
         val apiErr = ApiException(404, "not found")
         assertEquals(TranscriptUi.None("这一集暂时没有文字稿", retryable = false), transcriptErrorUi(apiErr))
