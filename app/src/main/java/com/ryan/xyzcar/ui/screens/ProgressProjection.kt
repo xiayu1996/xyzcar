@@ -15,8 +15,17 @@ import com.ryan.xyzcar.ui.SubsFeedFilter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
+
+internal class RetainedProgress {
+    var map: Map<String, Repository.EpisodeProgress> = emptyMap()
+}
+
+internal class RetainedEpisodeProgress {
+    var value: Repository.EpisodeProgress? = null
+}
 
 /**
  * Extracts only the progress entries whose [Episode.eid] is in [eids].
@@ -25,30 +34,60 @@ import kotlinx.coroutines.flow.map
 internal fun projectRelevantProgress(
     allProgress: Map<String, Repository.EpisodeProgress>,
     eids: Set<String>,
+): Map<String, Repository.EpisodeProgress> =
+    mergeRelevantProgress(emptyMap(), allProgress, eids)
+
+/**
+ * Merges live [allProgress] into [previous] for [eids], retaining already-observed entries for the
+ * current page when they are evicted from the global 500-entry LRU cache.
+ *
+ * Explicit updates in [allProgress] always override [previous] (including seeks back to 0 or fresh
+ * server refreshes), removed [eids] are pruned, and an empty [allProgress] (account reset / logout)
+ * clears the retained snapshot.
+ */
+internal fun mergeRelevantProgress(
+    previous: Map<String, Repository.EpisodeProgress>,
+    allProgress: Map<String, Repository.EpisodeProgress>,
+    eids: Set<String>,
 ): Map<String, Repository.EpisodeProgress> {
-    if (allProgress.isEmpty() || eids.isEmpty()) return emptyMap()
+    if (eids.isEmpty() || allProgress.isEmpty()) return emptyMap()
     var result: HashMap<String, Repository.EpisodeProgress>? = null
     for (eid in eids) {
-        val p = allProgress[eid] ?: continue
+        val p = allProgress[eid] ?: previous[eid] ?: continue
         if (result == null) result = HashMap()
         result[eid] = p
     }
-    return result ?: emptyMap()
+    val next = result ?: emptyMap()
+    return if (next == previous) previous else next
 }
+
+internal fun mergeEpisodeProgress(
+    previous: Repository.EpisodeProgress?,
+    allProgress: Map<String, Repository.EpisodeProgress>,
+    eid: String,
+): Repository.EpisodeProgress? =
+    if (eid.isEmpty() || allProgress.isEmpty()) null
+    else allProgress[eid] ?: previous
 
 internal fun relevantProgressFlow(
     progressFlow: Flow<Map<String, Repository.EpisodeProgress>>,
     eids: Set<String>,
+    initial: Map<String, Repository.EpisodeProgress> = emptyMap(),
 ): Flow<Map<String, Repository.EpisodeProgress>> =
     if (eids.isEmpty()) flowOf(emptyMap())
-    else progressFlow.map { projectRelevantProgress(it, eids) }.distinctUntilChanged()
+    else progressFlow.runningFold(initial) { prev, all ->
+        mergeRelevantProgress(prev, all, eids)
+    }.drop(1).distinctUntilChanged()
 
 internal fun episodeProgressFlow(
     progressFlow: Flow<Map<String, Repository.EpisodeProgress>>,
     eid: String,
+    initial: Repository.EpisodeProgress? = null,
 ): Flow<Repository.EpisodeProgress?> =
     if (eid.isEmpty()) flowOf(null)
-    else progressFlow.map { it[eid] }.distinctUntilChanged()
+    else progressFlow.runningFold(initial) { prev, all ->
+        mergeEpisodeProgress(prev, all, eid)
+    }.drop(1).distinctUntilChanged()
 
 internal fun projectSubscriptionsInbox(
     items: List<Episode>,
@@ -99,17 +138,25 @@ internal fun rememberRelevantProgress(
     progressFlow: StateFlow<Map<String, Repository.EpisodeProgress>>,
     items: List<Episode>,
     enabled: Boolean = true,
+    retained: RetainedProgress = remember(progressFlow) { RetainedProgress() },
 ): Map<String, Repository.EpisodeProgress> {
-    val eids = remember(items, enabled) {
-        if (!enabled || items.isEmpty()) emptySet()
+    if (!enabled) return retained.map
+    val eids = remember(items) {
+        if (items.isEmpty()) emptySet()
         else items.mapTo(HashSet(items.size)) { it.eid }
     }
-    val scopedFlow = remember(progressFlow, eids) { relevantProgressFlow(progressFlow, eids) }
-    val state = remember(progressFlow, eids) {
-        mutableStateOf(projectRelevantProgress(progressFlow.value, eids))
+    val initial = remember(progressFlow, eids, retained) {
+        mergeRelevantProgress(retained.map, progressFlow.value, eids).also { retained.map = it }
     }
+    val scopedFlow = remember(progressFlow, eids, retained) {
+        relevantProgressFlow(progressFlow, eids, initial = initial)
+    }
+    val state = remember(progressFlow, eids, retained) { mutableStateOf(initial) }
     LaunchedEffect(scopedFlow) {
-        scopedFlow.collect { state.value = it }
+        scopedFlow.collect {
+            retained.map = it
+            state.value = it
+        }
     }
     return state.value
 }
@@ -118,13 +165,20 @@ internal fun rememberRelevantProgress(
 internal fun rememberEpisodeProgress(
     progressFlow: StateFlow<Map<String, Repository.EpisodeProgress>>,
     eid: String,
+    retained: RetainedEpisodeProgress = remember(progressFlow, eid) { RetainedEpisodeProgress() },
 ): Repository.EpisodeProgress? {
-    val scopedFlow = remember(progressFlow, eid) { episodeProgressFlow(progressFlow, eid) }
-    val state = remember(progressFlow, eid) {
-        mutableStateOf(if (eid.isEmpty()) null else progressFlow.value[eid])
+    val initial = remember(progressFlow, eid, retained) {
+        mergeEpisodeProgress(retained.value, progressFlow.value, eid).also { retained.value = it }
     }
+    val scopedFlow = remember(progressFlow, eid, retained) {
+        episodeProgressFlow(progressFlow, eid, initial = initial)
+    }
+    val state = remember(progressFlow, eid, retained) { mutableStateOf(initial) }
     LaunchedEffect(scopedFlow) {
-        scopedFlow.collect { state.value = it }
+        scopedFlow.collect {
+            retained.value = it
+            state.value = it
+        }
     }
     return state.value
 }

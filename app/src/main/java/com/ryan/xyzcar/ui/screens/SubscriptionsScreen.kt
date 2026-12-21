@@ -392,10 +392,12 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                 }
             } else {
                 val inboxSnapshot = rememberEpisodeSnapshot(inbox.items)
+                val inboxProgress = vm.holder("${AppViewModel.SUBS_INBOX_HOLDER_KEY}:progress") { RetainedProgress() }
                 val relevantProgress = rememberRelevantProgress(
                     progressFlow = vm.repo.progressFlow,
                     items = inboxSnapshot,
                     enabled = st.view == SubsView.Feed,
+                    retained = inboxProgress,
                 )
                 val shownInbox = remember(inboxSnapshot, st.filter, relevantProgress) {
                     projectSubscriptionsInbox(inboxSnapshot, st.filter, relevantProgress)

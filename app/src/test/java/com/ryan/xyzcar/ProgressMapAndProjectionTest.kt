@@ -13,6 +13,8 @@ import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.SubsFeedFilter
 import com.ryan.xyzcar.ui.screens.episodeProgressFlow
+import com.ryan.xyzcar.ui.screens.mergeEpisodeProgress
+import com.ryan.xyzcar.ui.screens.mergeRelevantProgress
 import com.ryan.xyzcar.ui.screens.projectHistoryItems
 import com.ryan.xyzcar.ui.screens.projectPodcastEpisodes
 import com.ryan.xyzcar.ui.screens.projectRelevantProgress
@@ -215,24 +217,33 @@ class ProgressMapAndProjectionTest {
     }
 
     @Test
-    fun evictionProtectsActivePlayingAndFinishedEpisodesPast500Writes() {
+    fun evictionProtectsActivePlayingAndFinishedEpisodesPast500Writes() = runBlocking {
         val (repo, _, _) = newRepo()
         val cap = Repository.MAX_PROGRESS_ENTRIES
 
         val staleLocalDone = ep("eFinishedLocal", durationSec = 1800, progressSec = 0, finished = false)
         val staleRemoteDone = ep("eFinishedRemote", durationSec = 1800, progressSec = 0, finished = false)
         val stalePlaying = ep("ePlaying", durationSec = 1800, progressSec = 0, finished = false)
+        val inboxItems = listOf(staleLocalDone, staleRemoteDone, stalePlaying)
+        val inboxEids = inboxItems.map { it.eid }.toSet()
+
+        var latestRelevant: Map<String, Repository.EpisodeProgress> = emptyMap()
+        val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(repo.progressFlow, inboxEids).collect { latestRelevant = it }
+        }
 
         // 1. Mark eFinishedLocal finished locally, hydrate eFinishedRemote as finished, and start playing ePlaying
         repo.recordLocalProgress("eFinishedLocal", 1800, durationSec = 1800, finished = true)
         repo.publishProgress(mapOf("eFinishedRemote" to 1790), listOf(staleRemoteDone))
         repo.recordLocalProgress("ePlaying", 120, durationSec = 1800)
+        yield()
 
         // 2. Write 600 unrelated unfinished episodes across simulated pages (> 500 cap)
         for (page in 0 until 12) {
             val batch = (page * 50 until (page + 1) * 50).associate { "page-$it" to 30 }
             repo.publishProgress(batch)
         }
+        yield()
 
         val snapAfterUnfinished = repo.progressFlow.value
         assertEquals(cap, snapAfterUnfinished.size)
@@ -241,17 +252,15 @@ class ProgressMapAndProjectionTest {
         assertEquals(Repository.EpisodeProgress(1790, true), snapAfterUnfinished["eFinishedRemote"])
 
         // Stale inbox items must NOT revert to Todo or lose playing progress
-        val todoAfter = projectSubscriptionsInbox(
-            listOf(staleLocalDone, staleRemoteDone, stalePlaying),
-            SubsFeedFilter.Todo,
-            snapAfterUnfinished,
-        )
+        val todoAfter = projectSubscriptionsInbox(inboxItems, SubsFeedFilter.Todo, latestRelevant)
         assertEquals(listOf("ePlaying"), todoAfter.map { it.eid })
         assertEquals(120, todoAfter.single().progressSec)
 
-        // 3. Even if 600 unrelated *finished* remote episodes are hydrated, active playing & locally finished survive
+        // 3. Even if 600 unrelated *finished* remote episodes are hydrated, active playing & locally finished
+        // survive in the global map, and page-retained projection keeps eFinishedRemote finished (not Todo)
         val remoteFinishedEps = (0 until 600).map { ep("remote-done-$it", durationSec = 1800) }
         repo.publishProgress(remoteFinishedEps.associate { it.eid to 1790 }, remoteFinishedEps)
+        yield()
 
         val snapAfterFinished = repo.progressFlow.value
         assertEquals(cap, snapAfterFinished.size)
@@ -259,6 +268,82 @@ class ProgressMapAndProjectionTest {
         assertEquals(Repository.EpisodeProgress(1800, true), snapAfterFinished["eFinishedLocal"])
         assertFalse(staleLocalDone.withLiveProgress(snapAfterFinished).isTodo())
         assertEquals(120, stalePlaying.withLiveProgress(snapAfterFinished).progressSec)
+
+        // Page projection must retain eFinishedRemote as finished even after global LRU eviction
+        assertEquals(Repository.EpisodeProgress(1790, true), latestRelevant["eFinishedRemote"])
+        assertFalse(staleRemoteDone.withLiveProgress(latestRelevant).isTodo())
+        val todoAfterFinished = projectSubscriptionsInbox(inboxItems, SubsFeedFilter.Todo, latestRelevant)
+        assertEquals(listOf("ePlaying"), todoAfterFinished.map { it.eid })
+        assertEquals(120, todoAfterFinished.single().progressSec)
+
+        // Pagination / returning to screen with retained snapshot also preserves eFinishedRemote
+        val mergedAfterReturn = mergeRelevantProgress(
+            previous = latestRelevant,
+            allProgress = snapAfterFinished,
+            eids = inboxEids + "remote-done-599",
+        )
+        assertEquals(Repository.EpisodeProgress(1790, true), mergedAfterReturn["eFinishedRemote"])
+        assertEquals(Repository.EpisodeProgress(1790, true), mergedAfterReturn["remote-done-599"])
+        assertFalse(staleRemoteDone.withLiveProgress(mergedAfterReturn).isTodo())
+
+        collectorJob.cancel()
+    }
+
+    @Test
+    fun retainedProgressHonorsExplicitResetPruningAndAccountClear() = runBlocking {
+        val progressFlow = MutableStateFlow<Map<String, Repository.EpisodeProgress>>(
+            mapOf(
+                "e1" to Repository.EpisodeProgress(1790, true),
+                "e2" to Repository.EpisodeProgress(300, false),
+            ),
+        )
+        val listEmissions = mutableListOf<Map<String, Repository.EpisodeProgress>>()
+        val epEmissions = mutableListOf<Repository.EpisodeProgress?>()
+
+        val job1 = launch(start = CoroutineStart.UNDISPATCHED) {
+            relevantProgressFlow(progressFlow, setOf("e1", "e2")).collect { listEmissions += it }
+        }
+        val job2 = launch(start = CoroutineStart.UNDISPATCHED) {
+            episodeProgressFlow(progressFlow, "e1").collect { epEmissions += it }
+        }
+
+        assertEquals(1, listEmissions.size)
+        assertEquals(Repository.EpisodeProgress(1790, true), listEmissions.last()["e1"])
+        assertEquals(1, epEmissions.size)
+        assertEquals(Repository.EpisodeProgress(1790, true), epEmissions.last())
+
+        // Global LRU eviction removes e1 while other entries remain -> retained with ZERO new emissions
+        progressFlow.value = mapOf(
+            "e2" to Repository.EpisodeProgress(300, false),
+            "other" to Repository.EpisodeProgress(500, true),
+        )
+        yield()
+        assertEquals(1, listEmissions.size)
+        assertEquals(1, epEmissions.size)
+
+        // Explicit restart / seek back to 0 overrides retained finished state immediately
+        progressFlow.value = progressFlow.value + ("e1" to Repository.EpisodeProgress(0, false))
+        yield()
+        assertEquals(2, listEmissions.size)
+        assertEquals(Repository.EpisodeProgress(0, false), listEmissions.last()["e1"])
+        assertEquals(2, epEmissions.size)
+        assertEquals(Repository.EpisodeProgress(0, false), epEmissions.last())
+
+        // Pruning drops eids no longer on screen
+        val pruned = mergeRelevantProgress(listEmissions.last(), progressFlow.value, setOf("e2"))
+        assertEquals(setOf("e2"), pruned.keys)
+
+        // Account switch / logout emits emptyMap() -> clears retained snapshots
+        progressFlow.value = emptyMap()
+        yield()
+        assertEquals(3, listEmissions.size)
+        assertTrue(listEmissions.last().isEmpty())
+        assertEquals(3, epEmissions.size)
+        assertNull(epEmissions.last())
+        assertNull(mergeEpisodeProgress(Repository.EpisodeProgress(100, false), emptyMap(), "e1"))
+
+        job1.cancel()
+        job2.cancel()
     }
 
     @Test
