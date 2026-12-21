@@ -204,7 +204,7 @@ class XyzApi(
         val first = client.awaitExecuteAndRead(build(call))
         if (first.code == 401) {
             if (tokens.accountId != account) throw AccountSwitchedException()
-            refreshToken(sentToken, fast = fast)
+            refreshToken(sentToken)
             if (tokens.accountId != account) throw AccountSwitchedException()
             val second = client.awaitExecuteAndRead(build(call))
             if (second.code == 401) {
@@ -317,7 +317,7 @@ class XyzApi(
      * 免得接口本身不认 token 或 5xx / 断网时每个请求都去刷新；用单调时钟，不受车机改时间影响。
      * M9: 刷新事务在独立 [refreshScope] 内完整落盘新轮换的 refresh token，起播方超时取消等待时绝不丢失凭证。
      */
-    suspend fun refreshToken(staleAccess: String?, fast: Boolean = false) {
+    suspend fun refreshToken(staleAccess: String?) {
         val tx = refreshScope.async {
             refreshLock.withLock {
                 if (tokens.accessToken != staleAccess && tokens.accessToken != null) return@withLock // 别人已经刷新过
@@ -518,7 +518,6 @@ class XyzApi(
             title = d.str("title"),
             category = category,
             episodes = d.arr("items").mapObj { it.obj("item")?.let { e -> parseListEpisode(e) } }.filterNotNull(),
-            podcasts = emptyList(),
         )
     }
 

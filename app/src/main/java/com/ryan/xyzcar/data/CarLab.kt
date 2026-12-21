@@ -1,10 +1,8 @@
 package com.ryan.xyzcar.data
 
 import android.app.Activity
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -59,7 +57,7 @@ object CarLab {
     }
 
     fun launcherLabels(ctx: Context): String = runCatching {
-        ctx.packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName), 0)
+        ctx.packageManager.queryIntentActivitiesCompat(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName), 0)
             .joinToString(",") { "${it.activityInfo.name.substringAfterLast('.')}:${it.loadLabel(ctx.packageManager)}" }
     }.getOrElse { "error:${it.javaClass.simpleName}" }
 
