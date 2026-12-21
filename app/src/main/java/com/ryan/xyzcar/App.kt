@@ -11,9 +11,6 @@ import android.net.Network
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
@@ -36,9 +33,6 @@ class App : Application(), ImageLoaderFactory {
     lateinit var coordinator: PlaybackCoordinator
     /** 存活于整个应用进程，用于服务销毁时完成最后一次进度上报 */
     val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    /** 车机冷启动断网→联网时递增，通知播放器及时补发并拉取其他端最新进度 */
-    private val _networkReady = MutableStateFlow(0)
-    val networkReady: StateFlow<Int> = _networkReady.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -84,7 +78,6 @@ class App : Application(), ImageLoaderFactory {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     // 不在此处绕过仲裁盲目补发 pending；只发出网络就绪事件，由播放协调器统一先读后仲裁
-                    _networkReady.value = _networkReady.value + 1
                     coordinator.onNetworkAvailable()
                 }
             })

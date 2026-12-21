@@ -18,13 +18,6 @@ object Fmt {
         else -> "${sec / 3600} 小时 ${(sec % 3600) / 60} 分"
     }
 
-    fun remaining(durationSec: Int, progressSec: Int): String {
-        if (durationSec <= 0) return ""
-        if (progressSec <= 0) return minutes(durationSec)
-        if (progressSec >= durationSec - 30) return "已听完"
-        return "剩余 " + minutes(durationSec - progressSec)
-    }
-
     private val dateFmt = DateTimeFormatter.ofPattern("yyyy/MM/dd").withZone(ZoneId.systemDefault())
     fun date(iso: String): String {
         val t = runCatching { Instant.parse(iso) }.getOrNull() ?: return ""
