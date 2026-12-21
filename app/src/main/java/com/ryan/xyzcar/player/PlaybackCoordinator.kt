@@ -742,8 +742,9 @@ class PlaybackCoordinator(
     fun applyNoticeAction(noticeId: Long) {
         if (accountSwitching) return
         val cur = _notice.value ?: return
+        if (cur.id != noticeId) return
         val curSession = activeSession
-        if (cur.id != noticeId || cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId || curSession.writeEpoch != cur.writeEpoch) {
+        if (cur.accountEpoch != accountEpoch || curSession == null || curSession.sessionId != cur.sessionId || curSession.writeEpoch != cur.writeEpoch) {
             _notice.value = null
             return
         }
@@ -938,6 +939,8 @@ class PlaybackCoordinator(
                     postMessage("无法获取音频地址，请检查网络")
                     return@launch
                 }
+                val hadSameEpisodeError = e.mediaItemCount > 0 && e.currentEid == full.eid && e.hasError
+                val resumePosMs = if (hadSameEpisodeError && e.currentPositionMs > 0L) e.currentPositionMs else fallbackPosMs
                 e.flushBeforeSwitch(full.eid)
                 bindUnverifiedSession(
                     ep = full,
@@ -945,10 +948,10 @@ class PlaybackCoordinator(
                     remotePlayedAtMs = lastLocal?.remotePlayedAtMs ?: 0L,
                     remoteProgressSec = lastLocal?.remoteProgressSec ?: -1,
                 )
-                if (e.mediaItemCount > 0 && e.currentEid == full.eid && (!e.isIdle || e.hasError)) {
+                if (e.mediaItemCount > 0 && e.currentEid == full.eid && (!e.isIdle || hadSameEpisodeError)) {
                     e.playCurrent(resetToZero = e.isEnded)
                 } else {
-                    e.playEpisode(full, fallbackPosMs)
+                    e.playEpisode(full, resumePosMs)
                 }
                 if (res == null || res.retryable) ensureRetryLoopIfNeeded()
             } finally {

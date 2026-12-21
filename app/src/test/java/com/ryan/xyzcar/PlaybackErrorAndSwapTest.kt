@@ -603,4 +603,169 @@ class PlaybackErrorAndSwapTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun retryPlaybackNotice_weakNetworkTimeout_withCoordinatorBackedHasError_preservesCurrentPositionViaPlayCurrent() = runBlocking {
+        val store = FakeStore()
+        val ep1 = ep("e1")
+        // Stale LastPlayed is at 60s, while player has advanced to 185s before hitting a network error
+        store.lastPlayed = LastPlayed(ep1, 60_000L, 1f)
+        store.snapshotImpl = { _, _ -> throw IOException("tunnel offline") }
+        val (coord, scope) = newCoordinator(store)
+        // Mirror PlaybackService.engineAdapter.hasError coupling to coordinator.hasActivePlaybackError(currentEid)
+        val coupledEngine = object : PlaybackCoordinator.Engine {
+            override var isPlaying: Boolean = false
+            override var playWhenReady: Boolean = false
+            override var isIdle: Boolean = true
+            override var isEnded: Boolean = false
+            var rawExoError: Boolean = false
+            override val hasError: Boolean
+                get() = rawExoError && coord.hasActivePlaybackError(currentEid)
+            override var mediaItemCount: Int = 0
+            override var currentEid: String? = null
+            override var currentPositionMs: Long = 0L
+            override var currentSpeed: Float = 1f
+
+            var playCurrentCalls = 0
+            val playedLog = mutableListOf<Pair<String, Long>>()
+
+            override fun loadSilent(ep: Episode, positionMs: Long) {
+                currentEid = ep.eid
+                currentPositionMs = positionMs
+                mediaItemCount = 1
+                isIdle = true
+                isPlaying = false
+                playWhenReady = false
+                coord.clearPlaybackError()
+            }
+
+            override fun seekSilent(positionMs: Long) {
+                currentPositionMs = positionMs
+            }
+
+            override fun playEpisode(ep: Episode, positionMs: Long) {
+                currentEid = ep.eid
+                currentPositionMs = positionMs
+                mediaItemCount = 1
+                isIdle = false
+                isEnded = false
+                rawExoError = false
+                playWhenReady = true
+                isPlaying = true
+                playedLog += ep.eid to positionMs
+            }
+
+            override fun playCurrent(resetToZero: Boolean) {
+                playCurrentCalls++
+                if (resetToZero) currentPositionMs = 0L
+                rawExoError = false
+                isIdle = false
+                isEnded = false
+                playWhenReady = true
+                isPlaying = true
+            }
+
+            override fun pauseInternal() {
+                isPlaying = false
+                playWhenReady = false
+            }
+
+            override fun clearInternal() {
+                currentEid = null
+                currentPositionMs = 0L
+                mediaItemCount = 0
+                isPlaying = false
+                playWhenReady = false
+                isIdle = true
+                coord.clearPlaybackError()
+            }
+        }
+        try {
+            coord.attachEngine(coupledEngine)
+            delay(50)
+            // Player progressed to 185s, then ExoPlayer stopped on a network error (STATE_IDLE + playerError != null)
+            coupledEngine.currentPositionMs = 185_000L
+            coupledEngine.isPlaying = false
+            coupledEngine.playWhenReady = true
+            coupledEngine.isIdle = true
+            coupledEngine.rawExoError = true
+            coord.postPlaybackError("网络异常，播放已中断", eid = ep1.eid)
+            assertTrue("Expected coupled hasError == true before retry", coupledEngine.hasError)
+
+            val notice = coord.notice.value!!
+            coord.applyNoticeAction(notice.id)
+            delay(50)
+
+            assertEquals("Weak-network retry must resume via playCurrent", 1, coupledEngine.playCurrentCalls)
+            assertTrue("Weak-network retry must not fall back to playEpisode", coupledEngine.playedLog.isEmpty())
+            assertEquals("Playback position must not rewind to stale LastPlayed", 185_000L, coupledEngine.currentPositionMs)
+            assertTrue(coupledEngine.isPlaying)
+            assertFalse(coupledEngine.hasError)
+            assertEquals(WriteAuthority.Unverified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun applyNoticeAction_staleNoticeId_doesNotClearNewerConflictNotice() = runBlocking {
+        val store = FakeStore()
+        val engine = FakeEngine()
+        val ep1 = ep("e1")
+        val t1Iso = "2026-12-21T08:00:00.000Z"
+        val t2Iso = "2026-12-21T10:00:00.000Z"
+        val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+        val t2 = PlaybackSync.parseIsoMs(t2Iso)!!
+        store.lastPlayed = LastPlayed(
+            episode = ep1,
+            positionMs = 300_000L,
+            speed = 1f,
+            savedAt = t1,
+            remotePlayedAtMs = t1,
+            remoteProgressSec = 300,
+            verified = true,
+        )
+        store.snapshotImpl = { _, _ -> throw IOException("offline during cold attach") }
+        val (coord, scope) = newCoordinator(store)
+        try {
+            coord.onForeground()
+            coord.attachEngine(engine)
+            delay(50)
+            coord.bindUnverifiedSession(ep1, PlaybackSync.PlayOrigin.Resume, remotePlayedAtMs = t1, remoteProgressSec = 300)
+            engine.playEpisode(ep1, 300_000L)
+
+            // 1. Playback error posts a RetryPlayback notice
+            coord.postPlaybackError("网络异常，播放已中断", eid = ep1.eid)
+            val staleRetryNotice = coord.notice.value!!
+            assertEquals(SyncNotice.Action.RetryPlayback, staleRetryNotice.action)
+
+            // 2. Background reconcile replaces it with a newer SeekEarlier conflict notice
+            store.snapshotImpl = { eid, _ ->
+                Repository.RemoteSyncSnapshot(
+                    latest = PlaybackSync.RemotePlayed(ep1, progressSec = 120, playedAtMs = t2),
+                    queriedEids = setOfNotNull(eid, ep1.eid),
+                    rawProgressMap = mapOf(ep1.eid to (120 to t2Iso)),
+                )
+            }
+            coord.onAudioStartedPlaying()
+            delay(50)
+            val conflictNotice = coord.notice.value
+            assertNotNull("Expected SeekEarlier conflict notice", conflictNotice)
+            assertTrue(conflictNotice!!.action is SyncNotice.Action.SeekEarlier)
+            assertTrue(conflictNotice.id != staleRetryNotice.id)
+
+            // 3. Late click on the stale Retry notice id must NOT wipe the newer conflict notice
+            coord.applyNoticeAction(staleRetryNotice.id)
+            assertEquals("Newer conflict notice must remain active", conflictNotice, coord.notice.value)
+            assertEquals(0, engine.playCurrentCalls)
+
+            // 4. Clicking the newer conflict notice still applies SeekEarlier cleanly
+            coord.applyNoticeAction(conflictNotice.id)
+            assertNull(coord.notice.value)
+            assertEquals(120_000L, engine.currentPositionMs)
+            assertEquals(WriteAuthority.Verified, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
 }
