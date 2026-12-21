@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
@@ -92,6 +93,9 @@ fun Tab.icon(selected: Boolean): ImageVector = when (this) {
 fun MainLayout(vm: AppViewModel) {
     // 进度只在播放控件内读取，避免每 500ms 使整个导航布局失效。
     val player = vm.player.state.collectAsState()
+    val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
+    val positionMsState = remember { derivedStateOf { player.value.positionMs } }
+    val positionMsProvider = remember { { positionMsState.value } }
     val currentEid by vm.player.currentEid.collectAsState()
     val queue = remember(currentEid, vm.queueVersion) { vm.repo.queue }
     val queueSize = queue.size
@@ -160,9 +164,9 @@ fun MainLayout(vm: AppViewModel) {
     }
 
     val playbackBar = @Composable { modifier: Modifier ->
-        val ps = player.value
-        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier)
-        MiniPlayer(ps, queueSize, actions, modifier)
+        val ps = discretePlayer.value
+        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier, positionMsProvider = positionMsProvider)
+        MiniPlayer(ps, queueSize, actions, modifier, positionMsProvider = positionMsProvider)
     }
     val badgedTabs = if (vm.update.hasBadge) setOf(Tab.Me) else emptySet()
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
@@ -190,7 +194,7 @@ fun MainLayout(vm: AppViewModel) {
             exit = slideOutVertically(tween(220, easing = PlayerEase)) { it * 12 / 100 } + fadeOut(tween(180, easing = PlayerEase)),
         ) {
             Box(Modifier.fillMaxSize()) {
-                val ps = player.value
+                val ps = discretePlayer.value
                 val curEp = ps.episode
                 val trEid = curEp?.eid
                 // 补齐完整 shownotes 用于章节刻度与右侧简介面板（走 5 分钟缓存，不重复请求）
@@ -218,6 +222,7 @@ fun MainLayout(vm: AppViewModel) {
                     pane = vm.playerPane,
                     transcript = transcript,
                     transcriptSize = vm.transcriptSize,
+                    positionMs = positionMsState,
                 )
                 // 全屏顶部叠加列：AutoNextBanner 与 SyncNoticePill 纵向协同排布，互不遮挡且让开左上角「收起」按钮
                 Column(
@@ -230,6 +235,7 @@ fun MainLayout(vm: AppViewModel) {
                     AutoNextBanner(
                         ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext,
                         Modifier.fillMaxWidth(),
+                        positionMsProvider = positionMsProvider,
                     )
                     AnimatedVisibility(
                         visible = notice != null,
