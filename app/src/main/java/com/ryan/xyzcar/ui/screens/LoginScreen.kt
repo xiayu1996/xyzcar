@@ -31,10 +31,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,9 +78,9 @@ fun qrMatrix(text: String, ecc: ErrorCorrectionLevel = ErrorCorrectionLevel.M, m
 @Composable
 fun LoginScreen(vm: AppViewModel) {
     val lifecycle by vm.authController.state.collectAsState()
-    DisposableEffect(vm.authController) {
+    LifecycleStartEffect(vm.authController) {
         vm.authController.start()
-        onDispose { vm.authController.stop() }
+        onStopOrDispose { vm.authController.stop() }
     }
 
     val ready = lifecycle as? QrLifecycleState.Ready

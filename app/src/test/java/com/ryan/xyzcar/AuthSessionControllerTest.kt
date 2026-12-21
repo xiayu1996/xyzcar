@@ -1,9 +1,13 @@
 package com.ryan.xyzcar
 
+import com.ryan.xyzcar.data.Page
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.AuthSessionController
+import com.ryan.xyzcar.ui.LoadHolder
 import com.ryan.xyzcar.ui.NetworkMonitor
 import com.ryan.xyzcar.ui.NotificationPermissionGate
+import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.QrLifecycleState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -67,7 +71,7 @@ class AuthSessionControllerTest {
                     if (call == 1) throw IOException("offline")
                     expectedQr
                 },
-                pollQr = {
+                pollQr = { _, _ ->
                     pollGate.await()
                     XyzApi.QrState.WAITING
                 },
@@ -117,7 +121,7 @@ class AuthSessionControllerTest {
                     createCalls.incrementAndGet()
                     throw IOException("still flaky")
                 },
-                pollQr = { XyzApi.QrState.WAITING },
+                pollQr = { _, _ -> XyzApi.QrState.WAITING },
                 onConfirmed = {},
                 networkMonitor = network,
                 delayFn = {
@@ -167,7 +171,7 @@ class AuthSessionControllerTest {
                         else -> qr2
                     }
                 },
-                pollQr = { id ->
+                pollQr = { id, _ ->
                     pollCalls.incrementAndGet()
                     if (id == "qr-1") XyzApi.QrState.EXPIRED
                     else {
@@ -215,7 +219,14 @@ class AuthSessionControllerTest {
             val controller = AuthSessionController(
                 scope = scope,
                 createQr = { qr },
-                pollQr = { pollStates.removeFirstOrNull() ?: XyzApi.QrState.CONFIRMED },
+                pollQr = { _, commit ->
+                    val next = pollStates.removeFirstOrNull() ?: XyzApi.QrState.CONFIRMED
+                    if (next == XyzApi.QrState.CONFIRMED) {
+                        if (commit { true }) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                    } else {
+                        next
+                    }
+                },
                 onConfirmed = { confirmedCount.incrementAndGet() },
                 networkMonitor = network,
                 delayFn = {},
@@ -243,5 +254,190 @@ class AuthSessionControllerTest {
         assertFalse(NotificationPermissionGate.shouldRequest(sdkInt = 34, alreadyRequested = true, alreadyGranted = false))
         // Already granted: no need to prompt
         assertFalse(NotificationPermissionGate.shouldRequest(sdkInt = 34, alreadyRequested = false, alreadyGranted = true))
+    }
+
+    @Test
+    fun stalePollConfirmationAfterRefreshOrStopCannotCommitTokens() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true)
+            val qr1 = XyzApi.LoginQr("qr-1", "https://h5.example/1")
+            val qr2 = XyzApi.LoginQr("qr-2", "https://h5.example/2")
+            val createCount = AtomicInteger()
+            val savedTokens = AtomicInteger()
+            val confirmedCount = AtomicInteger()
+            var capturedStaleCommit: (((() -> Boolean) -> Boolean))? = null
+            val stalePollStarted = CompletableDeferred<Unit>()
+            val holdQr2Poll = CompletableDeferred<Unit>()
+
+            val controller = AuthSessionController(
+                scope = scope,
+                createQr = { if (createCount.incrementAndGet() == 1) qr1 else qr2 },
+                pollQr = { id, commit ->
+                    if (id == "qr-1") {
+                        capturedStaleCommit = commit
+                        stalePollStarted.complete(Unit)
+                        CompletableDeferred<Unit>().await()
+                        XyzApi.QrState.WAITING
+                    } else {
+                        holdQr2Poll.await()
+                        XyzApi.QrState.WAITING
+                    }
+                },
+                onConfirmed = { confirmedCount.incrementAndGet() },
+                networkMonitor = network,
+                delayFn = {},
+            )
+
+            controller.start()
+            stalePollStarted.await()
+
+            // Refresh advances generation; stale QR #1's commit callback must be rejected atomically
+            controller.refresh()
+            awaitUntil {
+                val s = controller.state.value
+                s is QrLifecycleState.Ready && s.qr == qr2
+            }
+
+            val committedAfterRefresh = capturedStaleCommit!!.invoke {
+                savedTokens.incrementAndGet()
+                true
+            }
+            assertFalse("Stale QR poll must not commit after refresh()", committedAfterRefresh)
+            assertEquals(0, savedTokens.get())
+            assertEquals(0, confirmedCount.get())
+
+            // Stop also invalidates generation
+            controller.stop()
+            val committedAfterStop = capturedStaleCommit!!.invoke {
+                savedTokens.incrementAndGet()
+                true
+            }
+            assertFalse("Stale QR poll must not commit after stop()", committedAfterStop)
+            assertEquals(0, savedTokens.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failAndRecoverRestoresRetryableStateAndRespectsBackgroundStop() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val network = FakeNetworkMonitor(online = true)
+            val createCount = AtomicInteger()
+            val qr1 = XyzApi.LoginQr("qr-1", "https://h5.example/1")
+            val qr2 = XyzApi.LoginQr("qr-2", "https://h5.example/2")
+            val holdQr2 = CompletableDeferred<Unit>()
+            lateinit var controller: AuthSessionController
+
+            controller = AuthSessionController(
+                scope = scope,
+                createQr = { if (createCount.incrementAndGet() == 1) qr1 else qr2 },
+                pollQr = { id, commit ->
+                    if (id == "qr-1") {
+                        if (commit { true }) XyzApi.QrState.CONFIRMED else XyzApi.QrState.EXPIRED
+                    } else {
+                        holdQr2.await()
+                        XyzApi.QrState.WAITING
+                    }
+                },
+                onConfirmed = {
+                    // Simulate finishLogin() failing (e.g. 401/network) while LoginScreen is still started
+                    controller.failAndRecover("登录校验失败，请重新扫码登录")
+                },
+                networkMonitor = network,
+                delayFn = {},
+                backoffScheduleMs = listOf(0L, 10L),
+            )
+
+            controller.start()
+            awaitUntil { controller.state.value is QrLifecycleState.Failed }
+
+            val failed = controller.state.value as QrLifecycleState.Failed
+            assertEquals("登录校验失败，请重新扫码登录", failed.message)
+            // Network callback was re-registered because UI is still started
+            assertEquals(2, network.registerCount)
+            assertEquals(1, network.unregisterCount)
+
+            // Connectivity event recovers to Ready(qr2)
+            network.emitAvailable()
+            awaitUntil {
+                val s = controller.state.value
+                s is QrLifecycleState.Ready && s.qr == qr2
+            }
+
+            // If UI stops (backgrounded) before failAndRecover, it must NOT re-register network callback
+            controller.stop()
+            assertEquals(2, network.unregisterCount)
+            controller.failAndRecover("后台失败")
+            assertEquals(2, network.registerCount)
+            assertTrue(controller.state.value is QrLifecycleState.Failed)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun loadHolderAndPagedHolderRefreshSilentRouteAuthExpired() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            // LoadHolder
+            val loadExpiredCount = AtomicInteger()
+            var loadMode = "ok"
+            val loadHolder = LoadHolder(
+                scope = scope,
+                onAuthExpired = { loadExpiredCount.incrementAndGet() },
+                loader = {
+                    when (loadMode) {
+                        "ok" -> "cached-value"
+                        "io" -> throw IOException("offline")
+                        else -> throw AuthExpiredException()
+                    }
+                },
+            )
+            loadHolder.load()
+            awaitUntil { loadHolder.data == "cached-value" && !loadHolder.loading }
+
+            loadMode = "io"
+            loadHolder.refreshSilent()
+            assertEquals(0, loadExpiredCount.get())
+            assertEquals("cached-value", loadHolder.data)
+
+            loadMode = "expired"
+            loadHolder.refreshSilent()
+            awaitUntil { loadExpiredCount.get() == 1 }
+            assertEquals("cached-value", loadHolder.data)
+
+            // PagedHolder
+            val pagedExpiredCount = AtomicInteger()
+            var pagedMode = "ok"
+            val pagedHolder = PagedHolder(
+                scope = scope,
+                onAuthExpired = { pagedExpiredCount.incrementAndGet() },
+                dedupeKey = { it },
+                loader = {
+                    when (pagedMode) {
+                        "ok" -> Page(listOf("item-1"), null)
+                        "io" -> throw IOException("offline")
+                        else -> throw AuthExpiredException()
+                    }
+                },
+            )
+            pagedHolder.refresh()
+            awaitUntil { pagedHolder.loadedOnce && !pagedHolder.loading }
+
+            pagedMode = "io"
+            pagedHolder.refreshSilent()
+            assertEquals(0, pagedExpiredCount.get())
+            assertEquals(listOf("item-1"), pagedHolder.items.toList())
+
+            pagedMode = "expired"
+            pagedHolder.refreshSilent()
+            awaitUntil { pagedExpiredCount.get() == 1 }
+            assertEquals(listOf("item-1"), pagedHolder.items.toList())
+        } finally {
+            scope.cancel()
+        }
     }
 }

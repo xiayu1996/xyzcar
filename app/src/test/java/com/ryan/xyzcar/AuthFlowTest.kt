@@ -171,53 +171,112 @@ class AuthFlowTest {
             MockResponse().setResponseCode(401).setBody("""{"code":21,"toast":"二维码已失效，请重新扫码登录","message":"qrcode expired"}"""),
         ))
         val a = api(t)
-        try { a.pollLoginQr("q1"); fail() } catch (e: ApiException) { assertTrue(e.message!!.contains("服务繁忙")) }
+        try {
+            a.pollLoginQr("q1")
+            fail()
+        } catch (e: ApiException) {
+            assertEquals(500, e.status)
+            assertEquals("服务暂时不可用，请稍后重试", e.message)
+        }
         assertEquals(XyzApi.QrState.EXPIRED, a.pollLoginQr("q1"))
     }
 
     @Test fun qrPollErrorsAreDriverSafeAndPreserveLastQrDiag() = runBlocking {
+        val logFile = java.io.File.createTempFile("qr_poll_diag_test", ".log")
+        com.ryan.xyzcar.data.DebugLog.initForTest(logFile)
+        try {
+            val t = MemTokens().apply { clear() }
+            qrResponses.addAll(listOf(
+                // Missing token on CONFIRMED
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("x-jike-test-header", "1")
+                    .addHeader("Set-Cookie", "sid=abc; Path=/")
+                    .setBody("""{"status":"CONFIRMED","extraField":"value","toast":"SECRET_TOAST_1","message":"SECRET_MSG_1"}"""),
+                // Unknown status
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"status":"MYSTERY_SECRET_STATE","debugKey":123,"toast":"SECRET_TOAST_2"}"""),
+                // Non-2xx with raw server toast & message
+                MockResponse()
+                    .setResponseCode(502)
+                    .setBody("""{"code":99,"toast":"SECRET_SERVER_TOAST_502","message":"SECRET_SERVER_MSG_502"}"""),
+            ))
+            val a = api(t)
+
+            val missingErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+            assertTrue(a.lastQrDiag.contains("HTTP 200"))
+            assertTrue(a.lastQrDiag.contains("headers=[x-jike-test-header]"))
+            assertTrue(a.lastQrDiag.contains("cookies=[sid]"))
+            assertTrue(a.lastQrDiag.contains("bodyKeys=[extraField]"))
+            assertEquals("手机已确认登录，但未收到登录凭证，请刷新二维码重试", missingErr.message)
+
+            val unknownErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+            assertTrue(a.lastQrDiag.contains("status=MYSTERY_SECRET_STATE"))
+            assertTrue(a.lastQrDiag.contains("bodyKeys=[debugKey]"))
+            assertEquals("扫码状态异常，请刷新二维码重试", unknownErr.message)
+
+            val httpErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
+            assertTrue(a.lastQrDiag.contains("HTTP 502"))
+            assertEquals("服务暂时不可用，请稍后重试", httpErr.message)
+
+            com.ryan.xyzcar.data.DebugLog.flush()
+            val logs = logFile.readText()
+            assertTrue("Expected allowlisted missing_token log, got: $logs", logs.contains("reason=missing_token http=200 status=CONFIRMED"))
+            assertTrue("Expected allowlisted unknown_status log, got: $logs", logs.contains("reason=unknown_status http=200 status=unknown"))
+            assertTrue("Expected allowlisted http_error log, got: $logs", logs.contains("reason=http_error http=502"))
+            for (forbidden in listOf(
+                "diag=",
+                "SECRET_TOAST_1",
+                "SECRET_MSG_1",
+                "SECRET_TOAST_2",
+                "MYSTERY_SECRET_STATE",
+                "SECRET_SERVER_TOAST_502",
+                "SECRET_SERVER_MSG_502",
+                "x-jike-test-header",
+                "extraField",
+                "debugKey",
+            )) {
+                assertTrue("DebugLog must not contain raw server string '$forbidden': $logs", !logs.contains(forbidden))
+            }
+        } finally {
+            com.ryan.xyzcar.data.DebugLog.initForTest(null)
+            logFile.delete()
+        }
+    }
+
+    @Test fun cancelledOrRejectedQrPollDoesNotCommitTokens() = runBlocking {
         val t = MemTokens().apply { clear() }
-        qrResponses.addAll(listOf(
-            // Missing token on CONFIRMED
-            MockResponse()
-                .setResponseCode(200)
-                .addHeader("x-jike-test-header", "1")
-                .addHeader("Set-Cookie", "sid=abc; Path=/")
-                .setBody("""{"status":"CONFIRMED","extraField":"value"}"""),
-            // Unknown status
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":"MYSTERY_STATE","debugKey":123}"""),
-            // Non-2xx without toast
-            MockResponse()
-                .setResponseCode(502)
-                .setBody("""{"code":99}"""),
-        ))
         val a = api(t)
 
-        val missingErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
-        assertTrue(a.lastQrDiag.contains("HTTP 200"))
-        assertTrue(a.lastQrDiag.contains("headers=[x-jike-test-header]"))
-        assertTrue(a.lastQrDiag.contains("cookies=[sid]"))
-        assertTrue(a.lastQrDiag.contains("bodyKeys=[extraField]"))
-        assertTrue("User message must not expose raw HTTP/headers/cookies/bodyKeys: ${missingErr.message}",
-            !missingErr.message.orEmpty().contains("HTTP") &&
-                !missingErr.message.orEmpty().contains("headers=") &&
-                !missingErr.message.orEmpty().contains("cookies=") &&
-                !missingErr.message.orEmpty().contains("bodyKeys="))
+        // 1. Atomic commit guard rejects stale session even if response already arrived
+        qrResponses.add(
+            MockResponse().setBody("""{"status":"CONFIRMED"}""")
+                .addHeader("x-jike-access-token", "stale-access")
+                .addHeader("x-jike-refresh-token", "stale-refresh"),
+        )
+        val state = a.pollLoginQr("q-stale") { false }
+        assertEquals(XyzApi.QrState.EXPIRED, state)
+        assertEquals(null, t.accessToken)
+        assertEquals(null, t.refreshToken)
 
-        val unknownErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
-        assertTrue(a.lastQrDiag.contains("status=MYSTERY_STATE"))
-        assertTrue(a.lastQrDiag.contains("bodyKeys=[debugKey]"))
-        assertTrue("User message must not expose raw diagnostics: ${unknownErr.message}",
-            !unknownErr.message.orEmpty().contains("HTTP") &&
-                !unknownErr.message.orEmpty().contains("MYSTERY_STATE") &&
-                !unknownErr.message.orEmpty().contains("bodyKeys="))
-
-        val httpErr = runCatching { a.pollLoginQr("q1") }.exceptionOrNull() as ApiException
-        assertTrue(a.lastQrDiag.contains("HTTP 502"))
-        assertTrue("User message must not expose raw HTTP status code: ${httpErr.message}",
-            !httpErr.message.orEmpty().contains("HTTP 502"))
+        // 2. Cancelling coroutine cancels underlying OkHttp call promptly and never commits tokens
+        qrResponses.add(
+            MockResponse()
+                .setHeadersDelay(5, java.util.concurrent.TimeUnit.SECONDS)
+                .setBody("""{"status":"CONFIRMED"}""")
+                .addHeader("x-jike-access-token", "late-access")
+                .addHeader("x-jike-refresh-token", "late-refresh"),
+        )
+        val job = async(kotlinx.coroutines.Dispatchers.IO) { a.pollLoginQr("q-slow") }
+        kotlinx.coroutines.delay(100)
+        val cancelStart = System.nanoTime()
+        job.cancel()
+        job.join()
+        val cancelElapsedMs = (System.nanoTime() - cancelStart) / 1_000_000
+        assertTrue("Cancelling QR poll should abort OkHttp promptly, took ${cancelElapsedMs}ms", cancelElapsedMs < 2_000)
+        assertEquals(null, t.accessToken)
+        assertEquals(null, t.refreshToken)
     }
 
     @Test fun syncProgressAndPlayedHistoryPayloads() = runBlocking {

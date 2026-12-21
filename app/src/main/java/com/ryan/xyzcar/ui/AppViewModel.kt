@@ -85,13 +85,19 @@ class LoadHolder<T : Any>(
 
     fun ensureLoaded() { if (data == null && !loading) load() }
 
-    /** 回到前台 / 多端同步后静默刷新：不闪骨架屏，失败时保留旧数据 */
+    /** 回到前台 / 多端同步后静默刷新：不闪骨架屏，失败时保留旧数据；401 登录过期交由统一恢复流程处理 */
     fun refreshSilent() {
         if (loading) return
         if (data == null) { load(force = true); return }
         job?.cancel()
         job = scope.launch {
-            runCatching { loader(true) }.onSuccess { data = it; error = null }
+            try {
+                data = loader(true)
+                error = null
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is AuthExpiredException) onAuthExpired()
+            }
         }
     }
 }
@@ -129,13 +135,14 @@ class PagedHolder<T>(
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
 
-    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容 */
+    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容；401 登录过期交由统一恢复流程处理 */
     fun refreshSilent() {
         if (loading) return
         if (!loadedOnce) { refresh(); return }
         scope.launch {
-            runCatching { loader(null) }.onSuccess { page ->
-                if (page.items.isEmpty()) return@onSuccess
+            try {
+                val page = loader(null)
+                if (page.items.isEmpty()) return@launch
                 val seen = HashSet<String>()
                 val fresh = page.items.filter { seen.add(dedupeKey(it)) }
                 val tail = items.filter { seen.add(dedupeKey(it)) }
@@ -147,6 +154,9 @@ class PagedHolder<T>(
                     end = page.loadMoreKey == null
                 }
                 error = null
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is AuthExpiredException) onAuthExpired()
             }
         }
     }
@@ -180,7 +190,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val authController = AuthSessionController(
         scope = viewModelScope,
         createQr = { repo.api.createLoginQr() },
-        pollQr = { id -> repo.api.pollLoginQr(id) },
+        pollQr = { id, commit -> repo.api.pollLoginQr(id, commit) },
         onConfirmed = ::onLoggedIn,
         networkMonitor = ConnectivityNetworkMonitor(application),
     )
@@ -470,6 +480,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var switching: Job? = null
+    private var loginCompletionJob: Job? = null
 
     init {
         // 迁移来的账号缺 uid / 昵称：补取一次，账号列表才有名字，过期重扫也能并回原账号
@@ -531,24 +542,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelAddAccount() {
         val from = addingFrom ?: return
+        loginCompletionJob?.cancel()
+        loginCompletionJob = null
         authController.stop()
         addingFrom = null
         changeAccount(from)
     }
 
     fun onLoggedIn() {
-        authController.stop()
-        app.local.authExpiryNotice = null
-        authExpiryNotice = null
-        viewModelScope.launch {
+        loginCompletionJob?.cancel()
+        loginCompletionJob = viewModelScope.launch {
             repo.demo = false
-            repo.finishLogin()?.let { DebugLog.kv("auth", "profile_after_login_failed", "error" to it.javaClass.simpleName) }
-            addingFrom = null
-            enterAccount()
+            val err = try {
+                repo.finishLogin()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                e
+            }
+            if (err != null) {
+                DebugLog.kv("auth", "profile_after_login_failed", "error" to err.javaClass.simpleName)
+            }
+            if (repo.isLoggedIn) {
+                authController.stop()
+                app.local.authExpiryNotice = null
+                authExpiryNotice = null
+                addingFrom = null
+                enterAccount()
+            } else {
+                val message = err?.let(::errorText)?.takeIf { it.isNotBlank() }
+                    ?: "登录校验失败，请重新扫码登录"
+                authController.failAndRecover(message)
+            }
         }
     }
 
     fun enableDemo() {
+        loginCompletionJob?.cancel()
+        loginCompletionJob = null
         authController.stop()
         app.local.authExpiryNotice = null
         authExpiryNotice = null
