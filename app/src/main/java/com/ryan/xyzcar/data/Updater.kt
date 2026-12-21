@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -72,14 +73,18 @@ class Updater(
     }
 
     fun download(r: Release, onProgress: (Float) -> Unit): File {
+        if (!isValidTag(r.tag)) throw IOException("版本号格式不对")
         dir.mkdirs()
         val out = File(dir, r.apkName)
+        val part = File(dir, r.apkName + ".part")
+        if (!isConfinedTo(out, dir) || !isConfinedTo(part, dir)) throw IOException("文件路径非法")
         dir.listFiles()?.filter { it.isFile && it.name != out.name }?.forEach { it.delete() }
         return trySources { s ->
-            val url = "${s.downloadBase}/${r.tag}/${r.apkName}"
-            val expected = parseSha(get("$url.sha256")) ?: throw IOException("校验文件格式不对")
+            val baseUrl = s.downloadBase.toHttpUrl()
+            val url = baseUrl.newBuilder().addPathSegment(r.tag).addPathSegment(r.apkName).build().toString()
+            val shaUrl = baseUrl.newBuilder().addPathSegment(r.tag).addPathSegment("${r.apkName}.sha256").build().toString()
+            val expected = parseSha(get(shaUrl)) ?: throw IOException("校验文件格式不对")
             if (out.exists() && sha256(out) == expected) return@trySources out.also { onProgress(1f) }
-            val part = File(dir, r.apkName + ".part")
             val actual = fetchTo(url, part, onProgress)
             if (actual != expected) {
                 part.delete()
@@ -174,8 +179,15 @@ class Updater(
             }
         }.getOrDefault(emptyList())
 
+        private val VALID_TAG = Regex("\\Av\\d+\\.\\d+\\.\\d+\\z")
+
+        fun isValidTag(tag: String): Boolean = VALID_TAG.matches(tag)
+
+        internal fun isConfinedTo(file: File, baseDir: File): Boolean =
+            file.canonicalFile.parentFile == baseDir.canonicalFile
+
         private fun parseReleaseObj(o: JsonObject): Release? {
-            val tag = o["tag_name"]?.jsonPrimitive?.content?.takeIf { it.startsWith("v") } ?: return null
+            val tag = o["tag_name"]?.jsonPrimitive?.content?.takeIf(::isValidTag) ?: return null
             val raw = o["body"]?.jsonPrimitive?.content.orEmpty()
             return Release(tag, cleanNotes(raw, tag))
         }

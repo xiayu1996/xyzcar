@@ -1,5 +1,6 @@
 package com.ryan.xyzcar
 
+import com.ryan.xyzcar.data.PublicFiles
 import com.ryan.xyzcar.data.Updater
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -206,6 +207,114 @@ class UpdaterTest {
             u.download(Updater.Release("v0.0.3", "")) {}; fail()
         } catch (e: IOException) {
             assertEquals("", e.message)
+        }
+    }
+
+    @Test fun parseRejectsTraversalAndNonSemverTags() {
+        val badTags = listOf(
+            "v999.0.0\\..\\..\\..\\..\\..\\..\\..\\TEST_OWNER\\TEST_REPO\\releases\\download\\v1\\marker",
+            "v999.0.0/../../TEST_ESCAPE",
+            "v1.2.3/../evil",
+            "v1.2.3\\..\\evil",
+            "v1.2.3/extra",
+            "v1.2.3\\extra",
+            "v1.2.3?foo=bar",
+            "v1.2.3#frag",
+            "v1.2.3 ",
+            "v1.2.3\n",
+            "v1.2",
+            "1.2.3",
+            "v",
+            "",
+        )
+        for (tag in badTags) {
+            assertFalse("tag should be rejected: $tag", Updater.isValidTag(tag))
+            val escaped = tag.replace("\\", "\\\\").replace("\n", "\\n")
+            assertNull("parseLatest should reject: $tag", Updater.parseLatest("""{"tag_name":"$escaped","body":"test"}"""))
+            assertTrue("parseReleases should reject: $tag", Updater.parseReleases("""[{"tag_name":"$escaped","body":"test"}]""").isEmpty())
+        }
+
+        // Exact proof case from security verification
+        val slashRel = Updater.parseLatest("""{"tag_name":"v999.0.0/../../TEST_ESCAPE","body":"test"}""")
+        assertNull(slashRel)
+
+        // Valid tags continue to be accepted
+        val valid = Updater.parseLatest("""{"tag_name":"v0.1.4","body":"### 新功能\n- 测试"}""")
+        assertEquals("v0.1.4", valid?.tag)
+        val validList = Updater.parseReleases("""[{"tag_name":"v999.0.0/../../TEST_ESCAPE","body":"bad"},{"tag_name":"v0.1.4","body":"ok"}]""")
+        assertEquals(listOf("v0.1.4"), validList.map { it.tag })
+    }
+
+    @Test fun checkRejectsBackslashTraversalTagFromProof() {
+        val traversalTag = "v999.0.0\\..\\..\\..\\..\\..\\..\\..\\TEST_OWNER\\TEST_REPO\\releases\\download\\v1\\marker"
+        val escaped = traversalTag.replace("\\", "\\\\")
+        val maliciousLatest = """{"tag_name":"$escaped","body":"test"}"""
+        val maliciousList = """[$maliciousLatest]"""
+        var downloadedOtherRepo = false
+        gitee.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/releases?per_page=20" -> MockResponse().setBody(maliciousList)
+                request.path == "/releases/latest" -> MockResponse().setBody(maliciousLatest)
+                request.path?.contains("TEST_OWNER") == true -> {
+                    downloadedOtherRepo = true
+                    MockResponse().setBody(sha)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val u = Updater(
+            OkHttpClient(),
+            dir,
+            listOf(Updater.Source("Gitee", gitee.url("/releases/latest").toString(), gitee.url("/dl").toString().trimEnd('/'))),
+        )
+        try {
+            u.check("0.1.4")
+            fail("Expected check() to reject traversal tag")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("返回内容不对"))
+        }
+        assertFalse(downloadedOtherRepo)
+    }
+
+    @Test fun downloadRejectsInvalidTagsWithoutNetworkOrFileAccess() {
+        serve(gitee)
+        serve(github)
+        val u = updater()
+        val badTags = listOf(
+            "v999.0.0\\..\\..\\..\\..\\..\\..\\..\\TEST_OWNER\\TEST_REPO\\releases\\download\\v1\\marker",
+            "v999.0.0/../../TEST_ESCAPE",
+            "v0.0.3?x=1",
+            "v0.0.3#frag",
+            "v0.0.3\n",
+        )
+        for (tag in badTags) {
+            try {
+                u.download(Updater.Release(tag, "")) {}
+                fail("Expected download() to reject tag: $tag")
+            } catch (e: IOException) {
+                assertTrue(e.message!!.contains("版本号格式不对"))
+            }
+        }
+        assertEquals(0, gitee.requestCount)
+        assertEquals(0, github.requestCount)
+        assertEquals(emptyList<String>(), dir.list()?.toList().orEmpty())
+    }
+
+    @Test fun publicFilesRejectsPathSeparatorsAndTraversal() {
+        assertTrue(PublicFiles.isSafeFileName("xyzcar-0.1.4.apk"))
+        assertTrue(PublicFiles.isSafeFileName("xyzcar-report-1221-002347.txt"))
+        val resolved = PublicFiles.resolveConfinedFile(dir, "xyzcar-0.1.4.apk")
+        assertEquals(File(dir, "xyzcar-0.1.4.apk").canonicalFile, resolved.canonicalFile)
+
+        val badNames = listOf("", " ", ".", "..", "../escape.apk", "..\\escape.apk", "sub/file.apk", "sub\\file.apk", "a..b.apk")
+        for (name in badNames) {
+            assertFalse("name should be rejected: $name", PublicFiles.isSafeFileName(name))
+            try {
+                PublicFiles.resolveConfinedFile(dir, name)
+                fail("Expected resolveConfinedFile to reject: $name")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
         }
     }
 }

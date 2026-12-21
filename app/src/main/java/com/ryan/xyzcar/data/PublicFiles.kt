@@ -6,13 +6,31 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 
 /** 车机不让本应用直接装更新包、也没法用数据线拷文件，靠「文件管理」看得到的下载目录和 U 盘中转 */
 object PublicFiles {
     const val DIR = "xyzcar"
 
+    internal fun isSafeFileName(name: String): Boolean =
+        name.isNotBlank() &&
+            name != "." &&
+            name != ".." &&
+            !name.contains('/') &&
+            !name.contains('\\') &&
+            !name.contains("..") &&
+            !name.contains('\u0000')
+
+    internal fun resolveConfinedFile(dir: File, name: String): File {
+        if (!isSafeFileName(name)) throw IllegalArgumentException("非法文件名")
+        val target = File(dir, name)
+        if (target.canonicalFile.parentFile != dir.canonicalFile) throw IOException("文件路径非法")
+        return target
+    }
+
     fun save(ctx: Context, name: String, mime: String, write: (OutputStream) -> Unit): List<String> {
+        require(isSafeFileName(name)) { "非法文件名" }
         val out = mutableListOf<String>()
         runCatching { saveToDownloads(ctx, name, mime, write) }
             .onSuccess { if (it) out += "下载/$DIR/$name" }
@@ -21,7 +39,7 @@ object PublicFiles {
         ctx.getExternalFilesDirs(null).drop(1).filterNotNull().forEach { dir ->
             runCatching {
                 dir.mkdirs()
-                File(dir, name).outputStream().use(write)
+                resolveConfinedFile(dir, name).outputStream().use(write)
                 out += "U 盘或 SD 卡/Android/data/${ctx.packageName}/files/$name"
             }.onFailure { DebugLog.kv("files", "volume_error", "error" to "${it.javaClass.simpleName}:${it.message}") }
         }
