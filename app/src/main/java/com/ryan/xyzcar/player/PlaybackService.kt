@@ -2,9 +2,11 @@ package com.ryan.xyzcar.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
+import android.os.Process
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -23,6 +25,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -160,7 +163,8 @@ class PlaybackService : MediaLibraryService() {
 
     private val episodes = EpisodeReader()
     private val voiceBoost = VoiceBoostController()
-    private val externalSelectionGate = ExternalSelectionGate(SystemClock::elapsedRealtime)
+    private val pendingExternalSelection = PendingExternalSelection(SystemClock::elapsedRealtime)
+    private val pendingFutures = java.util.Collections.synchronizedSet(HashSet<ListenableFuture<*>>())
     private lateinit var mediaLibrary: CarMediaLibrary
     private var session: MediaLibrarySession? = null
     private lateinit var exo: ExoPlayer
@@ -171,6 +175,9 @@ class PlaybackService : MediaLibraryService() {
     private val playbackDataListener = object : LocalStore.PlaybackDataListener {
         override fun onLastPlayedChanged() = notifyLibraryChildrenChanged(CarMediaLibrary.RESUME_ID)
         override fun onQueueChanged() = notifyLibraryChildrenChanged(CarMediaLibrary.QUEUE_ID)
+    }
+    private val recentHistoryListener: () -> Unit = {
+        notifyLibraryChildrenChanged(CarMediaLibrary.HISTORY_ID)
     }
 
     /** 使用单调时钟管理节流与首报延迟，彻底免疫系统改时与初始值 0 导致的 1 秒误报 */
@@ -346,10 +353,10 @@ class PlaybackService : MediaLibraryService() {
 
         mediaLibrary = CarMediaLibrary(
             isAuthenticated = { app.tokens.isLoggedIn || app.repo.demo },
-            activeAccountKey = { if (app.repo.demo) "demo" else app.tokens.activeId },
             readLastPlayed = { app.local.lastPlayed },
             readQueue = { app.local.queue },
-            loadRecentHistory = { app.repo.history(null, force = false).items },
+            readRecentHistory = { app.repo.cachedRecentHistory() },
+            initialMounted = !coordinator.isAccountSwitching,
         )
 
         val openApp = PendingIntent.getActivity(
@@ -359,18 +366,16 @@ class PlaybackService : MediaLibraryService() {
         val carPlayer = CarPlayer(
             player = exo,
             swapAuto = { swapAuto() },
-            onExternalPlay = {
-                if (!externalSelectionGate.consumePlay()) coordinator.onExternalPlayCommand()
-            },
+            onExternalPlay = { handleExternalPlay() },
             onExternalPause = {
-                externalSelectionGate.clear()
+                pendingExternalSelection.clear()
                 coordinator.requestPause()
             },
             onExternalSeek = { pendingUserSeek = true },
-            onExternalSetMediaItems = { externalSelectionGate.consumeSetMediaItems() },
+            onExternalSetMediaItems = { pendingExternalSelection.consumeSetMediaItems() },
+            onExternalPrepare = { pendingExternalSelection.consumePrepare() },
             allowExternalPrepare = {
-                !externalSelectionGate.shouldAbsorbPrepare() &&
-                    (coordinator.activeSession?.authority != WriteAuthority.Unverified || exo.playWhenReady)
+                coordinator.activeSession?.authority != WriteAuthority.Unverified || exo.playWhenReady
             },
         )
         session = MediaLibrarySession.Builder(this, carPlayer, SessionCallback())
@@ -378,6 +383,7 @@ class PlaybackService : MediaLibraryService() {
             .build()
 
         app.local.addPlaybackDataListener(playbackDataListener)
+        app.repo.addRecentHistoryListener(recentHistoryListener)
 
         // 挂载到进程级唯一协调器：静默挂元数据（不提前 prepare），由协调器统一先读后仲裁同步
         coordinator.attachEngine(engineAdapter)
@@ -412,9 +418,12 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** 先在旧账号名下存续播点；仅当该会话具备写权限且本端真实产生过新进度时才写入并尝试上报 */
+    /** 先在旧账号名下存续播点；切号开始立即停用媒体库浏览与点播，防止 5s 刷盘窗口泄漏旧账号内容 */
     suspend fun detachAccount() {
         val app = App.instance
+        pendingExternalSelection.clear()
+        mediaLibrary.beginAccountChange()
+        notifyBrowseTreeChanged()
         val s = currentSession() ?: trackedSession
         val ep = currentEpisode() ?: trackedEpisode
         val pos = if (currentEpisode() != null) exo.currentPosition.coerceAtLeast(0L) else trackedPositionMs
@@ -439,8 +448,6 @@ class PlaybackService : MediaLibraryService() {
         planJob?.cancel(); plannedFor = null; AutoNext.reset()
         coordinator.onAccountChanging()
         engineAdapter.clearInternal()
-        mediaLibrary.clearAccountCache()
-        notifyBrowseTreeChanged()
         if (pendingItem != null) {
             kotlinx.coroutines.withTimeoutOrNull(5_000) {
                 app.repo.uploadVerifiedProgress(pendingItem, account) { account == app.tokens.activeId }
@@ -449,14 +456,74 @@ class PlaybackService : MediaLibraryService() {
     }
 
     fun attachAccount() {
-        mediaLibrary.clearAccountCache()
+        pendingExternalSelection.clear()
+        mediaLibrary.finishAccountChange(mounted = true)
         coordinator.onAccountAttached()
         notifyBrowseTreeChanged()
     }
 
-    fun notifyAccountChanged() {
-        mediaLibrary.clearAccountCache()
+    /** 退出最后一个账号或切到未登录态：保持未挂载并无条件通知订阅方刷新为空树 */
+    fun notifyAccountLoggedOut() {
+        pendingExternalSelection.clear()
+        mediaLibrary.finishAccountChange(mounted = false)
         notifyBrowseTreeChanged()
+    }
+
+    fun notifyAccountChanged() {
+        pendingExternalSelection.clear()
+        mediaLibrary.finishAccountChange(mounted = true)
+        notifyBrowseTreeChanged()
+    }
+
+    private fun handleExternalPlay() {
+        val callerKey = session?.controllerForCurrentRequest?.let(::controllerKey)
+        val pendingMediaId = pendingExternalSelection.consumeForPlay(
+            controllerKey = callerKey,
+            accountEpoch = mediaLibrary.currentAccountEpoch,
+        )
+        if (pendingMediaId != null) {
+            val selected = mediaLibrary.dispatchSelection(
+                mediaId = pendingMediaId,
+                currentEid = currentEpisode()?.eid,
+                requestResume = { coordinator.requestResume() },
+                requestPlayEpisode = { ep, origin, onAccepted ->
+                    coordinator.requestPlayEpisode(ep, origin = origin, onAccepted = onAccepted)
+                },
+                removeFromQueue = { eid -> App.instance.repo.removeFromQueue(eid) },
+            )
+            if (selected != null) {
+                DebugLog.kv("media", "library_play", "eid" to selected.eid.take(8))
+            }
+        } else {
+            coordinator.onExternalPlayCommand()
+        }
+    }
+
+    private fun controllerKey(controller: MediaSession.ControllerInfo): String =
+        "${controller.packageName}:${controller.uid}"
+
+    private fun isSystemApp(pkg: String): Boolean = runCatching {
+        val flags = packageManager.getApplicationInfo(pkg, 0).flags
+        (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+    }.getOrDefault(false)
+
+    private fun isLibraryClientAllowed(controller: MediaSession.ControllerInfo): Boolean =
+        CarLibraryAccessPolicy.isAllowed(
+            packageName = controller.packageName,
+            uid = controller.uid,
+            selfPackageName = packageName,
+            selfUid = Process.myUid(),
+            isTrusted = controller.isTrusted,
+            isSystemApp = ::isSystemApp,
+        )
+
+    private fun <T> trackFuture(future: SettableFuture<T>, job: Job): SettableFuture<T> {
+        pendingFutures.add(future)
+        future.addListener({
+            pendingFutures.remove(future)
+            if (future.isCancelled) job.cancel()
+        }, MoreExecutors.directExecutor())
+        return future
     }
 
     private fun notifyLibraryChildrenChanged(parentId: String) {
@@ -485,7 +552,10 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         if (current === this) current = null
         App.instance.local.removePlaybackDataListener(playbackDataListener)
-        externalSelectionGate.clear()
+        App.instance.repo.removeRecentHistoryListener(recentHistoryListener)
+        pendingExternalSelection.clear()
+        val toCancel = synchronized(pendingFutures) { pendingFutures.toList().also { pendingFutures.clear() } }
+        toCancel.forEach { it.cancel(false) }
         flushOnExit()
         voiceBoost.release()
         coordinator.detachEngine(engineAdapter)
@@ -538,6 +608,9 @@ class PlaybackService : MediaLibraryService() {
                 trackedEpisode = ep
                 trackedSession = s
                 trackedPositionMs = exo.currentPosition.coerceAtLeast(0L)
+                if (ep != null) {
+                    App.instance.repo.recordRecentHistoryEpisode(ep, account)
+                }
                 if (s?.authority == WriteAuthority.Unverified) {
                     // 未验证状态绝对不置脏、不写历史，但借“音频已成功出声”信号触发后台补齐同步
                     sessionDirty = false
@@ -803,14 +876,36 @@ class PlaybackService : MediaLibraryService() {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val base = super.onConnect(session, controller)
             if (controller.packageName != packageName) {
-                DebugLog.kv("media", "controller_connect", "pkg" to controller.packageName, "uid" to controller.uid, "version" to controller.controllerVersion, "trusted" to controller.isTrusted)
-                // 允许外部车机控制器点选已暴露媒体库单集（经 onSetMediaItems 路由到协调器），仍禁止直接改写播放列表
-                val restricted = base.availablePlayerCommands.buildUpon()
+                val libraryAllowed = isLibraryClientAllowed(controller)
+                DebugLog.kv(
+                    "media",
+                    "controller_connect",
+                    "pkg" to controller.packageName,
+                    "uid" to controller.uid,
+                    "version" to controller.controllerVersion,
+                    "trusted" to controller.isTrusted,
+                    "libraryAllowed" to libraryAllowed,
+                )
+                val playerCommands = base.availablePlayerCommands.buildUpon()
                     .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+                    .apply { if (!libraryAllowed) remove(Player.COMMAND_SET_MEDIA_ITEM) }
                     .build()
+                val sessionCommands = if (libraryAllowed) {
+                    base.availableSessionCommands
+                } else {
+                    base.availableSessionCommands.buildUpon()
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_GET_LIBRARY_ROOT)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_SUBSCRIBE)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_UNSUBSCRIBE)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_GET_CHILDREN)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_GET_ITEM)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_SEARCH)
+                        .remove(SessionCommand.COMMAND_CODE_LIBRARY_GET_SEARCH_RESULT)
+                        .build()
+                }
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                    .setAvailableSessionCommands(base.availableSessionCommands)
-                    .setAvailablePlayerCommands(restricted)
+                    .setAvailableSessionCommands(sessionCommands)
+                    .setAvailablePlayerCommands(playerCommands)
                     .build()
             }
             return base
@@ -824,20 +919,28 @@ class PlaybackService : MediaLibraryService() {
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<MediaItem>> =
-            Futures.immediateFuture(LibraryResult.ofItem(mediaLibrary.rootItem(), params))
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!isLibraryClientAllowed(browser)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
+            }
+            return Futures.immediateFuture(LibraryResult.ofItem(mediaLibrary.rootItem(), params))
+        }
 
         override fun onSubscribe(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             parentId: String,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<Void>> =
-            if (mediaLibrary.isKnownParent(parentId)) {
-                Futures.immediateFuture(LibraryResult.ofVoid(params))
-            } else {
-                Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+        ): ListenableFuture<LibraryResult<Void>> {
+            if (!isLibraryClientAllowed(browser)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
             }
+            if (!mediaLibrary.isKnownParent(parentId)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            }
+            session.notifyChildrenChanged(browser, parentId, mediaLibrary.childCountHint(parentId).coerceAtLeast(0), params)
+            return Futures.immediateFuture(LibraryResult.ofVoid(params))
+        }
 
         override fun onGetChildren(
             session: MediaLibrarySession,
@@ -847,19 +950,13 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if (!isLibraryClientAllowed(browser)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
+            }
             if (!mediaLibrary.isKnownParent(parentId)) {
                 return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
             }
-            if (parentId == CarMediaLibrary.HISTORY_ID) {
-                val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
-                val job = scope.launch {
-                    val items = mediaLibrary.getHistoryChildren(page, pageSize)
-                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
-                }
-                future.addListener({ if (future.isCancelled) job.cancel() }, MoreExecutors.directExecutor())
-                return future
-            }
-            val items = mediaLibrary.getLocalChildren(parentId, page, pageSize).orEmpty()
+            val items = mediaLibrary.getChildren(parentId, page, pageSize).orEmpty()
             return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
         }
 
@@ -868,6 +965,9 @@ class PlaybackService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!isLibraryClientAllowed(browser)) {
+                return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
+            }
             val item = mediaLibrary.getItem(mediaId)
                 ?: return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
             return Futures.immediateFuture(LibraryResult.ofItem(item, null))
@@ -887,6 +987,9 @@ class PlaybackService : MediaLibraryService() {
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> {
             if (controller.packageName != packageName) {
+                if (!isLibraryClientAllowed(controller)) {
+                    return Futures.immediateFailedFuture(SecurityException("untrusted controller"))
+                }
                 val resolved = mediaItems.mapNotNull { item ->
                     mediaLibrary.getItem(item.mediaId)?.takeIf { it.mediaMetadata.isPlayable == true }
                 }
@@ -908,21 +1011,27 @@ class PlaybackService : MediaLibraryService() {
             if (controller.packageName == packageName) {
                 return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
             }
-            val target = mediaItems.getOrNull(startIndex.coerceAtLeast(0)) ?: mediaItems.firstOrNull()
-                ?: return Futures.immediateFailedFuture(UnsupportedOperationException("empty external media items"))
-            val selected = mediaLibrary.dispatchSelection(
-                mediaId = target.mediaId,
+            if (!isLibraryClientAllowed(controller)) {
+                return Futures.immediateFailedFuture(SecurityException("untrusted controller"))
+            }
+            val selection = mediaLibrary.resolveExternalSetMediaItems(
+                mediaItems = mediaItems,
+                startIndex = startIndex,
                 currentEid = currentEpisode()?.eid,
-                requestResume = { coordinator.requestResume() },
-                requestPlayEpisode = { ep, origin, onAccepted ->
-                    coordinator.requestPlayEpisode(ep, origin = origin, onAccepted = onAccepted)
-                },
-                removeFromQueue = { eid -> App.instance.repo.removeFromQueue(eid) },
             ) ?: return Futures.immediateFailedFuture(UnsupportedOperationException("external media item not allowed"))
-            externalSelectionGate.arm()
-            DebugLog.kv("media", "library_select", "from" to controller.packageName, "eid" to selected.eid.take(8))
+            // 仅登记待播放目标，不在此处直接触发起播；收到对应控制器的真实 PLAY 后再交由协调器执行
+            pendingExternalSelection.arm(
+                controllerKey = controllerKey(controller),
+                mediaId = selection.episode.eid,
+                accountEpoch = mediaLibrary.currentAccountEpoch,
+            )
+            DebugLog.kv("media", "library_select", "from" to controller.packageName, "eid" to selection.episode.eid.take(8))
             return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(listOf(buildMediaItem(selected)), 0, C.TIME_UNSET),
+                MediaSession.MediaItemsWithStartPosition(
+                    listOf(CarMediaLibrary.buildBrowseEpisodeItem(selection.episode)),
+                    0,
+                    C.TIME_UNSET,
+                ),
             )
         }
 
@@ -947,8 +1056,7 @@ class PlaybackService : MediaLibraryService() {
                     future.setException(e)
                 }
             }
-            future.addListener({ if (future.isCancelled) job.cancel() }, MoreExecutors.directExecutor())
-            return future
+            return trackFuture(future, job)
         }
     }
 
@@ -996,6 +1104,7 @@ class CarPlayer(
     private val onExternalPause: (() -> Unit)? = null,
     private val onExternalSeek: (() -> Unit)? = null,
     private val onExternalSetMediaItems: (() -> Boolean)? = null,
+    private val onExternalPrepare: (() -> Boolean)? = null,
     private val allowExternalPrepare: () -> Boolean = { true },
 ) : ForwardingPlayer(player) {
     override fun getAvailableCommands(): Player.Commands =
@@ -1039,6 +1148,7 @@ class CarPlayer(
     }
 
     override fun prepare() {
+        if (onExternalPrepare?.invoke() == true) return
         if (allowExternalPrepare()) super.prepare()
     }
 

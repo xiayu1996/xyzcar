@@ -27,6 +27,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 class Repository(
     val api: XyzApi,
@@ -52,6 +53,93 @@ class Repository(
     private val accountSlots = ConcurrentHashMap<String, AccountSyncSlot>()
     /** 记录每个账号最后一次上报到收听历史的 eid：切集再切回时会再次顶置，同一集暂停/恢复不重复刷接口 */
     private val lastHistoryEid = ConcurrentHashMap<String, String>()
+    private val recentHistoryLock = Any()
+    private var recentHistoryAccount: String? = null
+    private var recentHistoryItems: List<Episode>? = null
+    private val recentHistoryListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addRecentHistoryListener(listener: () -> Unit) {
+        recentHistoryListeners.addIfAbsent(listener)
+    }
+
+    fun removeRecentHistoryListener(listener: () -> Unit) {
+        recentHistoryListeners.remove(listener)
+    }
+
+    /** 纯本地只读收听历史快照（不触发任何网络请求），供车机媒体库离线零等待返回 */
+    fun cachedRecentHistory(): List<Episode> {
+        if (demo) return DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3)
+        if (!tokens.isLoggedIn) return emptyList()
+        val account = tokens.activeId ?: return emptyList()
+        return synchronized(recentHistoryLock) { cachedRecentHistoryLocked(account) }
+    }
+
+    private fun cachedRecentHistoryLocked(account: String): List<Episode> {
+        if (recentHistoryAccount == account && recentHistoryItems != null) {
+            return recentHistoryItems!!
+        }
+        val disk = local.getCache(HISTORY_SNAPSHOT_CACHE_KEY)?.first?.let { raw ->
+            runCatching { json.decodeFromString(ListSerializer(Episode.serializer()), raw) }.getOrNull()
+        }.orEmpty()
+        recentHistoryAccount = account
+        recentHistoryItems = disk
+        return disk
+    }
+
+    private fun sameHistorySummary(a: List<Episode>?, b: List<Episode>): Boolean {
+        if (a == null || a.size != b.size) return false
+        for (i in a.indices) {
+            val x = a[i]
+            val y = b[i]
+            if (x.eid != y.eid || x.title != y.title || x.podcastTitle != y.podcastTitle || x.coverUrl != y.coverUrl || x.paid != y.paid) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun updateRecentHistorySnapshot(account: String?, items: List<Episode>) {
+        if (demo || account == null || account != tokens.activeId) return
+        val lite = items.distinctBy { it.eid }.take(RECENT_HISTORY_SNAPSHOT_CAP).map { it.lite() }
+        val changed = synchronized(recentHistoryLock) {
+            if (tokens.activeId != account) return@synchronized false
+            val prev = if (recentHistoryAccount == account) recentHistoryItems else null
+            recentHistoryAccount = account
+            recentHistoryItems = lite
+            local.putCache(HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), lite))
+            !sameHistorySummary(prev, lite)
+        }
+        if (changed) {
+            recentHistoryListeners.forEach { it() }
+        }
+    }
+
+    /** 本端开始播放新单集时即时顶置到本地收听历史快照并通知媒体库 */
+    fun recordRecentHistoryEpisode(ep: Episode, account: String? = tokens.activeId) {
+        if (demo || ep.eid.isEmpty() || account == null || account != tokens.activeId) return
+        val changed = synchronized(recentHistoryLock) {
+            if (tokens.activeId != account) return@synchronized false
+            val current = cachedRecentHistoryLocked(account)
+            val updated = buildList(RECENT_HISTORY_SNAPSHOT_CAP) {
+                add(ep.lite())
+                for (item in current) {
+                    if (item.eid != ep.eid && size < RECENT_HISTORY_SNAPSHOT_CAP) {
+                        add(item)
+                    }
+                }
+            }
+            val diff = !sameHistorySummary(current, updated)
+            recentHistoryAccount = account
+            recentHistoryItems = updated
+            if (diff) {
+                local.putCache(HISTORY_SNAPSHOT_CACHE_KEY, json.encodeToString(ListSerializer(Episode.serializer()), updated))
+            }
+            diff
+        }
+        if (changed) {
+            recentHistoryListeners.forEach { it() }
+        }
+    }
 
     private suspend fun activeSlot(account: String?): AccountSyncSlot? {
         if (demo || account == null) return null
@@ -183,6 +271,10 @@ class Repository(
 
     private fun resetAccountCaches(profile: User? = null) {
         synchronized(memCache) { clearMemCacheLocked() }
+        synchronized(recentHistoryLock) {
+            recentHistoryAccount = null
+            recentHistoryItems = null
+        }
         _progressFlow.value = emptyMap()
         profileCache = profile
     }
@@ -458,6 +550,7 @@ class Repository(
         if (tokens.activeId != account) throw AccountSwitchedException()
         val progMap = fastCurMap + batchMap
         publishProgress(progMap.mapValues { it.value.first }, history)
+        updateRecentHistorySnapshot(account, history)
         val latest = PlaybackSync.pickLatest(history, progMap)
         return RemoteSyncSnapshot(latest, allEids.toSet(), progMap, history)
     }
@@ -472,6 +565,7 @@ class Repository(
             // 最多拉 2 页历史，尽量凑够未听完的「正在听」列表，同时控制请求数
             for (pageIdx in 0 until 2) {
                 val page = api.history(key)
+                if (pageIdx == 0) updateRecentHistorySnapshot(tokens.activeId, page.items)
                 collected += page.items
                 val prog = fetchProgressChunksParallel(collected.map { it.eid }.distinct()) { chunk ->
                     api.progressWithTime(chunk)
@@ -749,8 +843,13 @@ class Repository(
     suspend fun history(key: JsonElement?, force: Boolean = true): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
         val account = tokens.activeId
-        val page = if (key == null) cached("history", force) { api.history(null) } else api.history(key)
+        val page = if (key == null) {
+            cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, p.items) }) { api.history(null) }
+        } else {
+            api.history(key)
+        }
         if (tokens.activeId != account) throw AccountSwitchedException()
+        if (key == null) updateRecentHistorySnapshot(account, page.items)
         return Page(withProgress(page.items, account), page.loadMoreKey)
     }
 
@@ -762,8 +861,14 @@ class Repository(
         force: Boolean = true,
     ): Page<Episode> {
         if (demo) return Page(DemoData.episodes.filter { it.progressSec > 0 } + DemoData.episodes.take(3), null)
+        val account = tokens.activeId
         return fetchPagesAndHydrateProgress(key, maxPages, maxItems) { pageKey ->
-            if (pageKey == null) cached("history", force) { api.history(null) } else api.history(pageKey)
+            if (pageKey == null) {
+                cached("history", force, onCacheWrite = { p -> updateRecentHistorySnapshot(account, p.items) }) { api.history(null) }
+                    .also { updateRecentHistorySnapshot(account, it.items) }
+            } else {
+                api.history(pageKey)
+            }
         }
     }
 
@@ -1006,6 +1111,8 @@ class Repository(
         const val FILTER_WAVE_PAGES = 3
         const val INBOX_AUTO_FILL_CAP = 100
         const val HISTORY_AUTO_FILL_CAP = 80
+        private const val HISTORY_SNAPSHOT_CACHE_KEY = "history_snapshot"
+        private const val RECENT_HISTORY_SNAPSHOT_CAP = 20
         private const val MAX_INVALIDATED_PREFIXES = 128
         private const val RECOMMEND_TARGET = 9
         private val SYNC_RETRY_DELAYS_MS = longArrayOf(400L, 800L)

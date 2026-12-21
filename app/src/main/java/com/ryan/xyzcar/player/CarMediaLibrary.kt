@@ -1,35 +1,84 @@
 package com.ryan.xyzcar.player
 
+import android.net.Uri
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.PlaybackSync
-import kotlinx.coroutines.CancellationException
+
+/**
+ * 车机媒体库访问控制策略：
+ * - 放行同应用进程、系统可信控制器（isTrusted）以及经系统应用标记校验的比亚迪车机媒体白名单
+ * - 拒绝未受信任的第三方应用浏览私人媒体库或点播单集
+ */
+internal object CarLibraryAccessPolicy {
+    val BYD_ALLOWED_PACKAGES = setOf(
+        "com.byd.mediacenter",
+        "com.byd.localmusic",
+        "com.byd.autovoice",
+    )
+
+    fun isAllowed(
+        packageName: String,
+        uid: Int,
+        selfPackageName: String,
+        selfUid: Int,
+        isTrusted: Boolean,
+        isSystemApp: (String) -> Boolean,
+    ): Boolean {
+        if (packageName == selfPackageName && uid == selfUid) return true
+        if (isTrusted) return true
+        if (packageName in BYD_ALLOWED_PACKAGES && isSystemApp(packageName)) return true
+        return false
+    }
+}
 
 /**
  * 轻量级车机媒体库（两层浅树）：
  * - 根节点：[ROOT_ID]
  * - 三个分类：[RESUME_ID]（继续播放）、[QUEUE_ID]（播放列表）、[HISTORY_ID]（收听历史）
- * - 继续播放与播放列表直接读本地存储，离线无网络请求；收听历史读缓存首页，离线失败降级返回缓存或空列表
- * - 未登录会话返回空树；所有外部点选统一路由到 [PlaybackCoordinator]
+ * - 三个分类全部只读本地存储/本地缓存快照，离线零等待、不触发任何网络请求
+ * - 显式维护账号挂载态与代次：切号/退出开始立即停用浏览与点播，避免刷盘窗口泄漏旧账号内容
+ * - 对外浏览条目仅暴露精简展示元数据，不序列化音频直链或完整 Episode extras；付费单集不可播
+ * - 所有外部点选统一路由到 [PlaybackCoordinator]
  */
 internal class CarMediaLibrary(
     private val isAuthenticated: () -> Boolean,
-    private val activeAccountKey: () -> String?,
     private val readLastPlayed: () -> LastPlayed?,
     private val readQueue: () -> List<Episode>,
-    private val loadRecentHistory: suspend () -> List<Episode>,
-    private val buildPlayableItem: (Episode) -> MediaItem = PlaybackService::buildMediaItem,
+    private val readRecentHistory: () -> List<Episode>,
+    private val buildBrowseItem: (Episode) -> MediaItem = ::buildBrowseEpisodeItem,
+    initialMounted: Boolean = true,
 ) {
     sealed interface Selection {
-        data class Resume(val episode: Episode) : Selection
-        data class PlayEpisode(val episode: Episode, val fromQueue: Boolean) : Selection
+        val episode: Episode
+        data class Resume(override val episode: Episode) : Selection
+        data class PlayEpisode(override val episode: Episode, val fromQueue: Boolean) : Selection
     }
 
-    private val historyLock = Any()
-    private var cachedHistoryAccount: String? = null
-    private var cachedHistory: List<Episode> = emptyList()
+    private val stateLock = Any()
+    private var accountMounted: Boolean = initialMounted
+    private var accountEpoch: Long = 1L
+
+    val currentAccountEpoch: Long
+        get() = synchronized(stateLock) { accountEpoch }
+
+    val isAccountMounted: Boolean
+        get() = synchronized(stateLock) { accountMounted }
+
+    fun beginAccountChange(): Long = synchronized(stateLock) {
+        accountMounted = false
+        ++accountEpoch
+    }
+
+    fun finishAccountChange(mounted: Boolean): Long = synchronized(stateLock) {
+        accountMounted = mounted
+        ++accountEpoch
+    }
+
+    private fun isLibraryAvailable(): Boolean = synchronized(stateLock) { accountMounted } && isAuthenticated()
 
     fun isKnownParent(parentId: String): Boolean =
         parentId == ROOT_ID || parentId == RESUME_ID || parentId == QUEUE_ID || parentId == HISTORY_ID
@@ -46,80 +95,77 @@ internal class CarMediaLibrary(
         folderItem(HISTORY_ID, TITLE_HISTORY, MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
     )
 
-    /** 同步读取根节点、继续播放、播放列表（无网络请求） */
-    fun getLocalChildren(parentId: String, page: Int, pageSize: Int): List<MediaItem>? {
-        if (!isKnownParent(parentId) || parentId == HISTORY_ID) return null
-        if (!isAuthenticated()) return emptyList()
+    /** 同步读取根节点、继续播放、播放列表、本地缓存收听历史（全程零网络请求） */
+    fun getChildren(parentId: String, page: Int, pageSize: Int): List<MediaItem>? {
+        if (!isKnownParent(parentId)) return null
+        if (!isLibraryAvailable()) return emptyList()
         val all = when (parentId) {
             ROOT_ID -> categoryItems()
-            RESUME_ID -> readLastPlayed()?.episode?.let { listOf(buildPlayableItem(it)) } ?: emptyList()
-            QUEUE_ID -> readQueue().map(buildPlayableItem)
+            RESUME_ID -> readLastPlayed()?.episode?.let { listOf(buildBrowseItem(it)) } ?: emptyList()
+            QUEUE_ID -> readQueue().map(buildBrowseItem)
+            HISTORY_ID -> readRecentHistory().map(buildBrowseItem)
             else -> return null
         }
         return paginate(all, page, pageSize)
     }
 
-    /** 异步读取收听历史第 1 页；离线失败时降级返回当前账号缓存或空列表，绝不向车机宿主抛异常 */
-    suspend fun getHistoryChildren(page: Int, pageSize: Int): List<MediaItem> {
-        if (!isAuthenticated()) return emptyList()
-        val account = activeAccountKey()
-        val episodes = try {
-            val loaded = loadRecentHistory()
-            if (isAuthenticated() && activeAccountKey() == account) {
-                synchronized(historyLock) {
-                    cachedHistoryAccount = account
-                    cachedHistory = loaded
-                }
-                loaded
-            } else {
-                emptyList()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            if (!isAuthenticated() || activeAccountKey() != account) {
-                emptyList()
-            } else {
-                cachedHistoryFor(account)
-            }
-        }
-        return paginate(episodes.map(buildPlayableItem), page, pageSize)
-    }
-
     /** 供 onGetItem 使用：支持根节点、分类节点与已暴露单集 ID */
     fun getItem(mediaId: String): MediaItem? {
         if (mediaId == ROOT_ID) return rootItem()
-        if (!isAuthenticated()) return null
+        if (!isLibraryAvailable()) return null
         return when (mediaId) {
             RESUME_ID -> folderItem(RESUME_ID, TITLE_RESUME, MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
             QUEUE_ID -> folderItem(QUEUE_ID, TITLE_QUEUE, MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
             HISTORY_ID -> folderItem(HISTORY_ID, TITLE_HISTORY, MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
-            else -> findExposedEpisode(mediaId)?.let(buildPlayableItem)
+            else -> findExposedEpisode(mediaId)?.let(buildBrowseItem)
         }
     }
 
-    /** 解析外部控制器点选的已暴露单集，决定走 requestResume 还是 requestPlayEpisode */
+    /** 解析外部控制器点选的已暴露可播单集，决定走 requestResume 还是 requestPlayEpisode；付费单集与未挂载/未登录一律拒绝 */
     fun resolveSelection(mediaId: String, currentEid: String?): Selection? {
-        if (mediaId.isEmpty() || !isAuthenticated()) return null
+        if (mediaId.isEmpty() || !isLibraryAvailable()) return null
         val last = readLastPlayed()?.episode
         if (last != null && last.eid == mediaId && (currentEid == null || currentEid == mediaId)) {
-            return Selection.Resume(last)
+            return if (last.paid) null else Selection.Resume(last)
         }
         val inQueue = readQueue().firstOrNull { it.eid == mediaId }
         if (inQueue != null) {
-            return Selection.PlayEpisode(inQueue, fromQueue = true)
+            return if (inQueue.paid) null else Selection.PlayEpisode(inQueue, fromQueue = true)
         }
         if (last != null && last.eid == mediaId) {
-            return Selection.PlayEpisode(last, fromQueue = false)
+            return if (last.paid) null else Selection.PlayEpisode(last, fromQueue = false)
         }
-        val inHistory = cachedHistoryFor(activeAccountKey()).firstOrNull { it.eid == mediaId }
+        val inHistory = readRecentHistory().firstOrNull { it.eid == mediaId }
         if (inHistory != null) {
-            return Selection.PlayEpisode(inHistory, fromQueue = false)
+            return if (inHistory.paid) null else Selection.PlayEpisode(inHistory, fromQueue = false)
         }
         return null
     }
 
-    /** 统一将外部点选委托给播放协调器，返回被接受的单集；未登录或未暴露单集返回 null */
+    /**
+     * 校验外部 onSetMediaItems 参数：
+     * - 拒绝空列表
+     * - 拒绝越界 startIndex（仅允许 C.INDEX_UNSET -> 0 或合法索引，绝不静默回退到索引 0）
+     * - 多条目请求中任意一项未暴露或不可播（如付费单集/分类节点）即整体拒绝
+     */
+    fun resolveExternalSetMediaItems(
+        mediaItems: List<MediaItem>,
+        startIndex: Int,
+        currentEid: String?,
+    ): Selection? {
+        if (mediaItems.isEmpty() || !isLibraryAvailable()) return null
+        val targetIndex = when {
+            startIndex == C.INDEX_UNSET -> 0
+            startIndex in mediaItems.indices -> startIndex
+            else -> return null
+        }
+        for (item in mediaItems) {
+            if (resolveSelection(item.mediaId, currentEid) == null) return null
+        }
+        return resolveSelection(mediaItems[targetIndex].mediaId, currentEid)
+    }
+
+    /** 统一将外部点选委托给播放协调器，返回被接受的单集；未登录、未挂载、付费或未暴露单集返回 null */
     fun dispatchSelection(
         mediaId: String,
         currentEid: String?,
@@ -147,31 +193,20 @@ internal class CarMediaLibrary(
     }
 
     fun childCountHint(parentId: String): Int {
-        if (!isAuthenticated()) return 0
+        if (!isLibraryAvailable()) return 0
         return when (parentId) {
             ROOT_ID -> 3
             RESUME_ID -> if (readLastPlayed() != null) 1 else 0
             QUEUE_ID -> readQueue().size
-            HISTORY_ID -> cachedHistoryFor(activeAccountKey()).size
+            HISTORY_ID -> readRecentHistory().size
             else -> 0
-        }
-    }
-
-    fun clearAccountCache() {
-        synchronized(historyLock) {
-            cachedHistoryAccount = null
-            cachedHistory = emptyList()
         }
     }
 
     private fun findExposedEpisode(mediaId: String): Episode? {
         readLastPlayed()?.episode?.takeIf { it.eid == mediaId }?.let { return it }
         readQueue().firstOrNull { it.eid == mediaId }?.let { return it }
-        return cachedHistoryFor(activeAccountKey()).firstOrNull { it.eid == mediaId }
-    }
-
-    private fun cachedHistoryFor(account: String?): List<Episode> = synchronized(historyLock) {
-        if (cachedHistoryAccount == account) cachedHistory else emptyList()
+        return readRecentHistory().firstOrNull { it.eid == mediaId }
     }
 
     private fun folderItem(id: String, title: String, mediaType: Int): MediaItem =
@@ -200,6 +235,23 @@ internal class CarMediaLibrary(
 
         val ALL_PARENTS = listOf(ROOT_ID, RESUME_ID, QUEUE_ID, HISTORY_ID)
 
+        /** 构造精简浏览条目：不含音频直链与完整 Episode extras，付费单集标记为不可播 */
+        fun buildBrowseEpisodeItem(ep: Episode): MediaItem {
+            val meta = MediaMetadata.Builder()
+                .setTitle(ep.title)
+                .setArtist(ep.podcastTitle)
+                .setAlbumTitle(ep.podcastTitle)
+                .setArtworkUri(ep.coverUrl.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) })
+                .setIsPlayable(!ep.paid)
+                .setIsBrowsable(false)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE)
+                .build()
+            return MediaItem.Builder()
+                .setMediaId(ep.eid)
+                .setMediaMetadata(meta)
+                .build()
+        }
+
         internal fun <T> paginate(items: List<T>, page: Int, pageSize: Int): List<T> {
             if (page < 0 || pageSize <= 0 || items.isEmpty()) return emptyList()
             val fromIndex = page.toLong() * pageSize.toLong()
@@ -211,22 +263,37 @@ internal class CarMediaLibrary(
 }
 
 /**
- * 外部媒体库点选交接闸门：
- * 当外部控制器通过 onSetMediaItems（含 playFromMediaId）点选已暴露单集并已交由 PlaybackCoordinator 处理后，
- * 吸收 Media3 紧接着派发到 CarPlayer 的 setMediaItems / prepare / play，
- * 避免绕过协调器覆写 ExoPlayer 或用 requestResume 取消在途 requestPlayEpisode；
- * 同时不影响 onPlaybackResumption 与普通方向盘播控。
+ * 外部媒体库待播放目标登记器：
+ * - onSetMediaItems（含 prepareFromMediaId / playFromMediaId）仅登记目标，不直接起播，
+ *   避免车机仅 prepareFromMediaId() 预加载时意外出声或提前消耗队列
+ * - 一次性吸收 Media3 紧接着派发到 CarPlayer 的 setMediaItems / prepare，防止绕过协调器改写 ExoPlayer
+ * - 仅在收到匹配的 controller 与 accountEpoch 在有效窗口内发出的真实 PLAY 时消费并交由协调器起播
+ * - 独立的方向盘/蓝牙 PLAY（controller 不匹配）不会被吸收，直接清理待播登记并走正常续播流程
  */
-internal class ExternalSelectionGate(
+internal class PendingExternalSelection(
     private val clockElapsedMs: () -> Long,
     private val windowMs: Long = DEFAULT_WINDOW_MS,
 ) {
-    private var pendingSetMediaItems = false
-    private var playAbsorbUntilMs = 0L
+    data class Entry(
+        val controllerKey: String,
+        val mediaId: String,
+        val accountEpoch: Long,
+        val expiresAtElapsedMs: Long,
+    )
 
-    fun arm() {
+    private var pending: Entry? = null
+    private var pendingSetMediaItems = false
+    private var pendingPrepare = false
+
+    fun arm(controllerKey: String, mediaId: String, accountEpoch: Long) {
+        pending = Entry(
+            controllerKey = controllerKey,
+            mediaId = mediaId,
+            accountEpoch = accountEpoch,
+            expiresAtElapsedMs = clockElapsedMs() + windowMs,
+        )
         pendingSetMediaItems = true
-        playAbsorbUntilMs = clockElapsedMs() + windowMs
+        pendingPrepare = true
     }
 
     fun consumeSetMediaItems(): Boolean {
@@ -235,22 +302,33 @@ internal class ExternalSelectionGate(
         return true
     }
 
-    fun shouldAbsorbPrepare(): Boolean = clockElapsedMs() <= playAbsorbUntilMs
+    fun consumePrepare(): Boolean {
+        if (!pendingPrepare) return false
+        pendingPrepare = false
+        return true
+    }
 
-    fun consumePlay(): Boolean {
-        if (clockElapsedMs() <= playAbsorbUntilMs) {
-            playAbsorbUntilMs = 0L
-            return true
-        }
-        return false
+    /**
+     * 收到外部 PLAY 时调用：
+     * - 仅当存在未过期、且 controllerKey 与 accountEpoch 均匹配的待播放目标时返回 mediaId 并清槽
+     * - 否则清槽并返回 null，让调用方按普通外部 PLAY 处理（绝不吞掉独立方向盘播放指令）
+     */
+    fun consumeForPlay(controllerKey: String?, accountEpoch: Long): String? {
+        val current = pending ?: return null
+        clear()
+        if (controllerKey == null) return null
+        if (clockElapsedMs() > current.expiresAtElapsedMs) return null
+        if (current.controllerKey != controllerKey || current.accountEpoch != accountEpoch) return null
+        return current.mediaId
     }
 
     fun clear() {
+        pending = null
         pendingSetMediaItems = false
-        playAbsorbUntilMs = 0L
+        pendingPrepare = false
     }
 
     companion object {
-        const val DEFAULT_WINDOW_MS = 1_500L
+        const val DEFAULT_WINDOW_MS = 2_000L
     }
 }

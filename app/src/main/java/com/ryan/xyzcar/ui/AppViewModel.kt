@@ -641,10 +641,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
         accounts = repo.accounts()
         loggedIn = repo.isLoggedIn
+        val svc = com.ryan.xyzcar.player.PlaybackService.current
         if (loggedIn) {
-            val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.attachAccount() else app.coordinator.onAccountAttached()
             player.reloadAccount()
+        } else {
+            svc?.notifyAccountLoggedOut()
         }
         bumpQueue()
     }
