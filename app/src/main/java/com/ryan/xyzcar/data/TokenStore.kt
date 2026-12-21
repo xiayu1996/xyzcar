@@ -38,7 +38,30 @@ data class Account(val id: String, val uid: String, val nickname: String, val av
  * 0.0.5 及以前的单组 token 首次打开时原样迁到 [MAIN]，不用重新扫码
  */
 open class AccountStore(private val kv: KeyValue) : AuthTokens {
-    init { migrate() }
+    private data class Slot(
+        val access: String? = null,
+        val refresh: String? = null,
+        val savedAt: String? = null,
+        val uid: String? = null,
+        val nick: String? = null,
+        val avatar: String? = null,
+    )
+
+    private data class Snapshot(
+        val ids: List<String>,
+        val activeId: String?,
+        val deviceId: String?,
+        val slots: Map<String, Slot>,
+    )
+
+    private val lock = Any()
+    @Volatile
+    private var snapshot: Snapshot
+
+    init {
+        migrate()
+        snapshot = loadSnapshot()
+    }
 
     private fun migrate() {
         if (kv.get("accounts") != null) return
@@ -54,71 +77,210 @@ open class AccountStore(private val kv: KeyValue) : AuthTokens {
         }
     }
 
+    private fun loadSnapshot(): Snapshot {
+        val ids = kv.get("accounts").orEmpty().split(',').filter { it.isNotEmpty() }
+        val activeId = kv.get("active")?.takeIf { it in ids }
+        val deviceId = kv.get("device_id")
+        val slots = LinkedHashMap<String, Slot>(ids.size)
+        for (id in ids) {
+            slots[id] = Slot(
+                access = kv.get(k(id, "access")),
+                refresh = kv.get(k(id, "refresh")),
+                savedAt = kv.get(k(id, "saved_at")),
+                uid = kv.get(k(id, "uid")),
+                nick = kv.get(k(id, "nick")),
+                avatar = kv.get(k(id, "avatar")),
+            )
+        }
+        return Snapshot(ids = ids, activeId = activeId, deviceId = deviceId, slots = slots)
+    }
+
     private fun k(id: String, field: String) = "a.$id.$field"
-    private fun field(f: String): String? = activeId?.let { kv.get(k(it, f)) }
-    private fun setField(f: String, v: String?) { activeId?.let { kv.put(k(it, f) to v) } }
+    private fun activeSlot(): Slot? = snapshot.let { s -> s.activeId?.let { s.slots[it] } }
 
-    val ids: List<String> get() = kv.get("accounts").orEmpty().split(',').filter { it.isNotEmpty() }
-    val activeId: String? get() = kv.get("active")?.takeIf { it in ids }
-    override val accountId: String? get() = activeId
+    private fun setField(f: String, v: String?) {
+        synchronized(lock) {
+            val cur = snapshot
+            val id = cur.activeId ?: return
+            kv.put(k(id, f) to v)
+            val oldSlot = cur.slots[id] ?: Slot()
+            val newSlot = when (f) {
+                "access" -> oldSlot.copy(access = v)
+                "refresh" -> oldSlot.copy(refresh = v)
+                "uid" -> oldSlot.copy(uid = v)
+                else -> oldSlot
+            }
+            snapshot = cur.copy(slots = cur.slots + (id to newSlot))
+        }
+    }
 
-    override var accessToken: String? get() = field("access"); set(v) = setField("access", v)
-    override var refreshToken: String? get() = field("refresh"); set(v) = setField("refresh", v)
-    override var uid: String? get() = field("uid"); set(v) = setField("uid", v)
-    override val savedAt: Long get() = field("saved_at")?.toLongOrNull() ?: 0L
+    val ids: List<String> get() = snapshot.ids
+    val activeId: String? get() = snapshot.activeId
+    override val accountId: String? get() = snapshot.activeId
+
+    override var accessToken: String? get() = activeSlot()?.access; set(v) = setField("access", v)
+    override var refreshToken: String? get() = activeSlot()?.refresh; set(v) = setField("refresh", v)
+    override var uid: String? get() = activeSlot()?.uid; set(v) = setField("uid", v)
+    override val savedAt: Long get() = activeSlot()?.savedAt?.toLongOrNull() ?: 0L
+    override val isLoggedIn: Boolean get() = activeSlot().let { it != null && !it.access.isNullOrEmpty() && !it.refresh.isNullOrEmpty() }
 
     override val deviceId: String
-        get() = kv.get("device_id") ?: UUID.randomUUID().toString().uppercase().also { kv.put("device_id" to it) }
+        get() {
+            snapshot.deviceId?.let { return it }
+            return synchronized(lock) {
+                val cur = snapshot
+                cur.deviceId ?: UUID.randomUUID().toString().uppercase().also { id ->
+                    kv.put("device_id" to id)
+                    snapshot = cur.copy(deviceId = id)
+                }
+            }
+        }
 
     override fun save(access: String, refresh: String) {
-        val id = activeId ?: newId().also { kv.put("accounts" to (ids + it).joinToString(","), "active" to it) }
-        kv.put(k(id, "access") to access, k(id, "refresh") to refresh, k(id, "saved_at") to System.currentTimeMillis().toString())
+        synchronized(lock) {
+            val cur = snapshot
+            val now = System.currentTimeMillis().toString()
+            val existingId = cur.activeId
+            val id = existingId ?: newId(cur.ids)
+            val nextIds = if (existingId == null) cur.ids + id else cur.ids
+            if (existingId == null) {
+                kv.put(
+                    "accounts" to nextIds.joinToString(","),
+                    "active" to id,
+                    k(id, "access") to access,
+                    k(id, "refresh") to refresh,
+                    k(id, "saved_at") to now,
+                )
+            } else {
+                kv.put(
+                    k(id, "access") to access,
+                    k(id, "refresh") to refresh,
+                    k(id, "saved_at") to now,
+                )
+            }
+            val oldSlot = cur.slots[id] ?: Slot()
+            val newSlot = oldSlot.copy(access = access, refresh = refresh, savedAt = now)
+            snapshot = cur.copy(
+                ids = nextIds,
+                activeId = id,
+                slots = cur.slots + (id to newSlot),
+            )
+        }
     }
 
     override fun saveLogin(access: String, refresh: String): Boolean {
-        if (isLoggedIn) return false
-        save(access, refresh)
-        return true
+        synchronized(lock) {
+            if (isLoggedIn) return false
+            save(access, refresh)
+            return true
+        }
     }
 
-    override fun clear() { activeId?.let { remove(it) } }
+    override fun clear() {
+        synchronized(lock) {
+            snapshot.activeId?.let { remove(it) }
+        }
+    }
 
     override fun expire(account: String?) {
-        if (account != null && account in ids) kv.put(k(account, "access") to null, k(account, "refresh") to null)
+        synchronized(lock) {
+            val cur = snapshot
+            if (account == null || account !in cur.ids) return
+            kv.put(k(account, "access") to null, k(account, "refresh") to null)
+            val oldSlot = cur.slots[account] ?: Slot()
+            val newSlot = oldSlot.copy(access = null, refresh = null)
+            snapshot = cur.copy(slots = cur.slots + (account to newSlot))
+        }
     }
 
     fun remove(id: String) {
-        val fields = FIELDS.map { k(id, it) to null }.toTypedArray()
-        kv.put(*fields, "accounts" to (ids - id).joinToString(","), "active" to activeId.takeIf { it != id })
+        synchronized(lock) {
+            val cur = snapshot
+            val nextIds = cur.ids - id
+            val nextActive = cur.activeId.takeIf { it != id }
+            val fields = FIELDS.map { k(id, it) to null }.toTypedArray()
+            kv.put(*fields, "accounts" to nextIds.joinToString(","), "active" to nextActive)
+            snapshot = cur.copy(
+                ids = nextIds,
+                activeId = nextActive,
+                slots = cur.slots - id,
+            )
+        }
     }
 
     /** null：添加账号的登录页，暂时没有当前账号 */
-    fun activate(id: String?) { kv.put("active" to id?.takeIf { it in ids }) }
+    fun activate(id: String?) {
+        synchronized(lock) {
+            val cur = snapshot
+            val nextActive = id?.takeIf { it in cur.ids }
+            kv.put("active" to nextActive)
+            snapshot = cur.copy(activeId = nextActive)
+        }
+    }
 
-    fun accounts(): List<Account> = ids.map { id ->
-        Account(
-            id, kv.get(k(id, "uid")).orEmpty(), kv.get(k(id, "nick")).orEmpty(), kv.get(k(id, "avatar")).orEmpty(),
-            !kv.get(k(id, "access")).isNullOrEmpty() && !kv.get(k(id, "refresh")).isNullOrEmpty(),
-        )
+    fun accounts(): List<Account> {
+        val s = snapshot
+        return s.ids.map { id ->
+            val slot = s.slots[id]
+            Account(
+                id,
+                slot?.uid.orEmpty(),
+                slot?.nick.orEmpty(),
+                slot?.avatar.orEmpty(),
+                !slot?.access.isNullOrEmpty() && !slot?.refresh.isNullOrEmpty(),
+            )
+        }
     }
 
     fun setProfile(id: String, user: User) {
-        if (id in ids) kv.put(k(id, "uid") to user.uid.ifEmpty { null }, k(id, "nick") to user.nickname, k(id, "avatar") to user.avatarUrl)
+        synchronized(lock) {
+            val cur = snapshot
+            if (id !in cur.ids) return
+            val uidVal = user.uid.ifEmpty { null }
+            kv.put(k(id, "uid") to uidVal, k(id, "nick") to user.nickname, k(id, "avatar") to user.avatarUrl)
+            val oldSlot = cur.slots[id] ?: Slot()
+            val newSlot = oldSlot.copy(uid = uidVal, nick = user.nickname, avatar = user.avatarUrl)
+            snapshot = cur.copy(slots = cur.slots + (id to newSlot))
+        }
     }
 
     /** 同一个人已有槽位时把新 token 并回旧槽位（保留它的播放列表、续播点）并删掉 [id]；返回最终槽位 */
     fun mergeDuplicate(id: String): String {
-        val uid = kv.get(k(id, "uid")).orEmpty()
-        if (uid.isEmpty()) return id
-        val old = ids.firstOrNull { it != id && kv.get(k(it, "uid")) == uid } ?: return id
-        val moved = listOf("access", "refresh", "saved_at", "nick", "avatar").map { k(old, it) to kv.get(k(id, it)) }.toTypedArray()
-        kv.put(*moved)
-        remove(id)
-        activate(old)
-        return old
+        synchronized(lock) {
+            val cur = snapshot
+            val srcSlot = cur.slots[id] ?: return id
+            val uid = srcSlot.uid.orEmpty()
+            if (uid.isEmpty()) return id
+            val old = cur.ids.firstOrNull { it != id && cur.slots[it]?.uid == uid } ?: return id
+            val oldSlot = cur.slots[old] ?: Slot()
+            val mergedSlot = oldSlot.copy(
+                access = srcSlot.access,
+                refresh = srcSlot.refresh,
+                savedAt = srcSlot.savedAt,
+                nick = srcSlot.nick,
+                avatar = srcSlot.avatar,
+            )
+            val moved = arrayOf(
+                k(old, "access") to srcSlot.access,
+                k(old, "refresh") to srcSlot.refresh,
+                k(old, "saved_at") to srcSlot.savedAt,
+                k(old, "nick") to srcSlot.nick,
+                k(old, "avatar") to srcSlot.avatar,
+            )
+            val removedFields = FIELDS.map { k(id, it) to null }.toTypedArray()
+            val nextIds = cur.ids - id
+            kv.put(*moved, *removedFields, "accounts" to nextIds.joinToString(","), "active" to old)
+            snapshot = cur.copy(
+                ids = nextIds,
+                activeId = old,
+                slots = (cur.slots - id) + (old to mergedSlot),
+            )
+            return old
+        }
     }
 
-    private fun newId(): String = if (MAIN !in ids) MAIN else "a" + UUID.randomUUID().toString().replace("-", "").take(8)
+    private fun newId(currentIds: List<String>): String =
+        if (MAIN !in currentIds) MAIN else "a" + UUID.randomUUID().toString().replace("-", "").take(8)
 
     companion object {
         /** 0.0.5 及以前唯一账号迁移后的槽位，本地数据沿用原键名 */
