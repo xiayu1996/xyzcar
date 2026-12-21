@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,6 +119,7 @@ internal fun ShownotesView(
     var qrLinkUrl by remember { mutableStateOf<String?>(null) }
     val chaptersRequester = remember { BringIntoViewRequester() }
     val scope = rememberCoroutineScope()
+    val seekEnabled = !ep.paid
 
     if (blocks.isNotEmpty() || chapters.isEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(if (darkGlass) 12.dp else 10.dp)) {
@@ -154,6 +156,7 @@ internal fun ShownotesView(
                 blocks = blocks,
                 darkGlass = darkGlass,
                 linkColor = accent,
+                seekEnabled = seekEnabled,
                 onSeek = onSeek,
                 onOpenPodcast = onOpenPodcast,
                 onOpenEpisode = onOpenEpisode,
@@ -173,7 +176,7 @@ internal fun ShownotesView(
                     style = (if (darkGlass) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge).merge(NumberStyle),
                 )
             }
-            ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, onSeek)
+            ChapterList(chapters, positionMs, durationMs, playing, accent, darkGlass, seekEnabled, onSeek)
         }
     }
     PhoneQrLinkDialog(
@@ -188,11 +191,16 @@ private fun RichShownotesContent(
     blocks: List<ShownotesParser.ContentBlock>,
     darkGlass: Boolean,
     linkColor: Color,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
     onOpenExternalLink: (String) -> Unit,
 ) {
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    val latestOnOpenPodcast by rememberUpdatedState(onOpenPodcast)
+    val latestOnOpenEpisode by rememberUpdatedState(onOpenEpisode)
+    val latestOnOpenExternalLink by rememberUpdatedState(onOpenExternalLink)
     val textColor = if (darkGlass) Color.White.copy(alpha = 0.84f) else MaterialTheme.colorScheme.onSurface
     val imagePlaceholder = if (darkGlass) Color.White.copy(alpha = 0.08f) else Xyz.fill
     val imageBorder = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.border
@@ -210,8 +218,15 @@ private fun RichShownotesContent(
         blocks.forEachIndexed { idx, block ->
             when (block) {
                 is ShownotesParser.ContentBlock.RichText -> {
-                    val spanned = remember(eid, idx, block.html) {
-                        buildSpannedBlock(block.html, onSeek, onOpenPodcast, onOpenEpisode, onOpenExternalLink)
+                    val spanned = remember(eid, idx, block.html, seekEnabled) {
+                        buildSpannedBlock(
+                            html = block.html,
+                            seekEnabled = seekEnabled,
+                            onSeek = { latestOnSeek(it) },
+                            onOpenPodcast = { latestOnOpenPodcast(it) },
+                            onOpenEpisode = { latestOnOpenEpisode(it) },
+                            onOpenExternalLink = { latestOnOpenExternalLink(it) },
+                        )
                     }
                     AndroidView(
                         modifier = Modifier.fillMaxWidth(),
@@ -350,6 +365,7 @@ internal fun classifyShownotesLink(rawUrl: String?): ShownotesLinkTarget? {
 
 private fun buildSpannedBlock(
     html: String,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onOpenEpisode: (String) -> Unit,
@@ -397,15 +413,17 @@ private fun buildSpannedBlock(
             null -> Unit
         }
     }
-    ShownotesParser.timestamps(spanned.toString()).forEach { st ->
-        spanned.setSpan(object : ClickableSpan() {
-            override fun onClick(widget: View) = onSeek(st.seconds * 1000L)
-            override fun updateDrawState(ds: TextPaint) {
-                super.updateDrawState(ds)
-                ds.isUnderlineText = false
-                ds.isFakeBoldText = true
-            }
-        }, st.start, st.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    if (seekEnabled) {
+        ShownotesParser.timestamps(spanned.toString()).forEach { st ->
+            spanned.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) = onSeek(st.seconds * 1000L)
+                override fun updateDrawState(ds: TextPaint) {
+                    super.updateDrawState(ds)
+                    ds.isUnderlineText = false
+                    ds.isFakeBoldText = true
+                }
+            }, st.start, st.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
     return spanned
 }
@@ -421,6 +439,7 @@ private fun ChapterList(
     playing: Boolean,
     accent: Color,
     darkGlass: Boolean,
+    seekEnabled: Boolean,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -436,7 +455,8 @@ private fun ChapterList(
                 playing = playing && i == activeIdx,
                 accent = accent,
                 darkGlass = darkGlass,
-                onClick = { onSeek(ch.seconds * 1000L) },
+                enabled = seekEnabled,
+                onClick = { if (seekEnabled) onSeek(ch.seconds * 1000L) },
             )
         }
     }
@@ -451,6 +471,7 @@ private fun SpotifyChapterRow(
     playing: Boolean,
     accent: Color,
     darkGlass: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val x = Xyz
@@ -493,7 +514,7 @@ private fun SpotifyChapterRow(
             .clip(RoundedCornerShape(16.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(16.dp))
-            .pressable(pressedScale = 0.985f) { onClick() }
+            .pressable(enabled = enabled, pressedScale = 0.985f) { onClick() }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

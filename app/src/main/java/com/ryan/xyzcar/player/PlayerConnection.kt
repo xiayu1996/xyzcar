@@ -87,6 +87,7 @@ class PlayerConnection(
     val messages = MutableStateFlow<String?>(null)
     val notice: StateFlow<SyncNotice?> = coordinator.notice
     val syncVersion: StateFlow<Int> = coordinator.syncVersion
+    val historyRevision: StateFlow<Int> = coordinator.historyRevision
 
     init {
         scope.launch {
@@ -120,7 +121,7 @@ class PlayerConnection(
 
     private fun refresh() {
         val c = controller ?: return
-        val mediaEp = c.currentMediaItem?.let(episodes::read)
+        val mediaEp = c.currentMediaItem?.let { PlaybackService.resolveEpisode(it) ?: episodes.read(it) }
         val snapshot = resolvePlaybackSnapshot(
             mediaEpisode = mediaEp,
             activeSessionEpisode = coordinator.activeSession?.episode,
@@ -203,9 +204,21 @@ class PlayerConnection(
         coordinator.requestPlayAt(ep, ms)
     }
 
+    fun setEpisodePlayed(
+        ep: Episode,
+        played: Boolean,
+        onResult: ((PlaybackCoordinator.ManualPlayedResult) -> Unit)? = null,
+    ) {
+        coordinator.setEpisodePlayed(ep, played) { res ->
+            refresh()
+            onResult?.invoke(res)
+        }
+        refresh()
+    }
+
     fun togglePlay() {
         val c = controller
-        val ep = c?.currentMediaItem?.let(episodes::read) ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode
+        val ep = c?.currentMediaItem?.let { PlaybackService.resolveEpisode(it) ?: episodes.read(it) } ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode
         val hasActiveError = coordinator.hasActivePlaybackError(ep?.eid)
         val activePlayback = (c != null && !hasActiveError && (c.isPlaying || (c.playWhenReady && c.playbackState != Player.STATE_ENDED))) || coordinator.resolving.value
         if (activePlayback) {
