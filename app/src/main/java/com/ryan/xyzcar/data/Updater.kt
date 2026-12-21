@@ -38,18 +38,6 @@ class Updater(
     /** 各源上次的 ETag 和内容，用于 If-None-Match / 304 */
     private val metaDir = File(dir, "meta")
 
-    fun latest(): Release {
-        val errors = mutableListOf<String>()
-        for (s in sources) {
-            try {
-                return parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
-            } catch (e: Exception) {
-                errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
-            }
-        }
-        throw IOException(errors.joinToString("；"))
-    }
-
     /**
      * 拉取发行版列表，汇总从 [currentVersion] 到最新版之间跨越的所有版本中文更新说明；
      * 若列表接口不可用则自动回退到单版 /latest 接口。
