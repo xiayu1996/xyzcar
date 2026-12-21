@@ -1,5 +1,6 @@
 package com.ryan.xyzcar
 
+import android.media.audiofx.AudioEffect
 import androidx.media3.common.C
 import com.ryan.xyzcar.player.PlaybackService
 import com.ryan.xyzcar.player.VoiceBoostController
@@ -15,6 +16,8 @@ class VoiceBoostControllerTest {
         val sessionId: Int,
         private val failOnSetGain: Boolean = false,
         private val failOnEnable: Boolean = false,
+        var enableResult: Int = AudioEffect.SUCCESS,
+        var throwOnReEnable: Boolean = false,
     ) : VoiceBoostHandle {
         var gainMb: Int? = null
         var active: Boolean = false
@@ -26,10 +29,16 @@ class VoiceBoostControllerTest {
             this.gainMb = gainMb
         }
 
-        override fun setEnabled(enabled: Boolean) {
-            if (failOnEnable && enabled) throw RuntimeException("HAL enable unsupported")
-            this.active = enabled
+        override fun setEnabled(enabled: Boolean): Int {
+            if (enabled && (failOnEnable || throwOnReEnable)) {
+                throw RuntimeException("HAL enable unsupported")
+            }
             enabledHistory += enabled
+            if (enabled && enableResult != AudioEffect.SUCCESS) {
+                return enableResult
+            }
+            this.active = enabled
+            return AudioEffect.SUCCESS
         }
 
         override fun release() {
@@ -109,5 +118,67 @@ class VoiceBoostControllerTest {
         enableFail.update(enabled = true, sessionId = 9)
         assertFalse(enableFail.isAttached)
         assertTrue(partialEnableHandle!!.released)
+    }
+
+    @Test
+    fun nonSuccessEnableCodeReleasesHandleAndAllowsRetry() {
+        val created = mutableListOf<FakeHandle>()
+        var nextStatus = AudioEffect.ERROR_INVALID_OPERATION
+        val controller = VoiceBoostController { sid ->
+            FakeHandle(sid, enableResult = nextStatus).also { created += it }
+        }
+
+        // Initial attach returns ERROR_INVALID_OPERATION: must release handle and stay unattached
+        controller.update(enabled = true, sessionId = 12)
+        assertEquals(1, created.size)
+        assertFalse(controller.isAttached)
+        assertEquals(C.AUDIO_SESSION_ID_UNSET, controller.sessionId)
+        assertTrue(created[0].released)
+        assertFalse(created[0].active)
+
+        // Subsequent retry on the same session succeeds with a fresh handle
+        nextStatus = AudioEffect.SUCCESS
+        controller.update(enabled = true, sessionId = 12)
+        assertEquals(2, created.size)
+        assertTrue(controller.isAttached)
+        assertEquals(12, controller.sessionId)
+        assertTrue(created[1].active)
+        assertFalse(created[1].released)
+    }
+
+    @Test
+    fun sameSessionReEnableErrorReleasesStaleHandleForRetry() {
+        val created = mutableListOf<FakeHandle>()
+        val controller = VoiceBoostController { sid ->
+            FakeHandle(sid).also { created += it }
+        }
+
+        // Attach successfully first
+        controller.update(enabled = true, sessionId = 25)
+        assertEquals(1, created.size)
+        assertTrue(controller.isAttached)
+
+        // Same-session re-enable returns ERROR_DEAD_OBJECT -> releases and clears stale handle
+        created[0].enableResult = AudioEffect.ERROR_DEAD_OBJECT
+        controller.update(enabled = true, sessionId = 25)
+        assertEquals(1, created.size)
+        assertFalse(controller.isAttached)
+        assertEquals(C.AUDIO_SESSION_ID_UNSET, controller.sessionId)
+        assertTrue(created[0].released)
+
+        // Next update creates a fresh handle and recovers
+        controller.update(enabled = true, sessionId = 25)
+        assertEquals(2, created.size)
+        assertTrue(controller.isAttached)
+        assertEquals(25, controller.sessionId)
+        assertTrue(created[1].active)
+        assertFalse(created[1].released)
+
+        // Same-session re-enable throwing exception also releases and clears stale handle
+        created[1].throwOnReEnable = true
+        controller.update(enabled = true, sessionId = 25)
+        assertFalse(controller.isAttached)
+        assertEquals(C.AUDIO_SESSION_ID_UNSET, controller.sessionId)
+        assertTrue(created[1].released)
     }
 }

@@ -2,6 +2,7 @@ package com.ryan.xyzcar.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
 import android.os.SystemClock
@@ -79,7 +80,7 @@ internal inline fun shouldPlanAutoNext(
 /** 封装人声增强（LoudnessEnhancer）生命周期，不支持该音效的音频 HAL 安全降级为空操作。 */
 internal interface VoiceBoostHandle {
     fun setTargetGain(gainMb: Int)
-    fun setEnabled(enabled: Boolean)
+    fun setEnabled(enabled: Boolean): Int
     fun release()
 }
 
@@ -90,9 +91,7 @@ internal class VoiceBoostController(
         val enhancer = LoudnessEnhancer(sessionId)
         object : VoiceBoostHandle {
             override fun setTargetGain(gainMb: Int) = enhancer.setTargetGain(gainMb)
-            override fun setEnabled(enabled: Boolean) {
-                enhancer.enabled = enabled
-            }
+            override fun setEnabled(enabled: Boolean): Int = enhancer.setEnabled(enabled)
             override fun release() = enhancer.release()
         }
     },
@@ -113,16 +112,26 @@ internal class VoiceBoostController(
             return
         }
         if (handle != null && attachedSessionId == sessionId) {
-            runCatching { handle?.setEnabled(true) }
+            val status = runCatching { handle!!.setEnabled(true) }.getOrNull()
+            if (status != AudioEffect.SUCCESS) {
+                release()
+            }
             return
         }
         release()
         var created: VoiceBoostHandle? = null
         runCatching {
-            created = factory(sessionId)
-            created!!.setTargetGain(gainMb)
-            created!!.setEnabled(true)
-            handle = created
+            val next = factory(sessionId)
+            created = next
+            next.setTargetGain(gainMb)
+            val status = next.setEnabled(true)
+            if (status != AudioEffect.SUCCESS) {
+                runCatching { next.release() }
+                handle = null
+                attachedSessionId = C.AUDIO_SESSION_ID_UNSET
+                return
+            }
+            handle = next
             attachedSessionId = sessionId
         }.onFailure {
             runCatching { created?.release() }
