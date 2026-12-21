@@ -1,7 +1,6 @@
 package com.ryan.xyzcar.ui.screens
 
-import android.app.Activity
-import android.content.ContextWrapper
+import com.ryan.xyzcar.data.getApplicationInfoCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -85,8 +84,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -94,6 +95,7 @@ import com.ryan.xyzcar.BuildConfigInfo
 import com.ryan.xyzcar.data.SIZE_LABELS
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
+import com.ryan.xyzcar.ui.findActivity
 import com.ryan.xyzcar.ui.components.Hairline
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.card
@@ -334,19 +336,15 @@ internal fun UpdateNotesCard(
             .border(1.dp, x.border, RoundedCornerShape(20.dp))
             .padding(18.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("发现新版本", style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            Text(curTag, style = MaterialTheme.typography.labelMedium, color = x.sub)
-            Text("→", style = MaterialTheme.typography.labelMedium, color = x.sub)
-            Text(
-                release.tag,
-                style = MaterialTheme.typography.labelMedium,
-                color = x.accentText,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.clip(RoundedCornerShape(50)).background(x.accentFill).padding(horizontal = 10.dp, vertical = 4.dp),
-            )
-        }
+        VersionHeaderRow(
+            title = "发现新版本",
+            curTag = curTag,
+            newTag = release.tag,
+            titleStyle = MaterialTheme.typography.titleMedium,
+            tagStyle = MaterialTheme.typography.labelMedium,
+            spacing = 8.dp,
+            badgeHorizontalPadding = 10.dp,
+        )
         if (sections.isNotEmpty()) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -390,6 +388,32 @@ internal fun UpdateNotesCard(
             onUpdate = { showFullDialog = false; onUpdate() },
             onSkip = onSkip?.let { skip -> { showFullDialog = false; skip() } },
             onClose = { showFullDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun VersionHeaderRow(
+    title: String,
+    curTag: String,
+    newTag: String,
+    titleStyle: TextStyle,
+    tagStyle: TextStyle,
+    spacing: Dp,
+    badgeHorizontalPadding: Dp,
+) {
+    val x = Xyz
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(spacing)) {
+        Text(title, style = titleStyle, color = x.text, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        Text(curTag, style = tagStyle, color = x.sub)
+        Text("→", style = tagStyle, color = x.sub)
+        Text(
+            newTag,
+            style = tagStyle,
+            color = x.accentText,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clip(RoundedCornerShape(50)).background(x.accentFill).padding(horizontal = badgeHorizontalPadding, vertical = 4.dp),
         )
     }
 }
@@ -486,19 +510,15 @@ private fun UpdateChangelogDialog(
                     .border(1.dp, x.border, RoundedCornerShape(24.dp))
                     .padding(24.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("更新内容", style = MaterialTheme.typography.headlineSmall, color = x.text, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.weight(1f))
-                    Text(curTag, style = MaterialTheme.typography.labelLarge, color = x.sub)
-                    Text("→", style = MaterialTheme.typography.labelLarge, color = x.sub)
-                    Text(
-                        release.tag,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = x.accentText,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clip(RoundedCornerShape(50)).background(x.accentFill).padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
-                }
+                VersionHeaderRow(
+                    title = "更新内容",
+                    curTag = curTag,
+                    newTag = release.tag,
+                    titleStyle = MaterialTheme.typography.headlineSmall,
+                    tagStyle = MaterialTheme.typography.labelLarge,
+                    spacing = 10.dp,
+                    badgeHorizontalPadding = 12.dp,
+                )
                 Hairline()
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -617,13 +637,7 @@ private fun RadioOptionCard(title: String, hint: String, selected: Boolean, onCl
             .pressable(pressedScale = 0.985f) { onClick() }
             .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.size(28.dp).clip(CircleShape).border(2.dp, if (selected) x.accent else x.border, CircleShape),
-        ) {
-            val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "radioDot")
-            Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
-        }
+        RadioDot(selected, 28.dp)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = x.text, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
@@ -633,24 +647,49 @@ private fun RadioOptionCard(title: String, hint: String, selected: Boolean, onCl
 }
 
 @Composable
-private fun AdvancedCarSection() {
+private fun RadioDot(selected: Boolean, size: Dp = 28.dp) {
     val x = Xyz
-    var expanded by remember { mutableStateOf(false) }
-    Spacer(Modifier.height(28.dp))
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.size(size).clip(CircleShape).border(2.dp, if (selected) x.accent else x.border, CircleShape),
+    ) {
+        val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "radioDot")
+        Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
+    }
+}
+
+@Composable
+private fun CollapsibleSection(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    contentTopPadding: Dp = 0.dp,
+    content: @Composable () -> Unit,
+) {
+    val x = Xyz
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = Dims.touch)
             .clip(RoundedCornerShape(16.dp))
-            .pressable(pressedScale = 0.985f) { expanded = !expanded }
+            .pressable(pressedScale = 0.985f) { onToggle() }
             .padding(horizontal = 4.dp, vertical = 8.dp),
     ) {
-        Text("实验功能", style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
+        Text(title, style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
         Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "收起" else "展开", tint = x.sub, modifier = Modifier.size(30.dp))
     }
     AnimatedVisibility(expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column(Modifier.padding(top = 4.dp)) { CarLabSection() }
+        Column(if (contentTopPadding > 0.dp) Modifier.padding(top = contentTopPadding) else Modifier) { content() }
+    }
+}
+
+@Composable
+private fun AdvancedCarSection() {
+    var expanded by remember { mutableStateOf(false) }
+    Spacer(Modifier.height(28.dp))
+    CollapsibleSection("实验功能", expanded, { expanded = !expanded }, contentTopPadding = 4.dp) {
+        CarLabSection()
     }
 }
 
@@ -693,13 +732,7 @@ internal fun ThemeCard(mode: ThemeMode, selected: Boolean, modifier: Modifier, o
         }
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(26.dp).clip(CircleShape).border(2.dp, if (selected) x.accent else x.border, CircleShape),
-            ) {
-                val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "dot")
-                Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
-            }
+            RadioDot(selected, 26.dp)
             Spacer(Modifier.width(10.dp))
             Text(mode.label, style = MaterialTheme.typography.labelLarge, color = x.text)
         }
@@ -775,12 +808,6 @@ internal fun TickSlider(value: Int, labels: List<String>, onChange: (Int) -> Uni
     }
 }
 
-private tailrec fun android.content.Context.activity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.activity()
-    else -> null
-}
-
 private data class DiagItem(val label: String, val value: String, val blurDefault: Boolean = false)
 
 /**
@@ -796,7 +823,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
     val music by androidx.compose.runtime.produceState<String?>(null) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
-                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
+                runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfoCompat(pkg, 0)).toString() }.getOrDefault(pkg)
             }
         }
     }
@@ -806,7 +833,7 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
         add(DiagItem("Android 版本", "Android ${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）"))
         add(DiagItem("屏幕分辨率", "${disp.displayWidthPx} × ${disp.displayHeightPx} px"))
         add(DiagItem("界面缩放", "系统 ${"%.2f".format(disp.systemDensity)}× → 适配 ${"%.2f".format(disp.autoDensity)}× · ${SIZE_LABELS[idx]}"))
-        add(DiagItem("当前窗口", "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.activity()?.isInMultiWindowMode == true) " · 分屏" else ""))
+        add(DiagItem("当前窗口", "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.findActivity()?.isInMultiWindowMode == true) " · 分屏" else ""))
         add(DiagItem("设备型号", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifEmpty { "未知" }, blurDefault = true))
         add(DiagItem("系统版本", android.os.Build.DISPLAY.ifEmpty { "未知" }, blurDefault = true))
         music?.let { add(DiagItem("小迪默认音乐", it, blurDefault = true)) }
@@ -834,20 +861,8 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
         }
 
         Spacer(Modifier.height(12.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = Dims.touch)
-                .clip(RoundedCornerShape(16.dp))
-                .pressable(pressedScale = 0.985f) { toolsExpanded = !toolsExpanded }
-                .padding(horizontal = 4.dp, vertical = 8.dp),
-        ) {
-            Text("诊断报告", style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
-            Icon(if (toolsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (toolsExpanded) "收起" else "展开", tint = x.sub, modifier = Modifier.size(30.dp))
-        }
-        AnimatedVisibility(toolsExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Column { ExportBar() }
+        CollapsibleSection("诊断报告", toolsExpanded, { toolsExpanded = !toolsExpanded }) {
+            ExportBar()
         }
         Spacer(Modifier.height(24.dp))
     }

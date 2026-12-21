@@ -53,6 +53,7 @@ import com.ryan.xyzcar.data.Category
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
+import com.ryan.xyzcar.ui.ShownotesParser
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
@@ -71,6 +72,7 @@ import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.tintOf
 
 private val SUB_TABS = listOf("RECOMMEND" to "推荐", "HOT" to "热门", "ALL" to "全部")
+private val WHITESPACE_REGEX = Regex("\\s+")
 internal const val MAX_RECOMMEND = 36
 
 internal class RecommendState {
@@ -228,7 +230,6 @@ private fun CardsBody(
     loading: Boolean,
     error: String?,
     retry: () -> Unit,
-    header: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val playingEid by vm.player.playingEid.collectAsState()
@@ -244,7 +245,6 @@ private fun CardsBody(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp, start = 2.dp, end = 2.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
                 if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyBox("暂时没有推荐内容") }
                 items(list, key = { it.eid }) { ep ->
                     RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
@@ -273,7 +273,7 @@ internal fun RecommendCard(ep: Episode, playing: Boolean, onOpen: () -> Unit, on
                 Column(Modifier.weight(1f).heightIn(min = coverSize)) {
                     Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(6.dp))
-                    val desc = ep.description.replace(Regex("""\[[^\]]*\.(png|jpe?g|gif|webp)]""", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
+                    val desc = ep.description.replace(ShownotesParser.imgTag, "").replace(WHITESPACE_REGEX, " ").trim()
                     if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(if (compact) 12.dp else 18.dp))

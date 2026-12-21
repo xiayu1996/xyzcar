@@ -1356,15 +1356,7 @@ private fun TranscriptLines(
             contentPadding = PaddingValues(horizontal = 22.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.weight(1f).fillMaxWidth()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val fade = 42.dp.toPx().coerceAtMost(size.height / 5)
-                    drawRect(
-                        Brush.verticalGradient(0f to Color.Transparent, fade / size.height to Color.Black, 1f - fade / size.height to Color.Black, 1f to Color.Transparent),
-                        blendMode = BlendMode.DstIn,
-                    )
-                },
+                .verticalEdgeFade(42.dp, 1f / 5f),
         ) {
             items(lines.size) { i ->
                 val line = lines[i]
@@ -1454,6 +1446,19 @@ private fun TranscriptLines(
     }
 }
 
+private fun Modifier.verticalEdgeFade(fadeHeight: Dp, maxFraction: Float): Modifier =
+    graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithContent {
+            drawContent()
+            if (size.height <= 0f) return@drawWithContent
+            val fade = fadeHeight.toPx().coerceAtMost(size.height * maxFraction)
+            val stop = fade / size.height
+            drawRect(
+                Brush.verticalGradient(0f to Color.Transparent, stop to Color.Black, 1f - stop to Color.Black, 1f to Color.Transparent),
+                blendMode = BlendMode.DstIn,
+            )
+        }
+
 /**
  * Spotify 风格一体化节目详情面板：
  * 无冗余顶栏切换按钮，统一单流顺滑阅读（单集元信息抬头卡 → 图文 Shownotes 正文 → 同源风格章节列表），
@@ -1485,15 +1490,7 @@ private fun NotesCard(
             verticalArrangement = Arrangement.spacedBy(20.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val fade = 30.dp.toPx().coerceAtMost(size.height / 6)
-                    drawRect(
-                        Brush.verticalGradient(0f to Color.Transparent, fade / size.height to Color.Black, 1f - fade / size.height to Color.Black, 1f to Color.Transparent),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
+                .verticalEdgeFade(30.dp, 1f / 6f)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp, vertical = 22.dp),
         ) {
