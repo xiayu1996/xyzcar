@@ -215,8 +215,7 @@ class PlayerConnection(private val context: Context) {
 
     fun cycleSpeed() {
         val c = controller ?: return
-        val cur = c.playbackParameters.speed
-        val next = SPEEDS.firstOrNull { it > cur + 0.01f } ?: SPEEDS.first()
+        val next = nextSpeed(c.playbackParameters.speed)
         c.playbackParameters = PlaybackParameters(next)
         refresh()
     }
@@ -233,6 +232,9 @@ class PlayerConnection(private val context: Context) {
     }
 
     companion object {
-        val SPEEDS = listOf(0.8f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val SPEEDS = listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
+
+        fun nextSpeed(current: Float): Float =
+            SPEEDS.firstOrNull { it > current + 0.01f } ?: SPEEDS.first()
     }
 }

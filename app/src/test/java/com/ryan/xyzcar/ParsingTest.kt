@@ -320,13 +320,16 @@ class ParsingTest {
 
     @Test
     fun speedCycle() {
+        assertEquals(listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f), PlayerConnection.SPEEDS)
         var s = 1.0f
         val seen = mutableListOf<Float>()
-        repeat(5) {
-            s = PlayerConnection.SPEEDS.firstOrNull { it > s + 0.01f } ?: PlayerConnection.SPEEDS.first()
+        repeat(PlayerConnection.SPEEDS.size) {
+            s = PlayerConnection.nextSpeed(s)
             seen += s
         }
-        assertEquals(listOf(1.25f, 1.5f, 2.0f, 0.8f, 1.0f), seen)
+        assertEquals(listOf(1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f, 0.8f, 1.0f), seen)
+        // Legacy saved speed 1.25x advances cleanly to 1.3x
+        assertEquals(1.3f, PlayerConnection.nextSpeed(1.25f))
     }
 
     @Test

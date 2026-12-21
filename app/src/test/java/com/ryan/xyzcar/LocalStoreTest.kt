@@ -358,4 +358,34 @@ class LocalStoreTest {
         store.autoRejected = rejected
         assertEquals((21..120).map { "ep-$it" }, store.autoRejected)
     }
+
+    @Test
+    fun audioEnhancementDefaultsAndGlobalPersistence() {
+        val prefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(prefs) { activeAccount }
+
+        assertFalse(store.skipSilence)
+        assertFalse(store.voiceBoost)
+
+        store.skipSilence = true
+        store.voiceBoost = true
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        // Device-wide settings remain shared across account switches and dropAccount
+        activeAccount = "slot2"
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        store.dropAccount(AccountStore.MAIN)
+        store.dropAccount("slot2")
+        assertTrue(store.skipSilence)
+        assertTrue(store.voiceBoost)
+
+        store.skipSilence = false
+        store.voiceBoost = false
+        assertFalse(store.skipSilence)
+        assertFalse(store.voiceBoost)
+    }
 }
