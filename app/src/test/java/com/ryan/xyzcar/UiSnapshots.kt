@@ -411,11 +411,64 @@ class UiSnapshots {
                     }
                     Text("显示大小", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
                     TickSlider(2, com.ryan.xyzcar.data.SIZE_LABELS) {}
-                    Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
-                    com.ryan.xyzcar.ui.screens.LabSwitch("播完自动连播", "听完后自动接着播下一集或未听完的单集", true) {}
-                    com.ryan.xyzcar.ui.screens.LabSwitch("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false) {}
+                    Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp, bottom = 12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        com.ryan.xyzcar.ui.components.CarToggleCard("播完自动连播", "听完后自动接着播下一集或未听完的单集", true, {})
+                        com.ryan.xyzcar.ui.components.CarToggleCard("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false, {})
+                    }
                     com.ryan.xyzcar.ui.screens.AutoUpdateSettings(true) {}
+                    Spacer(Modifier.height(28.dp))
+                    Text("实验功能", style = MaterialTheme.typography.titleMedium, color = Xyz.sub, modifier = Modifier.padding(bottom = 12.dp))
+                    com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
+                        state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
+                            loading = false,
+                            currentPkg = "com.byd.mediacenter",
+                            currentLabel = "媒体中心",
+                            isSelf = false,
+                        ),
+                        onAction = {},
+                    )
                 }
+            }
+        } } }
+    }
+
+    @Test fun settingsCarCardsDarkNarrow() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 630, screenHeight = 1600, xdpi = 240, ydpi = 240,
+                density = ResDensity.HIGH, softButtons = false,
+                orientation = ScreenOrientation.PORTRAIT, nightMode = NightMode.NIGHT,
+            ),
+        )
+        shot { XyzCarTheme(ThemeMode.Dark) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text)
+                com.ryan.xyzcar.ui.components.CarToggleCard("播完自动连播", "听完后自动接着播下一集或未听完的单集", true, {})
+                com.ryan.xyzcar.ui.components.CarToggleCard("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false, {})
+                Spacer(Modifier.height(8.dp))
+                Text("实验功能", style = MaterialTheme.typography.titleLarge, color = Xyz.text)
+                com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
+                    state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
+                        loading = false,
+                        currentPkg = "com.ryan.xyzcar",
+                        currentLabel = "小宇宙车机版",
+                        isSelf = true,
+                        feedback = "已设为小宇宙车机版（原来是 媒体中心）",
+                    ),
+                    onAction = {},
+                )
+                com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
+                    state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
+                        loading = false,
+                        currentPkg = "com.byd.mediacenter",
+                        currentLabel = "媒体中心",
+                        isSelf = false,
+                        feedback = "设置失败（系统未接受写入）",
+                        isError = true,
+                    ),
+                    onAction = {},
+                )
             }
         } } }
     }
@@ -435,6 +488,19 @@ class UiSnapshots {
         paparazzi.unsafeUpdateConfig(tall(1300))
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
             Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}) }
+        } } }
+    }
+
+    @Test fun diagnosticsDarkNarrow() {
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 630, screenHeight = 1400, xdpi = 240, ydpi = 240,
+                density = ResDensity.HIGH, softButtons = false,
+                orientation = ScreenOrientation.PORTRAIT, nightMode = NightMode.NIGHT,
+            ),
+        )
+        shot { XyzCarTheme(ThemeMode.Dark) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}) }
         } } }
     }
 
