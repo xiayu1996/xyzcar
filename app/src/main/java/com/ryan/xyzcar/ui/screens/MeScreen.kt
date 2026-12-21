@@ -274,12 +274,20 @@ private fun UpdateRow(vm: AppViewModel) {
         is UpdateState.Failed -> s.release
         else -> null
     }
+    var shownRelease by remember { mutableStateOf(rel) }
+    var shownState by remember { mutableStateOf(s) }
+    if (rel != null) {
+        shownRelease = rel
+        shownState = s
+    }
     AnimatedVisibility(rel != null, enter = expandVertically(tween(300)) + fadeIn(tween(260)), exit = shrinkVertically(tween(240)) + fadeOut(tween(180))) {
-        if (rel != null) {
+        val cardRelease = shownRelease
+        if (cardRelease != null) {
+            val cardState = if (rel != null) s else shownState
             UpdateNotesCard(
                 currentVersion = BuildConfigInfo.VERSION,
-                release = rel,
-                state = s,
+                release = cardRelease,
+                state = cardState,
                 progress = progress,
                 onUpdate = {
                     when (s) {
@@ -289,7 +297,7 @@ private fun UpdateRow(vm: AppViewModel) {
                         else -> Unit
                     }
                 },
-                onSkip = if (s.skippableRelease() != null) vm::skipUpdate else null,
+                onSkip = if (cardState.skippableRelease() != null) vm::skipUpdate else null,
             )
         }
     }
@@ -373,7 +381,8 @@ internal fun UpdateNotesCard(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
                         .pressable(pressedScale = 0.96f) { showFullDialog = true }
-                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                        .heightIn(min = 48.dp)
+                        .padding(vertical = 10.dp, horizontal = 8.dp),
                 ) {
                     Text(
                         if (sections.size > 1) "展开全部 ${sections.size} 个版本的更新内容" else "查看完整更新内容",

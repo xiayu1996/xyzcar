@@ -242,13 +242,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     fun consumePendingAutoInstall() { pendingAutoInstall = null }
     private var updateJob: Job? = null
+    private val fallbackCopier = FallbackInstallCopier(
+        scope = viewModelScope,
+        getState = { update },
+        setState = { update = it },
+        onMessage = { player.messages.value = it },
+    )
 
     /** silent = 启动或回到前台时的自动检查；关闭自动升级时不主动打扰 */
     fun checkUpdate(silent: Boolean) {
         if (updateJob?.isActive == true) return
         val now = System.currentTimeMillis()
         if (silent && (!autoUpdate || repo.demo || now - app.local.lastUpdateCheck < 24 * 3600_000L || now - app.local.lastUpdateFailure < 3600_000L)) return
-        if (!silent) update = UpdateState.Checking
+        if (!silent) {
+            fallbackCopier.invalidate()
+            update = UpdateState.Checking
+        }
         updateJob = viewModelScope.launch {
             val r = runCatching { withContext(Dispatchers.IO) { app.updater.check(BuildConfig.VERSION_NAME) } }
             r.onSuccess { rel ->
@@ -278,6 +287,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun skipUpdate() {
         val rel = update.skippableRelease() ?: return
+        fallbackCopier.invalidate()
         app.local.skippedUpdate = rel.tag
         pendingAutoInstall = null
         update = UpdateState.Idle
@@ -292,6 +302,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         if (updateJob?.isActive == true) return
+        fallbackCopier.invalidate()
         updateJob = viewModelScope.launch { startDownload(rel, autoLaunch = autoLaunch, notifyReady = false) }
     }
 
@@ -327,17 +338,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 优先直接调起系统覆盖更新弹窗（海豹 08 等车机可直接完成更新）；仅在系统拒绝调起时才降级保存到下载目录 */
     fun launchDirectInstall(ctx: android.content.Context, file: java.io.File) {
+        if (fallbackCopier.isCopying) return
         val r = runCatching { ctx.startActivity(Updater.installIntent(ctx, file)) }
         DebugLog.kv("update", "install_click", "via" to "installer_direct", "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
         if (r.isFailure) {
             val cur = update as? UpdateState.Ready ?: return
-            viewModelScope.launch {
-                val copies = withContext(Dispatchers.IO) {
-                    PublicFiles.prune(app, "xyzcar-%.apk")
-                    PublicFiles.save(app, file.name, "application/vnd.android.package-archive") { out -> file.inputStream().use { it.copyTo(out) } }
-                }
-                update = cur.copy(copies = copies, directFailed = true)
-                player.messages.value = if (copies.isNotEmpty()) "当前车机限制直接安装，已保存到下载目录，可用文件管理安装" else "无法调起系统安装器，请通过 U 盘安装"
+            fallbackCopier.startCopy(cur) {
+                PublicFiles.prune(app, "xyzcar-%.apk")
+                PublicFiles.save(app, file.name, "application/vnd.android.package-archive") { out -> file.inputStream().use { it.copyTo(out) } }
             }
         }
     }
@@ -599,4 +607,60 @@ sealed interface UpdateState {
     /** [directFailed]：仅在系统安装器确实拒绝拉起时才降级保存到 [copies] 供文件管理安装 */
     data class Ready(val release: Updater.Release, val file: java.io.File, val copies: List<String> = emptyList(), val directFailed: Boolean = false) : UpdateState
     data class Failed(val message: String, val release: Updater.Release?) : UpdateState
+}
+
+/**
+ * 协调直接安装被拒后的异步降级复制与跳过/状态切换竞争：
+ * - 同一时间最多执行一个复制任务，避免重复点击安装触发并发 prune/save
+ * - 递增代次并取消在途任务，写回前再次校验代次与当前状态，防止跳过版本后被回写复活
+ */
+internal class FallbackInstallCopier(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
+    private val getState: () -> UpdateState,
+    private val setState: (UpdateState) -> Unit,
+    private val onMessage: (String) -> Unit,
+) {
+    private var job: Job? = null
+    private var generation: Long = 0L
+
+    val isCopying: Boolean get() = job?.isActive == true
+
+    fun invalidate() {
+        generation++
+        job?.cancel()
+        job = null
+    }
+
+    fun startCopy(
+        expected: UpdateState.Ready,
+        copyAction: suspend () -> List<String>,
+    ): Job? {
+        if (job?.isActive == true) return null
+        val opGen = ++generation
+        val launched = scope.launch {
+            val copies = try {
+                withContext(ioDispatcher) { copyAction() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DebugLog.kv("update", "fallback_copy_failed", "error" to e.javaClass.simpleName)
+                emptyList()
+            }
+            if (generation == opGen && getState() == expected) {
+                setState(expected.copy(copies = copies, directFailed = true))
+                onMessage(
+                    if (copies.isNotEmpty()) "当前车机限制直接安装，已保存到下载目录，可用文件管理安装"
+                    else "无法调起系统安装器，请通过 U 盘安装",
+                )
+            }
+        }
+        if (launched.isActive) {
+            job = launched
+            launched.invokeOnCompletion {
+                if (job === launched) job = null
+            }
+        }
+        return launched
+    }
 }

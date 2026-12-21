@@ -2,12 +2,18 @@ package com.ryan.xyzcar
 
 import com.ryan.xyzcar.data.PublicFiles
 import com.ryan.xyzcar.data.Updater
+import com.ryan.xyzcar.ui.FallbackInstallCopier
 import com.ryan.xyzcar.ui.UpdateState
 import com.ryan.xyzcar.ui.fileManagerFallbackMessage
 import com.ryan.xyzcar.ui.hasBadge
 import com.ryan.xyzcar.ui.screens.formatDownloadProgress
 import com.ryan.xyzcar.ui.skippableRelease
 import com.ryan.xyzcar.ui.updateErrorText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -28,7 +34,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class UpdaterTest {
     private val apk = ByteArray(200_000) { (it % 251).toByte() }
@@ -497,5 +505,99 @@ class UpdaterTest {
         assertNotNull(withoutCopy)
         assertTrue(withoutCopy.contains("无法打开文件管理"))
         assertTrue(withoutCopy.contains("U 盘"))
+    }
+
+    @Test fun skipDuringAsyncFallbackCopyDoesNotReviveReadyStateOrBadge() = runBlocking {
+        val rel = Updater.Release("v0.2.0", "notes")
+        val fakeApk = File(dir, "xyzcar-0.2.0.apk")
+        val ready = UpdateState.Ready(rel, fakeApk)
+        var state: UpdateState = ready
+        val messages = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+
+        try {
+            val copier = FallbackInstallCopier(
+                scope = scope,
+                ioDispatcher = Dispatchers.IO,
+                getState = { state },
+                setState = { state = it },
+                onMessage = { messages += it },
+            )
+            val job = copier.startCopy(ready) {
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                listOf("下载/xyzcar/xyzcar-0.2.0.apk")
+            }
+            assertNotNull(job)
+            assertTrue("Fallback copy should start", started.await(5, TimeUnit.SECONDS))
+            assertTrue(copier.isCopying)
+
+            // 用户在后台复制期间点击「跳过此版本」
+            copier.invalidate()
+            state = UpdateState.Idle
+            assertFalse(copier.isCopying)
+
+            // 放行阻塞 I/O，等待协程彻底收尾
+            allowFinish.countDown()
+            job!!.join()
+
+            assertEquals(UpdateState.Idle, state)
+            assertFalse(state.hasBadge)
+            assertTrue("Skipped update should not emit stale fallback snackbar: $messages", messages.isEmpty())
+        } finally {
+            allowFinish.countDown()
+            scope.cancel()
+        }
+    }
+
+    @Test fun repeatedInstallTapsDuringFallbackCopyDoNotRunConcurrentCopies() = runBlocking {
+        val rel = Updater.Release("v0.2.0", "notes")
+        val fakeApk = File(dir, "xyzcar-0.2.0.apk")
+        val ready = UpdateState.Ready(rel, fakeApk)
+        var state: UpdateState = ready
+        val messages = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val copyCalls = AtomicInteger(0)
+
+        try {
+            val copier = FallbackInstallCopier(
+                scope = scope,
+                ioDispatcher = Dispatchers.IO,
+                getState = { state },
+                setState = { state = it },
+                onMessage = { messages += it },
+            )
+            val first = copier.startCopy(ready) {
+                copyCalls.incrementAndGet()
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                listOf("下载/xyzcar/xyzcar-0.2.0.apk")
+            }
+            assertNotNull(first)
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+
+            // 重复点击安装不应启动第二个并发复制任务
+            val second = copier.startCopy(ready) {
+                copyCalls.incrementAndGet()
+                listOf("下载/xyzcar/duplicate.apk")
+            }
+            assertNull(second)
+
+            allowFinish.countDown()
+            first!!.join()
+
+            assertEquals(1, copyCalls.get())
+            assertFalse(copier.isCopying)
+            assertEquals(ready.copy(copies = listOf("下载/xyzcar/xyzcar-0.2.0.apk"), directFailed = true), state)
+            assertEquals(1, messages.size)
+            assertTrue(messages.first().contains("已保存到下载目录"))
+        } finally {
+            allowFinish.countDown()
+            scope.cancel()
+        }
     }
 }
