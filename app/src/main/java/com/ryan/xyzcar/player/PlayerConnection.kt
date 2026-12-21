@@ -219,7 +219,8 @@ class PlayerConnection(
         refresh()
     }
 
-    fun dismissNotice(id: Long? = null) = coordinator.dismissNotice(id)
+    fun dismissNotice(id: Long? = null, userInitiated: Boolean = true) =
+        coordinator.dismissNotice(id, userInitiated = userInitiated)
 
     fun applyNoticeAction(id: Long) = coordinator.applyNoticeAction(id)
 
