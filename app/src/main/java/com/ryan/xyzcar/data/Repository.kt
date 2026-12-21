@@ -542,29 +542,65 @@ class Repository(
         return tops + picks + rest
     }
 
-    /** 推荐页「为你推荐」：首屏凑足至少 9 集（发现流 3 集 + 最多补拉 2 批换一批），走 5 分钟缓存 */
+    private inline fun <T> catchNonCancel(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+    /** 推荐页「为你推荐」：首屏并发拉发现流首屏 3 集 + 2 批换一批，去重不足 9 集时最多补拉 1 批，走 5 分钟缓存 */
     suspend fun recommend(force: Boolean): List<Episode> =
         if (demo) DemoData.allEpisodes().take(12)
         else cached("recommend:all", force) {
+            val (page1, batch1, batch2) = coroutineScope {
+                val d = async {
+                    catchNonCancel {
+                        api.discovery(null).first
+                            .firstOrNull { it.topCategory.isEmpty() && it.title == "为你推荐" && it.episodes.isNotEmpty() }
+                            ?.episodes.orEmpty()
+                    }
+                }
+                val r1 = async { catchNonCancel { api.refreshRecommend() } }
+                val r2 = async { catchNonCancel { api.refreshRecommend() } }
+                Triple(d.await(), r1.await(), r2.await())
+            }
+            val results = listOf(page1, batch1, batch2)
+            if (results.all { it.isFailure }) {
+                throw results.firstNotNullOf { it.exceptionOrNull() }
+            }
             val out = LinkedHashMap<String, Episode>()
-            discovery(force).firstOrNull { it.topCategory.isEmpty() && it.title == "为你推荐" && it.episodes.isNotEmpty() }
-                ?.episodes?.forEach { out[it.eid] = it }
-            repeat(2) {
-                if (out.size >= RECOMMEND_TARGET) return@repeat
-                val batch = runCatching { api.refreshRecommend() }.getOrNull().orEmpty()
-                if (batch.isEmpty()) return@repeat
-                batch.forEach { out.putIfAbsent(it.eid, it) }
+            results.forEach { res ->
+                res.getOrNull()?.forEach { out.putIfAbsent(it.eid, it) }
+            }
+            if (out.size < RECOMMEND_TARGET) {
+                val fallback = catchNonCancel { api.refreshRecommend() }
+                fallback.getOrNull()?.forEach { out.putIfAbsent(it.eid, it) }
+            }
+            if (out.isEmpty()) {
+                results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
             }
             out.values.toList()
         }
 
-    /** 「换一批 / 加载更多」：每次补拉最多 2 批（6 集），避免只多出 3 张卡留下半行空白 */
+    /** 「换一批 / 加载更多」：并发补拉 2 批（最多 6 集），避免只多出 3 张卡留下半行空白 */
     suspend fun refreshRecommendBatch(): List<Episode> {
         if (demo) return DemoData.allEpisodes().shuffled().take(6)
+        val results = coroutineScope {
+            val r1 = async { catchNonCancel { api.refreshRecommend() } }
+            val r2 = async { catchNonCancel { api.refreshRecommend() } }
+            listOf(r1.await(), r2.await())
+        }
+        if (results.all { it.isFailure }) {
+            throw results.firstNotNullOf { it.exceptionOrNull() }
+        }
         val out = LinkedHashMap<String, Episode>()
-        repeat(2) {
-            val batch = if (it == 0) api.refreshRecommend() else runCatching { api.refreshRecommend() }.getOrDefault(emptyList())
-            batch.forEach { e -> out.putIfAbsent(e.eid, e) }
+        results.forEach { res ->
+            res.getOrNull()?.forEach { e -> out.putIfAbsent(e.eid, e) }
+        }
+        if (out.isEmpty()) {
+            results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
         }
         return out.values.toList()
     }
