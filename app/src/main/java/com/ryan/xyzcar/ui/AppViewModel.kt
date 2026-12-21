@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.App
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
+import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.player.PlayerConnection
 import kotlinx.coroutines.CoroutineScope
@@ -72,20 +73,32 @@ class LoadHolder<T : Any>(
     var error by mutableStateOf<String?>(null)
     val listState = LazyListState()
     private var job: Job? = null
+    private var loadSeq = 0L
+
+    fun cancel() {
+        loadSeq++
+        job?.cancel()
+        job = null
+        loading = false
+    }
 
     fun load(force: Boolean = false) {
         if (loading && !force) return
+        val seq = ++loadSeq
         job?.cancel()
+        loading = true; error = null
         job = scope.launch {
-            loading = true; error = null
             try {
-                data = loader(force)
+                val res = loader(force)
+                if (seq != loadSeq) return@launch
+                data = res
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 error = errorText(e)
             } finally {
-                loading = false
+                if (seq == loadSeq) loading = false
             }
         }
     }
@@ -96,9 +109,13 @@ class LoadHolder<T : Any>(
     fun refreshSilent() {
         if (loading) return
         if (data == null) { load(force = true); return }
+        val seq = ++loadSeq
         job?.cancel()
         job = scope.launch {
-            runCatching { loader(true) }.onSuccess { data = it; error = null }
+            val res = runCatching { loader(true) }
+            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (seq != loadSeq) return@launch
+            res.onSuccess { data = it; error = null }
         }
     }
 }
@@ -117,6 +134,22 @@ class PagedHolder<T>(
     val listState = LazyListState()
     val gridState = LazyGridState()
     private var key: JsonElement? = null
+    private var job: Job? = null
+    private var loadSeq = 0L
+
+    fun cancel() {
+        loadSeq++
+        job?.cancel()
+        job = null
+        loading = false
+    }
+
+    fun updateItem(id: String, transform: (T) -> T): Boolean {
+        val idx = items.indexOfFirst { dedupeKey(it) == id }
+        if (idx < 0) return false
+        items[idx] = transform(items[idx])
+        return true
+    }
 
     fun refresh() {
         key = null; end = false
@@ -136,12 +169,21 @@ class PagedHolder<T>(
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
 
-    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容 */
-    fun refreshSilent() {
-        if (loading) return
-        if (!loadedOnce) { refresh(); return }
-        scope.launch {
-            runCatching { loader(null) }.onSuccess { page ->
+    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容与滚动位 */
+    fun refreshSilent(cancelInFlight: Boolean = false) {
+        if (!cancelInFlight && loading) return
+        if (!loadedOnce) {
+            if (!cancelInFlight || loading) refresh()
+            return
+        }
+        val seq = ++loadSeq
+        job?.cancel()
+        loading = false
+        job = scope.launch {
+            val res = runCatching { loader(null) }
+            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (seq != loadSeq) return@launch
+            res.onSuccess { page ->
                 if (page.items.isEmpty()) return@onSuccess
                 val seen = HashSet<String>()
                 val fresh = page.items.filter { seen.add(dedupeKey(it)) }
@@ -159,10 +201,13 @@ class PagedHolder<T>(
     }
 
     private fun fetch(reset: Boolean) {
-        scope.launch {
-            loading = true; error = null
+        val seq = ++loadSeq
+        job?.cancel()
+        loading = true; error = null
+        job = scope.launch {
             try {
                 val page = loader(if (reset) null else key)
+                if (seq != loadSeq) return@launch
                 if (reset) items.clear()
                 val seen = items.mapTo(HashSet(), dedupeKey)
                 items.addAll(page.items.filter { seen.add(dedupeKey(it)) })
@@ -171,10 +216,11 @@ class PagedHolder<T>(
                 loadedOnce = true
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 error = errorText(e)
             } finally {
-                loading = false
+                if (seq == loadSeq) loading = false
             }
         }
     }
@@ -378,15 +424,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     @Suppress("UNCHECKED_CAST")
     fun <H : Any> holder(key: String, create: () -> H): H = holders.getOrPut(key, create) as H
 
-    fun dropHolder(key: String) { holders.remove(key) }
+    fun dropHolder(key: String) { dropHolderFrom(holders, key) }
 
     fun invalidateSubscriptions() {
-        invalidateSubscriptionHolders(::dropHolder)
+        invalidateSubscriptionHolders(holders)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun refreshStarredShow(pid: String, starred: Boolean) {
+        refreshStarredShowHolder(holders[SUBS_SHOWS_HOLDER_KEY] as? PagedHolder<Podcast>, pid, starred)
     }
 
     /** holder key 约定为 route.key 或 route.key + ":xxx" */
     private fun dropRouteHolders(routeKey: String) {
-        holders.keys.filter { it == routeKey || it.startsWith("$routeKey:") }.forEach { holders.remove(it) }
+        holders.keys.filter { it == routeKey || it.startsWith("$routeKey:") }.forEach { dropHolder(it) }
     }
 
     fun <T : Any> loadHolder(key: String, loader: suspend (Boolean) -> T): LoadHolder<T> =
@@ -458,6 +509,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun enterAccount() {
+        holders.values.forEach(::cancelHolder)
         holders.clear()
         playerExpanded = false
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
@@ -559,9 +611,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         const val SUBS_INBOX_HOLDER_KEY = "tab:Subscriptions:inbox"
         const val SUBS_SHOWS_HOLDER_KEY = "tab:Subscriptions:shows"
 
-        internal fun invalidateSubscriptionHolders(drop: (String) -> Unit) {
-            drop(SUBS_SHOWS_HOLDER_KEY)
-            drop(SUBS_INBOX_HOLDER_KEY)
+        internal fun cancelHolder(holder: Any?) {
+            when (holder) {
+                is PagedHolder<*> -> holder.cancel()
+                is LoadHolder<*> -> holder.cancel()
+            }
+        }
+
+        internal fun dropHolderFrom(holders: MutableMap<String, Any>, key: String) {
+            cancelHolder(holders.remove(key))
+        }
+
+        internal fun invalidateSubscriptionHolders(holders: MutableMap<String, Any>) {
+            dropHolderFrom(holders, SUBS_SHOWS_HOLDER_KEY)
+            dropHolderFrom(holders, SUBS_INBOX_HOLDER_KEY)
+        }
+
+        internal fun refreshStarredShowHolder(shows: PagedHolder<Podcast>?, pid: String, starred: Boolean) {
+            shows ?: return
+            shows.updateItem(pid) { it.copy(starred = starred) }
+            shows.refreshSilent(cancelInFlight = true)
         }
     }
 }

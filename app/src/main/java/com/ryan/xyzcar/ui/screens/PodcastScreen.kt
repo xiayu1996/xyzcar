@@ -162,15 +162,15 @@ private fun PodcastHeader(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> 
 fun SubscribeButtons(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    fun run(block: suspend () -> Podcast?, fallback: Podcast) {
+    fun run(block: suspend () -> Podcast?, fallback: Podcast, onAfter: (Podcast) -> Unit) {
         scope.launch {
             busy = true
             runCatching { block() }
                 .onSuccess { updated ->
-                    onUpdated(updated?.let { u -> u.copy(coverUrl = u.coverUrl.ifEmpty { p.coverUrl }) } ?: fallback)
+                    val resolved = updated?.let { u -> u.copy(coverUrl = u.coverUrl.ifEmpty { p.coverUrl }) } ?: fallback
+                    onUpdated(resolved)
                     vm.repo.invalidate("pod:${p.pid}")
-                    if (p.subscribed && fallback.subscribed != p.subscribed) vm.player.messages.value = "已取消订阅：${p.title}"
-                    vm.invalidateSubscriptions()
+                    onAfter(resolved)
                 }
                 .onFailure { vm.player.messages.value = errorText(it) }
             busy = false
@@ -178,11 +178,24 @@ fun SubscribeButtons(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit)
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BigButton(if (p.subscribed) "已订阅 · 点击取消" else "订阅", enabled = !busy, secondary = p.subscribed) {
-            run({ vm.repo.setSubscribed(p.pid, !p.subscribed) }, p.copy(subscribed = !p.subscribed, starred = false))
+            val nextSubscribed = !p.subscribed
+            run(
+                block = { vm.repo.setSubscribed(p.pid, nextSubscribed) },
+                fallback = p.copy(subscribed = nextSubscribed, starred = false),
+            ) {
+                if (p.subscribed && !nextSubscribed) vm.player.messages.value = "已取消订阅：${p.title}"
+                vm.invalidateSubscriptions()
+            }
         }
         if (p.subscribed) {
             BigButton(if (p.starred) "★ 已星标" else "☆ 星标", enabled = !busy, secondary = true) {
-                run({ vm.repo.setStarred(p.pid, !p.starred) }, p.copy(starred = !p.starred))
+                val nextStarred = !p.starred
+                run(
+                    block = { vm.repo.setStarred(p.pid, nextStarred) },
+                    fallback = p.copy(starred = nextStarred),
+                ) { resolved ->
+                    vm.refreshStarredShow(p.pid, resolved.starred)
+                }
             }
         }
     }
