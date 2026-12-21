@@ -66,6 +66,7 @@ data class SyncNotice(
     val writeEpoch: Long = 0L,
     val currentRemotePlayedAtMs: Long = 0L,
     val currentRemoteProgressSec: Int = -1,
+    val currentRemoteConfirmedEmpty: Boolean = false,
 ) {
     sealed interface Action {
         data class SwitchEpisode(val episode: Episode, val positionMs: Long, val playedAtMs: Long) : Action
@@ -612,6 +613,7 @@ class PlaybackCoordinator(
         }
         // 自动超时仅在前台且当前集真正出声时才自动授予 UserOverride，防止暂停/缓冲未出声/后台态静默覆写可信 LastPlayed
         if (!userInitiated && (!inForeground || engine?.isPlaying != true || engine?.currentEid != s.eid)) {
+            notifiedConflictKey = null
             DebugLog.kv("sync", "notice_timeout_skip_override", "eid" to s.eid.take(8), "fg" to inForeground, "playing" to (engine?.isPlaying == true))
             return
         }
@@ -625,12 +627,13 @@ class PlaybackCoordinator(
         }
         val nextRemoteTs = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs) observedTs else s.remotePlayedAtMs
         val nextRemoteSec = if (observedTs > 0L && observedTs >= s.remotePlayedAtMs && observedSec >= 0) observedSec else s.remoteProgressSec
+        val nextConfirmedEmpty = nextRemoteTs == 0L && (cur.currentRemoteConfirmedEmpty || s.remoteConfirmedEmpty)
         userMutationSeq++
         val updated = s.copy(
             authority = WriteAuthority.UserOverride,
             remotePlayedAtMs = nextRemoteTs,
             remoteProgressSec = nextRemoteSec,
-            remoteConfirmedEmpty = false,
+            remoteConfirmedEmpty = nextConfirmedEmpty,
             writeEpoch = ++nextWriteEpoch,
         )
         setActiveSession(updated)
@@ -1679,6 +1682,7 @@ class PlaybackCoordinator(
                             writeEpoch = curSession.writeEpoch,
                             currentRemotePlayedAtMs = curRemoteForSession?.second ?: 0L,
                             currentRemoteProgressSec = curRemoteForSession?.first ?: -1,
+                            currentRemoteConfirmedEmpty = queriedForSession && curRemoteForSession == null,
                         )
                         DebugLog.kv("sync", "reconcile_suggest_switch", "to" to action.episode.eid.take(8))
                     }
