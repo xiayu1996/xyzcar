@@ -16,7 +16,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
 import app.cash.paparazzi.Snapshot
@@ -45,6 +49,7 @@ import com.ryan.xyzcar.ui.theme.XyzCarTheme
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -332,6 +337,154 @@ class PositionMsRecompositionTest {
         assertEquals("Unfiltered PlayerUi must recompose on initial + 10 ticks", 11, unfilteredPlayerRecompositions)
         assertEquals("By-value positionMs must recompose on initial + 10 ticks", 11, byValuePositionRecompositions)
     }
+
+    @Test fun shownotesChapterHighlightTransitionsFromStaticToLivePlayback() {
+        val currentEidFlow = MutableStateFlow<String?>(null)
+        val playerFlow = MutableStateFlow(
+            PlayerUi(
+                episode = sampleNextEpisode,
+                isPlaying = false,
+                positionMs = 0L,
+                durationMs = 1_800_000L,
+                connected = true,
+            ),
+        )
+        val snapshots = mutableListOf<Set<String>>()
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            val onSeek = remember { { _: Long -> } }
+            val onOpen = remember { { _: String -> } }
+
+            LaunchedEffect(Unit) {
+                // Phase 1: Static progress (ep is NOT currently playing, progressSec = 0 -> chapter 0 active)
+                repeat(3) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+
+                // Phase 2: User starts playing this episode; positionMs State<Long> instance is replaced
+                playerFlow.value = PlayerUi(
+                    episode = sampleEpisode,
+                    isPlaying = true,
+                    positionMs = 5_000L,
+                    durationMs = 3_600_000L,
+                    connected = true,
+                )
+                currentEidFlow.value = sampleEpisode.eid
+                repeat(3) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+
+                // Phase 3: Advance across chapter 1 boundary (01:00 = 60_000ms)
+                playerFlow.value = playerFlow.value.copy(positionMs = 65_000L)
+                repeat(3) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+
+                // Phase 4: Advance across chapter 2 boundary (10:00 = 600_000ms)
+                playerFlow.value = playerFlow.value.copy(positionMs = 605_000L)
+                repeat(3) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+            }
+
+            XyzCarTheme(ThemeMode.Light) {
+                Shownotes(
+                    ep = sampleEpisode,
+                    currentEidFlow = currentEidFlow,
+                    playerStateFlow = playerFlow,
+                    onSeek = onSeek,
+                    onOpenPodcast = onOpen,
+                    onOpenEpisode = onOpen,
+                )
+            }
+        }
+
+        paparazzi.gif(view, "shownotes_static_to_live", 0, 1500, 20)
+
+        assertEquals("Expected 4 chapter highlight snapshots", 4, snapshots.size)
+
+        // Inactive chapters show their 2-digit index ("01", "02", "03"); the active chapter shows MiniWaveBars instead.
+        // Phase 1 (static, 00:00): chapter 0 active
+        assertFalse("Static: chapter 0 should be active", "01" in snapshots[0])
+        assertTrue("Static: chapter 1 should be inactive", "02" in snapshots[0])
+        assertTrue("Static: chapter 2 should be inactive", "03" in snapshots[0])
+
+        // Phase 2 (live, 00:05): chapter 0 still active
+        assertFalse("Live 00:05: chapter 0 should be active", "01" in snapshots[1])
+        assertTrue("Live 00:05: chapter 1 should be inactive", "02" in snapshots[1])
+
+        // Phase 3 (live, 01:05): chapter 1 must become active
+        assertTrue("Live 01:05: chapter 0 should become inactive", "01" in snapshots[2])
+        assertFalse("Live 01:05: chapter 1 should become active", "02" in snapshots[2])
+        assertTrue("Live 01:05: chapter 2 should be inactive", "03" in snapshots[2])
+
+        // Phase 4 (live, 10:05): chapter 2 must become active
+        assertTrue("Live 10:05: chapter 0 should be inactive", "01" in snapshots[3])
+        assertTrue("Live 10:05: chapter 1 should become inactive", "02" in snapshots[3])
+        assertFalse("Live 10:05: chapter 2 should become active", "03" in snapshots[3])
+    }
+
+    @Test fun miniPlayerUsesLivePositionProviderWhenNotInErrorAndShowsErrorWhenSet() {
+        val playerFlow = MutableStateFlow(
+            PlayerUi(
+                episode = sampleEpisode,
+                isPlaying = true,
+                positionMs = 65_000L,
+                durationMs = 3_600_000L,
+                connected = true,
+            ),
+        )
+        val snapshots = mutableListOf<Set<String>>()
+
+        val view = ComposeView(paparazzi.context)
+        view.setContent {
+            val player = playerFlow.collectAsState()
+            val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
+            val positionMsState = remember { derivedStateOf { player.value.positionMs } }
+            val positionMsProvider = remember { { positionMsState.value } }
+
+            LaunchedEffect(Unit) {
+                repeat(3) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+
+                playerFlow.value = playerFlow.value.copy(errorMessage = "网络异常，点击重试")
+                repeat(5) { withFrameNanos { } }
+                snapshots += view.collectSemanticsTexts()
+            }
+
+            XyzCarTheme(ThemeMode.Light) {
+                MiniPlayer(
+                    state = discretePlayer.value,
+                    queueSize = 0,
+                    a = noopActions,
+                    positionMsProvider = positionMsProvider,
+                )
+            }
+        }
+
+        paparazzi.gif(view, "mini_player_subtitle_error", 0, 1200, 20)
+
+        assertEquals("Expected 2 MiniPlayer snapshots", 2, snapshots.size)
+        assertTrue(
+            "Non-error MiniPlayer subtitle should use live positionMsProvider (01:05), not zeroed state.positionMs (00:00): ${snapshots[0]}",
+            snapshots[0].any { it.startsWith("01:05 / 1:00:00") },
+        )
+        assertTrue(
+            "Error MiniPlayer subtitle should display errorMessage: ${snapshots[1]}",
+            "网络异常，点击重试" in snapshots[1],
+        )
+    }
+}
+
+private fun ComposeView.collectSemanticsTexts(): Set<String> {
+    val root = (0 until childCount)
+        .map { getChildAt(it) }
+        .filterIsInstance<RootForTest>()
+        .firstOrNull() ?: return emptySet()
+    val out = mutableSetOf<String>()
+    fun visit(node: SemanticsNode) {
+        node.config.getOrNull(SemanticsProperties.Text)?.forEach { out += it.text }
+        node.children.forEach(::visit)
+    }
+    visit(root.semanticsOwner.unmergedRootSemanticsNode)
+    return out
 }
 
 @Composable
