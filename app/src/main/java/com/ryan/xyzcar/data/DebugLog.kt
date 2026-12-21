@@ -78,9 +78,4 @@ object DebugLog {
 
     @Synchronized
     fun read(): String = runCatching { file?.readText() }.getOrNull().orEmpty()
-
-    @Synchronized
-    fun clear() {
-        runCatching { file?.writeText("") }
-    }
 }

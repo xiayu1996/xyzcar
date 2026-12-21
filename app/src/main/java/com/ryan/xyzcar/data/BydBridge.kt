@@ -152,9 +152,31 @@ object BydBridge {
     }
 
     fun splitMetaData(ctx: Context): String = runCatching {
-        val ai = ctx.packageManager.getApplicationInfo(ctx.packageName, android.content.pm.PackageManager.GET_META_DATA)
-        ai.metaData?.get("BYD_SUPPORT_SPLIT_ACTIVITY")?.let { "$it(${it.javaClass.simpleName})" } ?: "absent"
+        val ai = ctx.packageManager.getApplicationInfoCompat(ctx.packageName, PackageManager.GET_META_DATA)
+        val meta = ai.metaData ?: return@runCatching "absent"
+        val key = "BYD_SUPPORT_SPLIT_ACTIVITY"
+        formatMetaDataValue(
+            containsKey = { meta.containsKey(key) },
+            getInt = { meta.getInt(key, it) },
+            getString = { meta.getString(key) },
+            getBoolean = { meta.getBoolean(key, it) },
+        )
     }.getOrElse { "error:${it.javaClass.simpleName}" }
+
+    internal fun formatMetaDataValue(
+        containsKey: () -> Boolean,
+        getInt: (Int) -> Int,
+        getString: () -> String?,
+        getBoolean: (Boolean) -> Boolean,
+    ): String {
+        if (!containsKey()) return "absent"
+        val intVal = getInt(Int.MIN_VALUE)
+        if (intVal != Int.MIN_VALUE || getInt(Int.MAX_VALUE) == Int.MIN_VALUE) return "$intVal(Integer)"
+        getString()?.let { return "$it(String)" }
+        val boolVal = getBoolean(false)
+        if (boolVal || !getBoolean(true)) return "$boolVal(Boolean)"
+        return "absent"
+    }
 
     /** 小迪的默认应用设置，值是包名 */
     fun readSwitch(ctx: Context, key: String): String? = runCatching {
@@ -165,10 +187,10 @@ object BydBridge {
 
     /** 只照写包名、短数字、布尔；其他值只记长度和包名，因为个人设置里可能有地址、昵称 */
     fun voiceProbe(ctx: Context): List<Pair<String, String>> {
-        val ver = runCatching { ctx.packageManager.getPackageInfo(VOICE_PKG, 0).versionName ?: "?" }.getOrNull()
+        val ver = runCatching { ctx.packageManager.getPackageInfoCompat(VOICE_PKG, 0).versionName ?: "?" }.getOrNull()
             ?: return listOf("voice.version" to "absent")
         val out = mutableListOf("voice.version" to ver)
-        out += "voice.provider" to (runCatching { ctx.packageManager.resolveContentProvider(VOICE_PKG, 0) }.getOrNull()?.let { "exported=${it.exported}" } ?: "absent")
+        out += "voice.provider" to (runCatching { ctx.packageManager.resolveContentProviderCompat(VOICE_PKG, 0) }.getOrNull()?.let { "exported=${it.exported}" } ?: "absent")
         runCatching {
             ctx.contentResolver.query(PERSON_BEAN, arrayOf("SETTING", "VALUE"), null, null, null)?.use { c ->
                 out += "voice.rows" to c.count.toString()
@@ -227,7 +249,7 @@ object BydBridge {
         for (pkg in MEDIA_PKGS) {
             val short = pkg.substringAfterLast('.')
             val flags = PackageManager.GET_SERVICES or PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
-            val pi = runCatching { pm.getPackageInfo(pkg, flags) }.getOrNull()
+            val pi = runCatching { pm.getPackageInfoCompat(pkg, flags) }.getOrNull()
             if (pi == null) { out += "media.$short" to "absent"; continue }
             val ai = pi.applicationInfo
             out += "media.$short.version" to "${pi.versionName}/${androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)}"
@@ -240,14 +262,14 @@ object BydBridge {
         }
         for (a in MEDIA_ACTIONS) {
             out += "media.action.${a.substringAfterLast('.')}" to runCatching {
-                pm.queryIntentServices(Intent(a), 0).joinToString(",") { "${it.serviceInfo.packageName}/${it.serviceInfo.name}(${it.serviceInfo.permission ?: "open"})" }
+                pm.queryIntentServicesCompat(Intent(a), 0).joinToString(",") { "${it.serviceInfo.packageName}/${it.serviceInfo.name}(${it.serviceInfo.permission ?: "open"})" }
             }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
         }
         out += "media.browser_services" to runCatching {
-            pm.queryIntentServices(Intent("android.media.browse.MediaBrowserService"), 0).map { it.serviceInfo.packageName }.distinct().sorted().joinToString(",")
+            pm.queryIntentServicesCompat(Intent("android.media.browse.MediaBrowserService"), 0).map { it.serviceInfo.packageName }.distinct().sorted().joinToString(",")
         }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
         out += "media.fce_helpers" to runCatching {
-            pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            pm.queryIntentActivitiesCompat(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                 .map { it.activityInfo.packageName }.filter { it.startsWith("com.fce.") }.distinct().joinToString(",")
         }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
         return out
