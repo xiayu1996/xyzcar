@@ -12,8 +12,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -87,6 +89,7 @@ import com.ryan.xyzcar.ui.theme.Xyz
 
 internal val MotionEase = CubicBezierEasing(0.35f, 0f, 0.35f, 1f)
 private val PlayerEase = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+private const val UNDO_CLEAR_DURATION_MS = 6_000L
 
 fun Tab.icon(selected: Boolean): ImageVector = when (this) {
     Tab.Subscriptions -> if (selected) Icons.Filled.Subscriptions else Icons.Outlined.Subscriptions
@@ -102,14 +105,16 @@ fun MainLayout(vm: AppViewModel) {
     val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
     val positionMsState = remember { derivedStateOf { player.value.positionMs } }
     val positionMsProvider = remember { { positionMsState.value } }
-    val currentEid by vm.player.currentEid.collectAsState()
-    val queue = remember(currentEid, vm.queueVersion) { vm.repo.queue }
+    val queue by vm.repo.queueFlow.collectAsState()
     val queueSize = queue.size
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
     val notice by vm.player.notice.collectAsState()
     var shownNotice by remember { mutableStateOf<SyncNotice?>(null) }
     if (notice != null) shownNotice = notice
+    val undoClear = vm.pendingUndoClear
+    var shownUndoClear by remember { mutableStateOf<AppViewModel.QueueClearUndo?>(null) }
+    if (undoClear != null) shownUndoClear = undoClear
     LaunchedEffect(msg) {
         msg?.let { snackbar.showSnackbar(it); vm.player.messages.value = null }
     }
@@ -117,6 +122,11 @@ fun MainLayout(vm: AppViewModel) {
         val cur = notice ?: return@LaunchedEffect
         kotlinx.coroutines.delay(cur.durationMs)
         vm.player.dismissNotice(cur.id, userInitiated = false)
+    }
+    LaunchedEffect(undoClear?.id) {
+        val cur = undoClear ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(UNDO_CLEAR_DURATION_MS)
+        vm.dismissUndoClear(cur.id)
     }
 
     BackHandler(enabled = vm.playerExpanded || vm.stack.size > 1) { vm.back() }
@@ -162,10 +172,11 @@ fun MainLayout(vm: AppViewModel) {
             selectPane = vm::selectPlayerPane,
             cycleTranscriptSize = vm::cycleTranscriptSize,
             retryTranscript = vm::retryTranscript,
-            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() } },
-            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx); vm.bumpQueue() },
-            removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid); vm.bumpQueue() },
-            clearQueue = { vm.repo.clearQueue(); vm.bumpQueue() },
+            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
+            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx) },
+            moveQueueBy = { ep, delta -> vm.repo.moveInQueue(ep.eid, delta) },
+            removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid) },
+            clearQueue = vm::clearQueueWithUndo,
         )
     }
     // 旋转、分屏改宽度时内容区整体搬家，不丢状态、不重放转场
@@ -181,10 +192,53 @@ fun MainLayout(vm: AppViewModel) {
         }
     }
 
+    // 常规布局底部统一纵向排布：撤销条、同步提示条、自动连播条与迷你播放条顺次叠放，彻底消除硬编码偏移重叠
     val playbackBar = @Composable { modifier: Modifier ->
         val ps = discretePlayer.value
-        AutoNextBanner(ps, queueSize, vm.player::cancelAutoNext, vm.player::swapAutoNext, modifier, positionMsProvider = positionMsProvider)
-        MiniPlayer(ps, queueSize, actions, modifier, positionMsProvider = positionMsProvider)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            AnimatedVisibility(
+                visible = !vm.playerExpanded && undoClear != null,
+                enter = expandVertically(tween(260, easing = PlayerEase)) + fadeIn(tween(220)),
+                exit = shrinkVertically(tween(200, easing = PlayerEase)) + fadeOut(tween(160)),
+            ) {
+                shownUndoClear?.let { cur ->
+                    Box(Modifier.padding(bottom = 10.dp)) {
+                        UndoClearPill(
+                            count = cur.items.size,
+                            onUndo = vm::undoClearQueue,
+                            onDismiss = { vm.dismissUndoClear(cur.id) },
+                        )
+                    }
+                }
+            }
+            AnimatedVisibility(
+                visible = !vm.playerExpanded && notice != null,
+                enter = expandVertically(tween(260, easing = PlayerEase)) + fadeIn(tween(220)),
+                exit = shrinkVertically(tween(200, easing = PlayerEase)) + fadeOut(tween(160)),
+            ) {
+                shownNotice?.let { cur ->
+                    Box(Modifier.padding(bottom = 10.dp)) {
+                        SyncNoticePill(
+                            notice = cur,
+                            onAction = { vm.player.applyNoticeAction(cur.id) },
+                            onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
+                        )
+                    }
+                }
+            }
+            AutoNextBanner(
+                ps,
+                queueSize,
+                vm.player::cancelAutoNext,
+                vm.player::swapAutoNext,
+                Modifier.fillMaxWidth(),
+                positionMsProvider = positionMsProvider,
+            )
+            MiniPlayer(ps, queueSize, actions, Modifier, positionMsProvider = positionMsProvider)
+        }
     }
     val badgedTabs = if (vm.update.hasBadge) setOf(Tab.Me) else emptySet()
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
@@ -273,23 +327,63 @@ fun MainLayout(vm: AppViewModel) {
                 }
             }
         }
-        // 折叠态顶层同步提示条：贴底栏上方，退场保留末帧确保退出动画完整
+        // 全屏播放页底部清空撤销条：顶部已放置 AutoNextBanner 与 SyncNoticePill，底部互不遮挡
         AnimatedVisibility(
-            visible = !vm.playerExpanded && notice != null,
+            visible = vm.playerExpanded && undoClear != null,
             enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
             exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = if (narrow) 172.dp else 112.dp),
+                .padding(start = 24.dp, end = 24.dp, bottom = 32.dp),
         ) {
-            shownNotice?.let { cur ->
-                SyncNoticePill(
-                    notice = cur,
-                    onAction = { vm.player.applyNoticeAction(cur.id) },
-                    onDismiss = { vm.player.dismissNotice(cur.id, userInitiated = true) },
+            shownUndoClear?.let { cur ->
+                UndoClearPill(
+                    count = cur.items.size,
+                    onUndo = vm::undoClearQueue,
+                    onDismiss = { vm.dismissUndoClear(cur.id) },
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun UndoClearPill(count: Int, onUndo: () -> Unit, onDismiss: () -> Unit) {
+    val x = Xyz
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .widthIn(max = 680.dp)
+            .clip(RoundedCornerShape(50))
+            .background(x.text.copy(alpha = 0.94f))
+            .pressable(pressedScale = 0.985f) { onDismiss() }
+            .padding(start = 8.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .defaultMinSize(minWidth = 88.dp, minHeight = Dims.touch)
+                .clip(RoundedCornerShape(50))
+                .background(x.accent)
+                .pressable(pressedScale = 0.94f) { onUndo() }
+                .padding(horizontal = 22.dp),
+        ) {
+            Text(
+                "撤销",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onPrimary,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Text(
+            "已清空播放列表（$count 集）",
+            style = MaterialTheme.typography.bodyLarge,
+            color = x.bg,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
+        )
     }
 }
 

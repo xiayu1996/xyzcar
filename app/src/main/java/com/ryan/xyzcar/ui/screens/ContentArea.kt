@@ -83,9 +83,19 @@ class EpisodeActions(private val vm: AppViewModel) {
         vm.player.play(ep)
     }
     fun enqueue(ep: Episode) {
-        vm.repo.enqueue(ep)
-        vm.bumpQueue()
+        vm.enqueue(ep)
         vm.player.messages.value = "已加入播放列表：${ep.title}"
+    }
+    fun playNext(ep: Episode) {
+        if (ep.paid) {
+            vm.player.messages.value = "付费单集暂不支持播放"
+            return
+        }
+        vm.player.messages.value = if (vm.playNext(ep)) {
+            "已设为下一集播放：${ep.title}"
+        } else {
+            "当前正在播放这一集"
+        }
     }
     fun togglePlayed(ep: Episode) {
         val markPlayed = ep.isTodo()

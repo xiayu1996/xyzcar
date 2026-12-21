@@ -554,6 +554,7 @@ class Repository(
             if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
         }
         outgoing2?.job?.cancel()
+        local.syncQueue()
     }
 
     suspend fun removeAccount(id: String) {
@@ -570,6 +571,7 @@ class Repository(
         }
         removed2?.job?.cancel()
         local.dropAccount(id)
+        local.syncQueue()
     }
 
     /** 成功返回 null，失败返回原因 */
@@ -601,6 +603,7 @@ class Repository(
             }
         }
         outgoing2.forEach { it.job.cancel() }
+        local.syncQueue()
         return null
     }
 
@@ -622,6 +625,7 @@ class Repository(
             if (p != null && p != tokens.activeId) accountSlots.remove(p) else null
         }
         removed2?.job?.cancel()
+        local.syncQueue()
     }
 
     data class SubscriptionPage(val items: List<Podcast>, val loadMoreKey: JsonElement?, val fromDisk: Boolean = false)
@@ -1405,7 +1409,13 @@ class Repository(
     fun rejectAuto(eid: String) { local.autoRejected = local.autoRejected.filter { it != eid } + eid }
 
     val queue: List<Episode> get() = local.queue
+    val queueFlow: StateFlow<List<Episode>> = local.queueFlow
     fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
+    fun playNext(ep: Episode, currentEid: String? = null): Boolean {
+        if (ep.paid || (currentEid != null && ep.eid == currentEid)) return false
+        local.queue = listOf(ep.lite()) + local.queue.filter { it.eid != ep.eid }
+        return true
+    }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
     fun moveInQueue(eid: String, delta: Int) {
         val q = local.queue.toMutableList()
@@ -1416,6 +1426,7 @@ class Repository(
         local.queue = q
     }
     fun clearQueue() { local.queue = emptyList() }
+    fun restoreQueue(items: List<Episode>) { local.queue = items.distinctBy { it.eid }.map { it.lite() } }
 
     companion object {
         const val CACHE_MS = 5 * 60 * 1000L

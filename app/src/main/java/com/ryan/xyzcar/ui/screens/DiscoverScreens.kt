@@ -247,6 +247,8 @@ private fun DiscoverSquareBody(
     playingEid: String?,
     actions: EpisodeActions,
 ) {
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     Column(Modifier.fillMaxSize()) {
         RefreshErrorBanner(
             message = h.error.takeIf { h.data != null },
@@ -278,6 +280,7 @@ private fun DiscoverSquareBody(
                                 selected = st.topTab,
                                 onSelect = { st.topTab = it },
                                 playingEid = playingEid,
+                                queuedEids = queuedEids,
                                 onOpen = actions::open,
                                 onPlay = actions::play,
                             ) { t -> vm.push(Route.TopListRoute(t.topCategory, t.title)) }
@@ -294,7 +297,7 @@ private fun DiscoverSquareBody(
                 if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
                 if (sec.episodes.isNotEmpty()) {
                     item("sec-$i-pager") {
-                        Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play) }
+                        Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play, queuedEids = queuedEids) }
                     }
                 }
             }
@@ -311,6 +314,7 @@ internal fun TopListsBlock(
     onOpen: (Episode) -> Unit,
     onPlay: (Episode) -> Unit,
     modifier: Modifier = Modifier,
+    queuedEids: Set<String> = emptySet(),
     onOpenFull: (DiscoverySection) -> Unit,
 ) {
     val sel = selected.coerceIn(0, tops.lastIndex)
@@ -333,7 +337,7 @@ internal fun TopListsBlock(
             label = "topTab",
         ) { i ->
             // 刷新后榜单变少时，退场中的旧页可能拿到越界的序号
-            tops.getOrNull(i)?.let { EpisodePager(it.episodes, playingEid, onOpen, onPlay, ranked = true) }
+            tops.getOrNull(i)?.let { EpisodePager(it.episodes, playingEid, onOpen, onPlay, ranked = true, queuedEids = queuedEids) }
         }
     }
 }
@@ -346,7 +350,14 @@ internal fun episodeColumns(widthDp: Float): Int = when {
 
 /** 一屏只放整数列：露出下一列半截时只剩一排播放键，像每集有两个播放键 */
 @Composable
-fun EpisodePager(eps: List<Episode>, playingEid: String?, onOpen: (Episode) -> Unit, onPlay: (Episode) -> Unit, ranked: Boolean = false) {
+fun EpisodePager(
+    eps: List<Episode>,
+    playingEid: String?,
+    onOpen: (Episode) -> Unit,
+    onPlay: (Episode) -> Unit,
+    ranked: Boolean = false,
+    queuedEids: Set<String> = emptySet(),
+) {
     val cols = remember(eps) { eps.chunked(3) }
     val state = rememberLazyListState()
     val gap = 28.dp
@@ -366,7 +377,7 @@ fun EpisodePager(eps: List<Episode>, playingEid: String?, onOpen: (Episode) -> U
                                         modifier = Modifier.width(44.dp),
                                     )
                                 }
-                                EpisodeRow(ep, onOpen = { onOpen(ep) }, onPlay = { onPlay(ep) }, playing = playingEid == ep.eid, modifier = Modifier.weight(1f))
+                                EpisodeRow(ep, onOpen = { onOpen(ep) }, onPlay = { onPlay(ep) }, playing = playingEid == ep.eid, queued = ep.eid in queuedEids, modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -411,7 +422,10 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
     val h = vm.loadHolder(holderKey, load)
     LaunchedEffect(holderKey) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(title, onBack) {
             RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.load(true) }
@@ -437,7 +451,16 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
                             "${i + 1}", style = MaterialTheme.typography.titleLarge, color = if (i < 3) Xyz.accent else Xyz.sub,
                             modifier = Modifier.width(56.dp),
                         )
-                        EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) }, playing = playingEid == ep.eid)
+                        EpisodeRow(
+                            ep,
+                            onOpen = { actions.open(ep) },
+                            onPlay = { actions.play(ep) },
+                            onEnqueue = { actions.enqueue(ep) },
+                            playing = playingEid == ep.eid,
+                            currentEid = currentEid,
+                            queued = ep.eid in queuedEids,
+                            onPlayNext = { actions.playNext(ep) },
+                        )
                     }
                 }
             }
@@ -454,12 +477,24 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     val h = vm.pagedHolder<Episode>("picks:data", { it.eid }) { key -> vm.repo.editorPicks(key) }
     LaunchedEffect(Unit) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     ScreenHeader("编辑精选", onBack)
     PagedBody(h, "暂时没有内容") {
         items(h.items, key = { it.eid }) { ep ->
-            EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+            EpisodeRow(
+                ep,
+                onOpen = { actions.open(ep) },
+                onPlay = { actions.play(ep) },
+                onEnqueue = { actions.enqueue(ep) },
+                playing = playingEid == ep.eid,
+                currentEid = currentEid,
+                queued = ep.eid in queuedEids,
+                onPlayNext = { actions.playNext(ep) },
+                modifier = Modifier.animateItem(),
+            )
         }
     }
 }

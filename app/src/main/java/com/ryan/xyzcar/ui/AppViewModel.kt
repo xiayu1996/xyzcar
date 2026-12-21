@@ -359,10 +359,84 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         pendingNotificationPermission = false
     }
 
-    /** 队列存在 prefs 里，改动后 +1 触发界面刷新 */
-    var queueVersion by mutableStateOf(0)
-        private set
-    fun bumpQueue() { queueVersion++ }
+    data class QueueClearUndo(
+        val id: Long,
+        val accountId: String?,
+        val demo: Boolean,
+        val items: List<Episode>,
+    )
+
+    internal class QueueUndoController(
+        private val currentAccountId: () -> String?,
+        private val isDemo: () -> Boolean,
+        private val isSwitching: () -> Boolean,
+        private val readQueue: () -> List<Episode>,
+        private val clearQueue: () -> Unit,
+        private val restoreQueue: (List<Episode>) -> Unit,
+    ) {
+        private var seq = 0L
+        var pending by mutableStateOf<QueueClearUndo?>(null)
+            private set
+
+        fun clearWithUndo(): Boolean {
+            if (isSwitching()) return false
+            val accountId = currentAccountId()
+            val demo = isDemo()
+            val snapshot = readQueue()
+            if (snapshot.isEmpty()) return false
+            clearQueue()
+            pending = QueueClearUndo(++seq, accountId, demo, snapshot)
+            return true
+        }
+
+        fun undo(): Boolean {
+            val cur = pending ?: return false
+            pending = null
+            if (isSwitching()) return false
+            if (cur.accountId != currentAccountId() || cur.demo != isDemo()) return false
+            restoreQueue(cur.items)
+            return true
+        }
+
+        fun dismiss(id: Long? = null) {
+            if (id == null || pending?.id == id) {
+                pending = null
+            }
+        }
+    }
+
+    private val queueUndo = QueueUndoController(
+        currentAccountId = { repo.accountId },
+        isDemo = { repo.demo },
+        isSwitching = { switching?.isActive == true },
+        readQueue = { repo.queue },
+        clearQueue = { repo.clearQueue() },
+        restoreQueue = { repo.restoreQueue(it) },
+    )
+    val pendingUndoClear: QueueClearUndo? get() = queueUndo.pending
+
+    fun enqueue(ep: Episode) {
+        dismissUndoClear()
+        repo.enqueue(ep)
+    }
+
+    fun playNext(ep: Episode): Boolean {
+        if (!repo.playNext(ep, currentEid = player.currentEid.value)) return false
+        dismissUndoClear()
+        return true
+    }
+
+    fun clearQueueWithUndo() {
+        queueUndo.clearWithUndo()
+    }
+
+    fun undoClearQueue() {
+        queueUndo.undo()
+    }
+
+    fun dismissUndoClear(id: Long? = null) {
+        queueUndo.dismiss(id)
+    }
 
     /** 5 档显示大小：全局联动，内容区与外框按比例协同缩放 */
     var sizeLevel by mutableStateOf(app.local.sizeLevel)
@@ -648,6 +722,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun changeAccount(id: String?, after: () -> Unit = {}) {
         if (switching?.isActive == true) return
+        dismissUndoClear()
         switching = viewModelScope.launch {
             val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()
@@ -660,6 +735,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun enterAccount() {
         holders.values.forEach(::cancelHolder)
         holders.clear()
+        dismissUndoClear()
         playerExpanded = false
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
         accounts = repo.accounts()
@@ -671,7 +747,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             svc?.notifyAccountLoggedOut()
         }
-        bumpQueue()
     }
 
     fun refreshAccounts() { accounts = repo.accounts() }
@@ -709,6 +784,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onLoggedIn() {
+        dismissUndoClear()
         val epoch = authController.currentResetEpoch()
         loginCompletionJob?.cancel()
         loginCompletionJob = viewModelScope.launch {
@@ -747,6 +823,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         repo.demo = true
+        dismissUndoClear()
         if (app.local.lastPlayed == null) app.local.lastPlayed = com.ryan.xyzcar.data.LastPlayed(com.ryan.xyzcar.data.DemoData.episodes.first(), 754_000)
         loggedIn = true
         com.ryan.xyzcar.player.PlaybackService.current?.notifyAccountChanged()
@@ -772,6 +849,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (repo.demo) return
         val id = repo.accountId ?: return
         if (switching?.isActive == true) return
+        dismissUndoClear()
         switching = viewModelScope.launch {
             val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()

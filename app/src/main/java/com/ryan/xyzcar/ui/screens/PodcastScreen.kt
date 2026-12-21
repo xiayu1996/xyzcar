@@ -180,7 +180,10 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val info = vm.loadHolder("pod:$pid:info") { force -> vm.repo.podcast(pid, force) }
     LaunchedEffect(pid) { info.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
     val actions = EpisodeActions(vm)
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
 
     Accented(info.data?.color) { Column {
     ScreenHeader(info.data?.title ?: "节目", onBack)
@@ -294,6 +297,9 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     onTogglePlayed = { actions.togglePlayed(e) },
                     showPodcast = false,
                     playing = playingEid == e.eid,
+                    currentEid = currentEid,
+                    queued = e.eid in queuedEids,
+                    onPlayNext = { actions.playNext(e) },
                     modifier = Modifier.animateItem(),
                 )
             }

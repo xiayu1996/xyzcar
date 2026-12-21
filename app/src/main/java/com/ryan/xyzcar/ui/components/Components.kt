@@ -56,11 +56,13 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -578,18 +580,23 @@ fun EpisodeRow(
     onTogglePlayed: (() -> Unit)? = null,
     showPodcast: Boolean = true,
     playing: Boolean = false,
+    currentEid: String? = null,
     highlightWords: List<String> = emptyList(),
+    queued: Boolean = false,
+    onPlayNext: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val x = Xyz
     com.ryan.xyzcar.ui.theme.Accented(ep.color) {
         BoxWithConstraints(modifier.fillMaxWidth()) {
             val compact = maxWidth < 460.dp
-            val effectiveCover = if (compact) Dims.cover.coerceAtMost(72.dp) else Dims.cover
+            val effectiveCover = if (compact) Dims.cover.coerceAtMost(64.dp) else Dims.cover
             val playSize = if (compact) 56.dp else 68.dp
             val touch = if (compact) 64.dp else Dims.touch
-            val gapAfterPlay = if (compact) 6.dp else 10.dp
-            val gapAfterCover = if (compact) 10.dp else Dims.gap
+            val iconBtnSize = if (compact) 52.dp else Dims.touch
+            val gapAfterPlay = if (compact) 4.dp else 10.dp
+            val gapAfterCover = if (compact) 8.dp else Dims.gap
+            val enqueueTint by animateColorAsState(if (queued) x.accent else x.sub, tween(220), label = "enqueueTint")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -617,6 +624,25 @@ fun EpisodeRow(
                         AnimatedVisibility(playing, enter = fadeIn(), exit = fadeOut()) {
                             Row {
                                 Icon(Icons.Filled.GraphicEq, "正在播放", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                        }
+                        AnimatedVisibility(queued, enter = fadeIn(), exit = fadeOut()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(x.accentFill)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        "已加入",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = x.accentText,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
                                 Spacer(Modifier.width(6.dp))
                             }
                         }
@@ -657,9 +683,22 @@ fun EpisodeRow(
                         }
                     }
                 }
+                val isCurrentEpisode = playing || currentEid == ep.eid
+                if (onPlayNext != null && !ep.paid && !isCurrentEpisode) {
+                    Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
+                    RoundIconButton(Icons.Filled.QueuePlayNext, "下一集播放", size = iconBtnSize, minTouch = touch, plain = true, tint = x.sub, onClick = onPlayNext)
+                }
                 if (onEnqueue != null && !ep.paid) {
-                    Spacer(Modifier.width(4.dp))
-                    RoundIconButton(Icons.AutoMirrored.Filled.PlaylistAdd, "加入播放列表", size = touch, minTouch = touch, plain = true, tint = x.sub, onClick = onEnqueue)
+                    Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
+                    RoundIconButton(
+                        if (queued) Icons.AutoMirrored.Filled.PlaylistAddCheck else Icons.AutoMirrored.Filled.PlaylistAdd,
+                        if (queued) "已在播放列表" else "加入播放列表",
+                        size = iconBtnSize,
+                        minTouch = touch,
+                        plain = true,
+                        tint = enqueueTint,
+                        onClick = onEnqueue,
+                    )
                 }
             }
         }
