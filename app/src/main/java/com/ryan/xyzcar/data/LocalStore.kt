@@ -149,6 +149,16 @@ class LocalStore internal constructor(
         get() = prefs.getBoolean("auto_fresh", false)
         set(v) = prefs.edit().putBoolean("auto_fresh", v).apply()
 
+    /** 跳过静音片段；默认关，整台车机共用 */
+    var skipSilence: Boolean
+        get() = prefs.getBoolean("skip_silence", false)
+        set(v) = prefs.edit().putBoolean("skip_silence", v).apply()
+
+    /** 人声增强（LoudnessEnhancer）；默认关，整台车机共用 */
+    var voiceBoost: Boolean
+        get() = prefs.getBoolean("voice_boost", false)
+        set(v) = prefs.edit().putBoolean("voice_boost", v).apply()
+
     @Synchronized
     override fun dropAccount(id: String) {
         synchronized(queueCache) {
