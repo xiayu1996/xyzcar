@@ -225,6 +225,10 @@ class Repository(
         val reset: Boolean = false,
     )
     data class RemoteBaseline(val playedAtMs: Long = 0L, val progressSec: Int = -1, val confirmedEmpty: Boolean = false)
+    /** accessOrder = true：按最近访问/写入的 LRU 顺序淘汰，避免长会话无限增长；仅保护当前播放与本地活跃条目 */
+    private val progressCache = LinkedHashMap<String, EpisodeProgress>(16, 0.75f, true)
+    private var activeLocalEid: String? = null
+    private val localProgressEids = LinkedHashSet<String>()
     private val _progressFlow = MutableStateFlow<Map<String, EpisodeProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, EpisodeProgress>> = _progressFlow.asStateFlow()
     private val remoteBaselines = ConcurrentHashMap<String, RemoteBaseline>()
@@ -275,48 +279,101 @@ class Repository(
         durationSec: Int = 0,
         finished: Boolean = false,
         manualOverride: Boolean = false,
+        force: Boolean = false,
     ) {
         if (eid.isEmpty() || progressSec < 0) return
         val done = isEpisodeCompleted(durationSec, progressSec, finished)
-        _progressFlow.update { cur ->
-            val prev = cur[eid]
+        synchronized(progressCache) {
+            activeLocalEid = eid
+            touchLocalProtectedLocked(eid)
+            val prev = progressCache[eid]
             val keepUnplayedOverride = !manualOverride && prev != null && prev.manualOverride && !prev.finished && !done
             val nextManualOverride = manualOverride || keepUnplayedOverride
-            if (!manualOverride && prev != null && !prev.reset && prev.finished == done && prev.manualOverride == nextManualOverride && kotlin.math.abs(prev.progressSec - progressSec) < 5 && !done) {
-                cur
-            } else {
-                cur + (eid to EpisodeProgress(progressSec, done, nextManualOverride))
+            val next = EpisodeProgress(progressSec, done, nextManualOverride)
+            if (prev == next) return
+            val stateBoundaryChanged =
+                prev == null ||
+                    prev.reset ||
+                    prev.finished != done ||
+                    prev.manualOverride != nextManualOverride ||
+                    (prev.progressSec > 0) != (progressSec > 0)
+            if (!force && !manualOverride && !stateBoundaryChanged && kotlin.math.abs(prev.progressSec - progressSec) < PROGRESS_EMIT_DELTA_SEC) {
+                return
             }
+            progressCache[eid] = next
+            evictIfNeededLocked()
+            _progressFlow.value = LinkedHashMap(progressCache)
         }
     }
 
-    private fun publishProgress(
+    internal fun publishProgress(
         entries: Map<String, Int>,
         eps: List<Episode> = emptyList(),
         clearedEids: Set<String> = emptySet(),
     ) {
         if (entries.isEmpty() && clearedEids.isEmpty()) return
-        val byEid = eps.associateBy { it.eid }
-        _progressFlow.update { cur ->
-            val next = cur.toMutableMap()
+        val byEid = if (eps.isEmpty()) emptyMap() else eps.associateBy { it.eid }
+        synchronized(progressCache) {
+            var changed = false
             clearedEids.forEach { eid ->
-                next[eid] = EpisodeProgress(0, finished = false, reset = true)
+                val next = EpisodeProgress(0, finished = false, reset = true)
+                if (progressCache[eid] != next) {
+                    progressCache[eid] = next
+                    changed = true
+                }
             }
             entries.forEach { (eid, sec) ->
-                val prev = next[eid]
-                if (prev != null && prev.manualOverride && !prev.finished) {
+                val prev = progressCache[eid]
+                val next = if (prev != null && prev.manualOverride && !prev.finished) {
                     // 手动标记未听后，原列表条目可能仍带 finished=true；在远端按位置重新播满前必须保留 manualOverride
                     val doneByPos = byEid[eid]?.let { isEpisodeCompleted(it.durationSec, sec, finished = false) } == true
-                    next[eid] = if (doneByPos) {
+                    if (doneByPos) {
                         EpisodeProgress(sec, finished = true, manualOverride = false)
                     } else {
                         EpisodeProgress(sec, finished = false, manualOverride = true)
                     }
                 } else {
-                    next[eid] = EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+                    EpisodeProgress(sec, byEid[eid]?.isCompletedAt(sec) == true)
+                }
+                if (progressCache[eid] != next) {
+                    progressCache[eid] = next
+                    changed = true
                 }
             }
-            next
+            if (changed) {
+                evictIfNeededLocked()
+                _progressFlow.value = LinkedHashMap(progressCache)
+            }
+        }
+    }
+
+    private fun touchLocalProtectedLocked(eid: String) {
+        localProgressEids.remove(eid)
+        localProgressEids.add(eid)
+        while (localProgressEids.size > MAX_PROTECTED_LOCAL_ENTRIES) {
+            val it = localProgressEids.iterator()
+            it.next()
+            it.remove()
+        }
+    }
+
+    private fun evictIfNeededLocked() {
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, _) -> eid != activeLocalEid && eid !in localProgressEids }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { (eid, _) -> eid != activeLocalEid }
+        if (progressCache.size <= MAX_PROGRESS_ENTRIES) return
+        evictMatchingLocked { true }
+    }
+
+    private fun evictMatchingLocked(predicate: (Map.Entry<String, EpisodeProgress>) -> Boolean) {
+        val it = progressCache.entries.iterator()
+        while (progressCache.size > MAX_PROGRESS_ENTRIES && it.hasNext()) {
+            val entry = it.next()
+            if (predicate(entry)) {
+                it.remove()
+                localProgressEids.remove(entry.key)
+            }
         }
     }
 
@@ -469,7 +526,12 @@ class Repository(
         cacheAccountEpoch++
         clearMemCacheLocked()
         bumpRecentHistoryEpochLocked()
-        _progressFlow.value = emptyMap()
+        synchronized(progressCache) {
+            progressCache.clear()
+            localProgressEids.clear()
+            activeLocalEid = null
+            _progressFlow.value = emptyMap()
+        }
         remoteBaselines.clear()
         profileCache = profile
     }
@@ -1359,6 +1421,9 @@ class Repository(
         const val CACHE_MS = 5 * 60 * 1000L
         /** 够来回切换几个分类、节目，又不会越积越多 */
         const val MAX_CACHED = 40
+        const val MAX_PROGRESS_ENTRIES = 500
+        internal const val MAX_PROTECTED_LOCAL_ENTRIES = 64
+        const val PROGRESS_EMIT_DELTA_SEC = 15
         const val PROGRESS_CHUNK_SIZE = 50
         const val PROGRESS_MAX_CONCURRENCY = 4
         const val FILTER_WAVE_PAGES = 3
