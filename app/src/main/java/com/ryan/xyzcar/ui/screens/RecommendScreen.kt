@@ -1,6 +1,7 @@
 package com.ryan.xyzcar.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -65,6 +66,7 @@ import com.ryan.xyzcar.ui.components.Cover
 import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.PagedGridBody
+import com.ryan.xyzcar.ui.components.RefreshErrorBanner
 import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SkeletonRows
@@ -88,6 +90,8 @@ internal class RecommendState {
     var appended by mutableStateOf<List<Episode>>(emptyList())
     var refreshing by mutableStateOf(false)
     var loadingMore by mutableStateOf(false)
+    var batchError by mutableStateOf<String?>(null)
+    var lastBatchPrepend by mutableStateOf(true)
     val gridState = LazyGridState()
 }
 
@@ -193,12 +197,13 @@ internal fun CategoryDetailHeader(
 @Composable
 fun CategoryDetailScreen(vm: AppViewModel, id: String, name: String, onBack: (() -> Unit)?) {
     val st = vm.holder("cat:$id:state") { CategoryDetailState() }
-    val sub = st.subTab
-    val h = vm.pagedHolder<Episode>("cat:$id:eps:$sub", { it.eid }) { key ->
-        val force = if (key == null) st.consumeForceRefresh(sub) else false
-        vm.repo.categoryEpisodes(id, sub, key, force)
+    fun holderFor(tab: String) = vm.pagedHolder<Episode>("cat:$id:eps:$tab", { it.eid }) { key ->
+        val force = if (key == null) st.consumeForceRefresh(tab) else false
+        vm.repo.categoryEpisodes(id, tab, key, force)
     }
-    LaunchedEffect(id, sub) { h.ensureLoaded() }
+    val sub = st.subTab
+    val current = holderFor(sub)
+    LaunchedEffect(id, sub) { current.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
 
@@ -206,41 +211,64 @@ fun CategoryDetailScreen(vm: AppViewModel, id: String, name: String, onBack: (()
         CategoryDetailHeader(
             name = name,
             subTab = sub,
-            refreshing = h.loading,
+            refreshing = current.loading,
             onBack = onBack,
             onSelectSubTab = { st.subTab = it },
-            onRefresh = { st.requestForceRefresh(sub); h.refresh() },
+            onRefresh = { st.requestForceRefresh(sub); current.refresh() },
         )
-        PagedGridBody(
-            h = h,
-            empty = "这个分类下暂时没有内容",
-            minCell = 440.dp,
-            modifier = Modifier.weight(1f),
-            horizontalGap = 20.dp,
-            verticalGap = 20.dp,
-            onRetry = { st.requestForceRefresh(sub); h.refresh() },
-        ) {
-            items(h.items, key = { it.eid }) { ep ->
-                RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
+        AnimatedContent(
+            targetState = sub,
+            transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
+            label = "categorySubTab",
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { tab ->
+            val tabHolder = holderFor(tab)
+            PagedGridBody(
+                h = tabHolder,
+                empty = "这个分类下暂时没有内容",
+                minCell = 440.dp,
+                modifier = Modifier.fillMaxSize(),
+                horizontalGap = 20.dp,
+                verticalGap = 20.dp,
+                onRetry = { st.requestForceRefresh(tab); tabHolder.refresh() },
+            ) {
+                items(tabHolder.items, key = { it.eid }) { ep ->
+                    RecommendCard(ep, playingEid == ep.eid, { actions.open(ep) }, { actions.play(ep) }, Modifier.animateItem())
+                }
             }
         }
     }
 }
 
 @Composable
-internal fun ForYouBody(vm: AppViewModel, h: LoadHolder<List<Episode>>, st: RecommendState, onLoadMore: () -> Unit) {
+internal fun ForYouBody(
+    vm: AppViewModel,
+    h: LoadHolder<List<Episode>>,
+    st: RecommendState,
+    onLoadMore: () -> Unit,
+    onRetryBatch: () -> Unit,
+) {
     val list = (st.prepended + h.data.orEmpty() + st.appended).distinctBy { it.eid }.take(MAX_RECOMMEND)
-    CardsBody(
-        vm, list, st.gridState, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) },
-        footer = if (list.isNotEmpty() && list.size < MAX_RECOMMEND) {
-            {
-                BigButton(
-                    if (st.loadingMore) "加载中…" else "加载更多",
-                    secondary = true, icon = Icons.Filled.Refresh, enabled = !st.loadingMore && !st.refreshing,
-                ) { onLoadMore() }
-            }
-        } else null,
-    )
+    val bannerError = if (list.isNotEmpty() || h.data != null) st.batchError ?: h.error else null
+    Column(Modifier.fillMaxSize()) {
+        RefreshErrorBanner(
+            message = bannerError,
+            onRetry = { if (st.batchError != null) onRetryBatch() else h.load(true) },
+            retrying = st.refreshing || st.loadingMore || h.loading,
+        )
+        CardsBody(
+            vm, list, st.gridState, h.loading && h.data == null, h.error.takeIf { h.data == null }, { h.load(true) },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            footer = if (list.isNotEmpty() && list.size < MAX_RECOMMEND) {
+                {
+                    BigButton(
+                        if (st.loadingMore) "加载中…" else "加载更多",
+                        secondary = true, icon = Icons.Filled.Refresh, enabled = !st.loadingMore && !st.refreshing,
+                    ) { onLoadMore() }
+                }
+            } else null,
+        )
+    }
 }
 
 @Composable
@@ -251,11 +279,12 @@ private fun CardsBody(
     loading: Boolean,
     error: String?,
     retry: () -> Unit,
+    modifier: Modifier = Modifier,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
-    Swap(loadPhase(loading, error != null, false)) { phase ->
+    Swap(loadPhase(loading, error != null, false), modifier = modifier) { phase ->
         when (phase) {
             0 -> SkeletonRows()
             1 -> ErrorBox(error.orEmpty(), retry)

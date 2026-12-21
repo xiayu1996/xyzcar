@@ -7,12 +7,17 @@ import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.RepoLocalStore
 import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.LoadHolder
 import com.ryan.xyzcar.ui.PagedHolder
+import com.ryan.xyzcar.ui.components.retryPagedFooter
 import com.ryan.xyzcar.ui.screens.CategoryDetailState
 import com.ryan.xyzcar.ui.screens.DiscoverState
 import com.ryan.xyzcar.ui.screens.RecommendState
+import com.ryan.xyzcar.ui.screens.runRecommendBatch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -194,5 +199,169 @@ class DiscoverRefreshAndStateTest {
         assertSame(recommend.gridState, recommend.gridState)
         assertEquals(0, discover.categoryGridState.firstVisibleItemIndex)
         assertEquals(0, recommend.gridState.firstVisibleItemIndex)
+    }
+
+    @Test
+    fun categoryForceRefreshFailureFooterRetryForcesFirstPageAndReplacesItems() {
+        val st = CategoryDetailState()
+        val sub = st.subTab
+        val calls = mutableListOf<Pair<String?, Boolean>>()
+        var failNext = false
+        var pageSeq = 0
+
+        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
+            val force = if (key == null) st.consumeForceRefresh(sub) else false
+            calls += (key?.toString() to force)
+            if (failNext) throw IOException("offline")
+            pageSeq++
+            Page(listOf("ep-$pageSeq"), JsonPrimitive("next-$pageSeq"))
+        }
+
+        // 1. Initial load succeeds with cached items
+        h.ensureLoaded()
+        assertEquals(listOf("ep-1"), h.items.toList())
+        assertFalse(h.lastErrorWasRefresh)
+
+        // 2. Manual force refresh fails: items remain, error is set, lastErrorWasRefresh is true
+        failNext = true
+        st.requestForceRefresh(sub)
+        h.refresh()
+        assertEquals(listOf("ep-1"), h.items.toList())
+        assertNotNull(h.error)
+        assertTrue(h.lastErrorWasRefresh)
+
+        // 3. Clicking footer retry invokes onRefreshRetry -> force=true first page & replaces old items
+        failNext = false
+        retryPagedFooter(h) { st.requestForceRefresh(sub); h.refresh() }
+        assertNull(h.error)
+        assertFalse(h.lastErrorWasRefresh)
+        assertEquals(listOf("ep-2"), h.items.toList())
+
+        // 4. Pagination failure sets lastErrorWasRefresh = false
+        failNext = true
+        h.loadMore()
+        assertNotNull(h.error)
+        assertFalse(h.lastErrorWasRefresh)
+        assertEquals(listOf("ep-2"), h.items.toList())
+
+        // 5. Clicking footer retry on pagination failure calls h.retry() (force=false) and appends
+        failNext = false
+        retryPagedFooter(h) { st.requestForceRefresh(sub); h.refresh() }
+        assertNull(h.error)
+        assertEquals(listOf("ep-2", "ep-3"), h.items.toList())
+        assertEquals(
+            listOf(
+                null to false,
+                null to true,
+                null to true,
+                "\"next-2\"" to false,
+                "\"next-2\"" to false,
+            ),
+            calls,
+        )
+    }
+
+    @Test
+    fun pagedHolderRetryAfterRefreshFailureReplacesItemsWithoutCustomCallback() {
+        var failNext = false
+        var seq = 0
+        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { _ ->
+            if (failNext) throw IOException("offline")
+            seq++
+            Page(listOf("item-$seq"), JsonPrimitive("k-$seq"))
+        }
+
+        h.ensureLoaded()
+        assertEquals(listOf("item-1"), h.items.toList())
+
+        failNext = true
+        h.refresh()
+        assertTrue(h.lastErrorWasRefresh)
+        assertEquals(listOf("item-1"), h.items.toList())
+
+        failNext = false
+        h.retry()
+        assertNull(h.error)
+        assertFalse(h.lastErrorWasRefresh)
+        assertEquals(listOf("item-2"), h.items.toList())
+    }
+
+    @Test
+    fun recommendBatchHandlesAuthExpiredAccountSwitchCancellationAndInlineRetry() = runBlocking {
+        val rec = RecommendState()
+        var authExpiredCount = 0
+        val ep1 = Episode(eid = "e1", pid = "p1", title = "Ep 1")
+        val ep2 = Episode(eid = "e2", pid = "p1", title = "Ep 2")
+
+        // 1. AuthExpiredException triggers onAuthExpired() and exposes inline batchError
+        val authErr = AuthExpiredException()
+        runRecommendBatch(
+            rec = rec,
+            prepend = true,
+            fetch = { throw authErr },
+            onAuthExpired = { authExpiredCount++ },
+        )
+        assertEquals(1, authExpiredCount)
+        assertEquals(authErr.message.orEmpty(), rec.batchError)
+        assertTrue(rec.lastBatchPrepend)
+        assertFalse(rec.refreshing)
+        assertFalse(rec.loadingMore)
+
+        // 2. AccountSwitchedException is silently ignored without setting error or triggering auth expiry
+        runRecommendBatch(
+            rec = rec,
+            prepend = false,
+            fetch = { throw AccountSwitchedException() },
+            onAuthExpired = { authExpiredCount++ },
+        )
+        assertEquals(1, authExpiredCount)
+        assertNull(rec.batchError)
+        assertFalse(rec.refreshing)
+        assertFalse(rec.loadingMore)
+
+        // 3. CancellationException is rethrown and resets loading flags
+        var cancelled = false
+        try {
+            runRecommendBatch(
+                rec = rec,
+                prepend = true,
+                fetch = { throw CancellationException("cancelled") },
+                onAuthExpired = { authExpiredCount++ },
+            )
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(1, authExpiredCount)
+        assertFalse(rec.refreshing)
+        assertFalse(rec.loadingMore)
+
+        // 4. Network error sets inline batchError; retry succeeds, clears batchError, and updates list
+        runRecommendBatch(
+            rec = rec,
+            prepend = true,
+            fetch = { throw IOException("network down") },
+            onAuthExpired = { authExpiredCount++ },
+        )
+        assertNotNull(rec.batchError)
+        assertTrue(rec.lastBatchPrepend)
+
+        runRecommendBatch(
+            rec = rec,
+            prepend = rec.lastBatchPrepend,
+            fetch = { listOf(ep1) },
+            onAuthExpired = { authExpiredCount++ },
+        )
+        assertNull(rec.batchError)
+        assertEquals(listOf(ep1), rec.prepended)
+
+        runRecommendBatch(
+            rec = rec,
+            prepend = false,
+            fetch = { listOf(ep2) },
+            onAuthExpired = { authExpiredCount++ },
+        )
+        assertNull(rec.batchError)
+        assertEquals(listOf(ep2), rec.appended)
     }
 }

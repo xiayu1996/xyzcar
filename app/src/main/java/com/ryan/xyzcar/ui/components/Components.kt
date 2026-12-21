@@ -817,6 +817,10 @@ fun AutoLoadList(
     }
 }
 
+internal fun <T> retryPagedFooter(h: PagedHolder<T>, onRefreshRetry: (() -> Unit)? = null) {
+    if (h.lastErrorWasRefresh && onRefreshRetry != null) onRefreshRetry() else h.retry()
+}
+
 @Composable
 fun <T> AutoLoadGrid(
     h: PagedHolder<T>,
@@ -824,6 +828,7 @@ fun <T> AutoLoadGrid(
     minCell: Dp,
     horizontalGap: Dp = 28.dp,
     verticalGap: Dp = 0.dp,
+    onRetry: (() -> Unit)? = null,
     content: LazyGridScope.() -> Unit,
 ) {
     AutoLoadTrigger(
@@ -846,7 +851,9 @@ fun <T> AutoLoadGrid(
     ) {
         content()
         if (h.loading && h.loadedOnce) item(span = { GridItemSpan(maxLineSpan) }) { LoadingFooter() }
-        if (h.error != null && h.items.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { h.retry() } }
+        if (h.error != null && h.items.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
+        }
     }
 }
 
@@ -882,7 +889,7 @@ fun <T> PagedBody(
     PagedPhaseSwap(h, empty, modifier, onRetry) {
         AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
             content()
-            if (h.error != null) item { ErrorBox(h.error!!) { h.retry() } }
+            if (h.error != null) item { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
         }
     }
 }
@@ -899,7 +906,13 @@ fun <T> PagedGridBody(
     content: LazyGridScope.() -> Unit,
 ) {
     PagedPhaseSwap(h, empty, modifier, onRetry) {
-        AutoLoadGrid(h, h.gridState, minCell, horizontalGap = horizontalGap, verticalGap = verticalGap, content = content)
+        AutoLoadGrid(
+            h, h.gridState, minCell,
+            horizontalGap = horizontalGap,
+            verticalGap = verticalGap,
+            onRetry = onRetry,
+            content = content,
+        )
     }
 }
 

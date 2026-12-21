@@ -56,6 +56,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.DiscoverMode
 import com.ryan.xyzcar.ui.Route
@@ -75,7 +77,37 @@ import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+internal suspend fun runRecommendBatch(
+    rec: RecommendState,
+    prepend: Boolean,
+    fetch: suspend () -> List<Episode>,
+    onAuthExpired: () -> Unit,
+) {
+    if (rec.refreshing || rec.loadingMore) return
+    rec.lastBatchPrepend = prepend
+    rec.batchError = null
+    if (prepend) rec.refreshing = true else rec.loadingMore = true
+    try {
+        val batch = fetch()
+        if (batch.isNotEmpty()) {
+            if (prepend) rec.prepended = (batch + rec.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
+            else rec.appended = (rec.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: AccountSwitchedException) {
+        return
+    } catch (e: Exception) {
+        if (e is AuthExpiredException) onAuthExpired()
+        rec.batchError = com.ryan.xyzcar.ui.errorText(e)
+    } finally {
+        rec.refreshing = false
+        rec.loadingMore = false
+    }
+}
 
 internal class DiscoverState {
     var mode by mutableStateOf(DiscoverMode.ForYou)
@@ -136,18 +168,13 @@ fun DiscoverScreen(vm: AppViewModel) {
 
     fun fetchRecommendBatch(prepend: Boolean) {
         if (rec.refreshing || rec.loadingMore) return
-        if (prepend) rec.refreshing = true else rec.loadingMore = true
         vm.viewModelScope.launch {
-            runCatching { vm.repo.refreshRecommendBatch() }
-                .onSuccess { batch ->
-                    if (batch.isNotEmpty()) {
-                        if (prepend) rec.prepended = (batch + rec.prepended).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                        else rec.appended = (rec.appended + batch).distinctBy { it.eid }.take(MAX_RECOMMEND)
-                    }
-                }
-                .onFailure { vm.player.messages.value = com.ryan.xyzcar.ui.errorText(it) }
-            rec.refreshing = false
-            rec.loadingMore = false
+            runRecommendBatch(
+                rec = rec,
+                prepend = prepend,
+                fetch = { vm.repo.refreshRecommendBatch() },
+                onAuthExpired = vm::onAuthExpired,
+            )
         }
     }
 
@@ -178,7 +205,13 @@ fun DiscoverScreen(vm: AppViewModel) {
             modifier = Modifier.weight(1f),
         ) { mode ->
             when (mode) {
-                DiscoverMode.ForYou -> ForYouBody(vm, forYou, rec) { fetchRecommendBatch(prepend = false) }
+                DiscoverMode.ForYou -> ForYouBody(
+                    vm = vm,
+                    h = forYou,
+                    st = rec,
+                    onLoadMore = { fetchRecommendBatch(prepend = false) },
+                    onRetryBatch = { fetchRecommendBatch(prepend = rec.lastBatchPrepend) },
+                )
                 DiscoverMode.Square -> DiscoverSquareBody(vm, square, st, playingEid, actions)
                 DiscoverMode.Categories -> {
                     val list = cats.data.orEmpty()
