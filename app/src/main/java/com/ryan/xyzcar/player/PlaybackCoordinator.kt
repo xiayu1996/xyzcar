@@ -11,6 +11,7 @@ import com.ryan.xyzcar.data.PlaybackSync.PlayOrigin
 import com.ryan.xyzcar.data.PlaybackSync.ReconcileAction
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.TokenStore
+import com.ryan.xyzcar.data.isCompletedAt
 import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import com.ryan.xyzcar.ui.Fmt
@@ -307,10 +308,18 @@ class PlaybackCoordinator(
     private val _historyRevision = MutableStateFlow(0)
     val historyRevision: StateFlow<Int> = _historyRevision.asStateFlow()
 
+    private data class RemoteEpisodeState(
+        val eid: String,
+        val hasProgressEntry: Boolean,
+        val hasProgress: Boolean,
+        val finished: Boolean,
+        val completed: Boolean,
+    )
+
     private data class RemoteHistoryFingerprint(
         val accountEpoch: Long,
-        val orderedEids: List<String>,
-        val latestRemotePlayedAtMs: Map<String, Long>,
+        val episodes: List<RemoteEpisodeState>,
+        val listeningEids: List<String>,
     )
 
     private var lastRemoteHistoryFingerprint: RemoteHistoryFingerprint? = null
@@ -1801,16 +1810,22 @@ class PlaybackCoordinator(
         epoch: Long,
         snap: Repository.RemoteSyncSnapshot,
     ): RemoteHistoryFingerprint {
-        val orderedEids = snap.historyEpisodes.map { it.eid }
-        val timestamps = LinkedHashMap<String, Long>(snap.rawProgressMap.size)
-        for ((eid, pair) in snap.rawProgressMap) {
-            val ts = PlaybackSync.parseIsoMs(pair.second) ?: 0L
-            if (ts > 0L) timestamps[eid] = ts
+        val episodes = snap.historyEpisodes.map { ep ->
+            val entry = snap.rawProgressMap[ep.eid]
+            val sec = entry?.first ?: ep.progressSec
+            RemoteEpisodeState(
+                eid = ep.eid,
+                hasProgressEntry = entry != null,
+                hasProgress = sec > 0,
+                finished = ep.finished,
+                completed = ep.isCompletedAt(sec),
+            )
         }
+        val listeningEids = PlaybackSync.filterListening(snap.historyEpisodes, snap.rawProgressMap).map { it.eid }
         return RemoteHistoryFingerprint(
             accountEpoch = epoch,
-            orderedEids = orderedEids,
-            latestRemotePlayedAtMs = timestamps,
+            episodes = episodes,
+            listeningEids = listeningEids,
         )
     }
 
@@ -1822,9 +1837,9 @@ class PlaybackCoordinator(
         val next = buildRemoteHistoryFingerprint(epoch, snap)
         val prev = lastRemoteHistoryFingerprint?.takeIf { it.accountEpoch == epoch }
         val historyChanged = if (prev == null) {
-            next.orderedEids.isNotEmpty()
+            next.episodes.isNotEmpty() || next.listeningEids.isNotEmpty()
         } else {
-            prev.orderedEids != next.orderedEids
+            prev.episodes != next.episodes || prev.listeningEids != next.listeningEids
         }
         lastRemoteHistoryFingerprint = next
         if (historyChanged || resolvedCrossDeviceSwitch) {

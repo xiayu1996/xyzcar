@@ -10,6 +10,8 @@ import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.api.AccountSwitchedException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.player.PlaybackCoordinator
+import com.ryan.xyzcar.ui.screens.SUBS_AUTO_REFRESH_MIN_INTERVAL_MS
+import com.ryan.xyzcar.ui.screens.shouldAutoRefreshSubs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,7 +29,9 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -164,6 +168,13 @@ class SyncCacheAndCoalesceTest {
         return """{"data":[$items]}"""
     }
 
+    private fun historyJsonWithFlags(entries: List<Pair<String, Boolean>>): String {
+        val items = entries.joinToString(",") { (eid, finished) ->
+            """{"episode":{"eid":"$eid","pid":"p1","title":"Title $eid","duration":1800,"isFinished":$finished,"enclosure":{"url":"https://audio.example/$eid.m4a"}}}"""
+        }
+        return """{"data":[$items]}"""
+    }
+
     private fun inboxJson(vararg eids: String): String {
         val items = eids.joinToString(",") { eid ->
             """{"eid":"$eid","pid":"p1","title":"Title $eid","duration":1800,"enclosure":{"url":"https://audio.example/$eid.m4a"}}"""
@@ -179,8 +190,8 @@ class SyncCacheAndCoalesceTest {
         return """{"data":[$items]}"""
     }
 
-    private fun episodeGetJson(eid: String, mediaId: String = "media-$eid"): String =
-        """{"data":{"eid":"$eid","pid":"p1","title":"Episode $eid","shownotes":"<p>Notes</p>","duration":1200,"enclosure":{"url":"https://audio.example/$eid.m4a"},"transcript":{"mediaId":"$mediaId"}}}"""
+    private fun episodeGetJson(eid: String, mediaId: String = "media-$eid", title: String = "Episode $eid"): String =
+        """{"data":{"eid":"$eid","pid":"p1","title":"$title","shownotes":"<p>Notes</p>","duration":1200,"enclosure":{"url":"https://audio.example/$eid.m4a"},"transcript":{"mediaId":"$mediaId"}}}"""
 
     private fun transcriptJson(): String =
         """[{"startMs":0,"text":"Hello world"}]"""
@@ -590,5 +601,318 @@ class SyncCacheAndCoalesceTest {
             switchRelease.countDown()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun accountSwitchWindowIsolatesMemCacheAndInFlightByAccountAndEpoch() = runBlocking {
+        val cachedHits = AtomicInteger()
+        val windowHits = AtomicInteger()
+        val windowArrived = CountDownLatch(1)
+        val windowRelease = CountDownLatch(1)
+        val abaHits = AtomicInteger()
+        val abaArrived = CountDownLatch(1)
+        val abaRelease = CountDownLatch(1)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val tok = request.getHeader("x-jike-access-token").orEmpty()
+                return when {
+                    path.contains("eid=eCached") -> {
+                        cachedHits.incrementAndGet()
+                        MockResponse().setBody(episodeGetJson("eCached", title = "Cached-$tok"))
+                    }
+                    path.contains("eid=eWin") -> {
+                        val n = windowHits.incrementAndGet()
+                        if (n == 1) {
+                            windowArrived.countDown()
+                            windowRelease.await(5, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody(episodeGetJson("eWin", title = "Win-$tok"))
+                    }
+                    path.contains("eid=eABA") -> {
+                        val n = abaHits.incrementAndGet()
+                        if (n == 1) {
+                            abaArrived.countDown()
+                            abaRelease.await(5, TimeUnit.SECONDS)
+                            MockResponse().setBody(episodeGetJson("eABA", title = "Stale-Epoch1"))
+                        } else {
+                            MockResponse().setBody(episodeGetJson("eABA", title = "Fresh-Epoch3"))
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val acct1 = accounts.activeId!!
+            val acct2 = addSecondAccount(accounts)
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, MemoryLocalStore(), accounts)
+
+            // 1. Account A populates memCache for eCached and starts an in-flight request for eWin
+            val aCached = repo.episode("eCached")
+            assertEquals("Cached-tok1", aCached.title)
+            val aWinErr = supervisorScope {
+                val aWinCall = async(Dispatchers.IO) { repo.episode("eWin") }
+                assertTrue("account A in-flight request should arrive", windowArrived.await(5, TimeUnit.SECONDS))
+
+                // Simulate the switch window where activeId has flipped to acct2 before any post-lock clear runs
+                accounts.activate(acct2)
+                val bCached = repo.episode("eCached")
+                val bWin = repo.episode("eWin")
+                assertEquals("account B must not hit account A memCache", "Cached-tok2", bCached.title)
+                assertEquals("account B must not join account A inFlight", "Win-tok2", bWin.title)
+                assertEquals(2, cachedHits.get())
+                assertEquals(2, windowHits.get())
+
+                windowRelease.countDown()
+                runCatching { aWinCall.await() }.exceptionOrNull()
+            }
+            assertTrue("account A call should fail with AccountSwitchedException, got $aWinErr", aWinErr is AccountSwitchedException)
+
+            // 2. Rapid A -> B -> A switch: epoch-1 in-flight for A must not pollute epoch-3 cache for A
+            repo.switchAccount(acct1)
+            val abaErr = supervisorScope {
+                val abaOld = async(Dispatchers.IO) { repo.episode("eABA") }
+                assertTrue("epoch-1 request should arrive", abaArrived.await(5, TimeUnit.SECONDS))
+                repo.switchAccount(acct2)
+                repo.switchAccount(acct1)
+                abaRelease.countDown()
+                runCatching { abaOld.await() }.exceptionOrNull()
+            }
+            assertTrue("epoch-1 call must fail after A->B->A switch, got $abaErr", abaErr is AccountSwitchedException)
+
+            val abaFresh = repo.episode("eABA")
+            assertEquals("Fresh-Epoch3", abaFresh.title)
+            assertEquals(2, abaHits.get())
+        } finally {
+            windowRelease.countDown()
+            abaRelease.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun forceRefreshEvictsInFlightAndPreventsLateNormalResponseOverwrite() = runBlocking {
+        val subsHits = AtomicInteger()
+        val slowArrived = CountDownLatch(1)
+        val slowRelease = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/subscription/list" -> {
+                    val n = subsHits.incrementAndGet()
+                    if (n == 1) {
+                        slowArrived.countDown()
+                        slowRelease.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("""{"data":[{"pid":"pOld","title":"Old Show"}]}""")
+                    } else {
+                        MockResponse().setBody("""{"data":[{"pid":"pFresh","title":"Fresh Show"}]}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val local = MemoryLocalStore()
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, local, accounts)
+
+            // 1. Start non-forced read (slow)
+            val normalCall = async(Dispatchers.IO) { repo.subscriptionsFirstPage(force = false) }
+            assertTrue("normal request should reach server", slowArrived.await(5, TimeUnit.SECONDS))
+
+            // 2. Force refresh starts and finishes first with fresh data
+            val forced = repo.subscriptionsFirstPage(force = true)
+            assertEquals(listOf("pFresh"), forced.items.map { it.pid })
+            assertTrue("disk cache should contain Fresh Show", local.getCache("subs")?.first?.contains("pFresh") == true)
+
+            // 3. Release late normal response
+            slowRelease.countDown()
+            val staleRes = normalCall.await()
+            assertEquals(listOf("pOld"), staleRes.items.map { it.pid })
+
+            // 4. Subsequent cached read and disk cache must still hold Fresh Show (not overwritten by Old Show)
+            val cachedAfter = repo.subscriptionsFirstPage(force = false)
+            assertEquals("memCache must not be overwritten by late non-forced response", listOf("pFresh"), cachedAfter.items.map { it.pid })
+            assertEquals("no extra network call needed because memCache still has forced result", 2, subsHits.get())
+            assertTrue("disk cache must not be overwritten by late non-forced response", local.getCache("subs")?.first?.contains("pFresh") == true)
+        } finally {
+            slowRelease.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun remoteResetToUnplayedAndListeningNowChangeInvalidateCaches() = runBlocking {
+        val currentHistory = AtomicReference(listOf("e1" to true, "e2" to false))
+        val currentProgress = AtomicReference(
+            listOf(
+                Triple("e1", 1800, "2026-12-20T08:00:00.000Z"),
+                Triple("e2", 300, "2026-12-19T08:00:00.000Z"),
+            ),
+        )
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode-played/list-history" -> MockResponse().setBody(historyJsonWithFlags(currentHistory.get()))
+                "/v1/playback-progress/list" -> MockResponse().setBody(progressJson(currentProgress.get(), request.body.readUtf8()))
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val mainExecutor = Executors.newSingleThreadExecutor()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, MemoryLocalStore(), accounts)
+            val store = CountingRepoStore(repo, accounts)
+            val engine = FakeEngine()
+            var nowMs = 1_000L
+            val coord = PlaybackCoordinator(
+                store = store,
+                ioScope = ioScope,
+                mainScope = mainScope,
+                clockElapsedMs = { nowMs },
+            )
+
+            // Sync 1: e1 is finished (1800s), e2 is in progress (300s)
+            withContext(mainDispatcher) { coord.attachEngine(engine) }
+            withTimeout(5_000L) {
+                while (coord.syncVersion.value < 1) delay(10)
+            }
+            assertEquals(1, store.invalidateCount.get())
+            assertEquals(1, coord.historyRevision.value)
+            assertEquals(true, repo.progressFlow.value["e1"]?.finished)
+
+            // Sync 2: phone resets e1 to unplayed (same orderedEids, progress deleted, isFinished = false)
+            currentHistory.set(listOf("e1" to false, "e2" to false))
+            currentProgress.set(listOf(Triple("e2", 300, "2026-12-19T08:00:00.000Z")))
+            nowMs += PlaybackCoordinator.SYNC_FRESH_MS + 1_000L
+            withContext(mainDispatcher) { coord.onForeground() }
+            withTimeout(5_000L) {
+                while (coord.syncVersion.value < 2) delay(10)
+            }
+            assertEquals("remote reset to unplayed must invalidate caches", 2, store.invalidateCount.get())
+            assertEquals("remote reset to unplayed must increment historyRevision", 2, coord.historyRevision.value)
+            assertNull("stale finished entry in progressFlow should be cleared on remote reset", repo.progressFlow.value["e1"])
+
+            // Sync 3: e1 starts playing (enters listeningNow ahead of e2)
+            currentProgress.set(
+                listOf(
+                    Triple("e1", 60, "2026-12-20T09:00:00.000Z"),
+                    Triple("e2", 300, "2026-12-19T08:00:00.000Z"),
+                ),
+            )
+            nowMs += PlaybackCoordinator.SYNC_FRESH_MS + 1_000L
+            withContext(mainDispatcher) { coord.onForeground() }
+            withTimeout(5_000L) {
+                while (coord.syncVersion.value < 3) delay(10)
+            }
+            assertEquals("entering listeningNow must invalidate caches", 3, store.invalidateCount.get())
+            assertEquals("entering listeningNow must increment historyRevision", 3, coord.historyRevision.value)
+
+            // Sync 4: e1 crosses completion threshold (leaves listeningNow)
+            currentProgress.set(
+                listOf(
+                    Triple("e1", 1790, "2026-12-20T10:00:00.000Z"),
+                    Triple("e2", 300, "2026-12-19T08:00:00.000Z"),
+                ),
+            )
+            nowMs += PlaybackCoordinator.SYNC_FRESH_MS + 1_000L
+            withContext(mainDispatcher) { coord.onForeground() }
+            withTimeout(5_000L) {
+                while (coord.syncVersion.value < 4) delay(10)
+            }
+            assertEquals("crossing completion threshold must invalidate caches", 4, store.invalidateCount.get())
+            assertEquals("crossing completion threshold must increment historyRevision", 4, coord.historyRevision.value)
+        } finally {
+            ioScope.cancel()
+            mainScope.cancel()
+            mainExecutor.shutdownNow()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun fastEpisodeDoesNotJoinSlowNormalInFlightButSharesMemCache() = runBlocking {
+        val epHits = AtomicInteger()
+        val slowArrived = CountDownLatch(1)
+        val slowRelease = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return if (path.startsWith("/v1/episode/get")) {
+                    val n = epHits.incrementAndGet()
+                    if (n == 1) {
+                        slowArrived.countDown()
+                        slowRelease.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody(episodeGetJson("eFast"))
+                } else {
+                    MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val accounts = newAccountStore()
+            val api = XyzApi(accounts, base = base, webBase = base)
+            val repo = Repository(api, MemoryLocalStore(), accounts)
+
+            // 1. Slow normal episode() is in-flight
+            val slowCall = async(Dispatchers.IO) { repo.episode("eFast", fast = false) }
+            assertTrue("slow normal request should arrive", slowArrived.await(5, TimeUnit.SECONDS))
+
+            // 2. Fast playback-start episode(fast = true) must NOT block behind the slow normal in-flight
+            val fastRes = withTimeout(3_000L) { repo.episode("eFast", fast = true) }
+            assertEquals("eFast", fastRes.eid)
+            assertEquals("fast channel should issue its own request instead of joining slow normal inFlight", 2, epHits.get())
+
+            // 3. Subsequent normal call should hit the shared memCache populated by the fast call
+            val cachedRes = repo.episode("eFast", fast = false)
+            assertEquals("eFast", cachedRes.eid)
+            assertEquals("memCache should be shared across fast and normal channels", 2, epHits.get())
+
+            slowRelease.countDown()
+            assertEquals("eFast", slowCall.await().eid)
+        } finally {
+            slowRelease.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun subscriptionsAutoRefreshRespectsSixtySecondThrottle() {
+        assertFalse(shouldAutoRefreshSubs(loadedOnce = false, lastLoadElapsedMs = 0L, nowElapsedMs = 120_000L))
+        assertTrue(shouldAutoRefreshSubs(loadedOnce = true, lastLoadElapsedMs = 0L, nowElapsedMs = 1_000L))
+        assertFalse(
+            shouldAutoRefreshSubs(
+                loadedOnce = true,
+                lastLoadElapsedMs = 10_000L,
+                nowElapsedMs = 10_000L + SUBS_AUTO_REFRESH_MIN_INTERVAL_MS - 1L,
+            ),
+        )
+        assertTrue(
+            shouldAutoRefreshSubs(
+                loadedOnce = true,
+                lastLoadElapsedMs = 10_000L,
+                nowElapsedMs = 10_000L + SUBS_AUTO_REFRESH_MIN_INTERVAL_MS,
+            ),
+        )
     }
 }
