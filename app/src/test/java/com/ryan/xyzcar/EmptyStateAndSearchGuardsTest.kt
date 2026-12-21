@@ -7,6 +7,7 @@ import com.ryan.xyzcar.ui.screens.HistoryState
 import com.ryan.xyzcar.ui.screens.SearchState
 import com.ryan.xyzcar.ui.screens.shouldShowHistoryListeningEmpty
 import com.ryan.xyzcar.ui.screens.shouldShowSubsTodoEmpty
+import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -135,6 +136,30 @@ class EmptyStateAndSearchGuardsTest {
         assertNotNull(st.result)
 
         st.onQueryChange("")
+        assertEquals("", st.query)
+        assertEquals("", st.submitted)
+        assertNull(st.result)
+        assertNull(st.error)
+        assertFalse(st.loading)
+    }
+
+    @Test
+    fun searchWhitespaceOnlyInputClearsStaleResultErrorAndJob() {
+        val st = SearchState()
+        val inFlight = Job()
+        st.job = inFlight
+        st.query = "播客"
+        st.submitted = "播客"
+        st.result = SearchResult(
+            podcasts = listOf(Podcast(pid = "p1", title = "播客节目")),
+            episodes = emptyList(),
+            highlight = listOf("播客"),
+        )
+        st.error = "网络错误"
+        st.loading = true
+
+        st.onQueryChange("   \t ")
+        assertTrue(inFlight.isCancelled)
         assertEquals("", st.query)
         assertEquals("", st.submitted)
         assertNull(st.result)

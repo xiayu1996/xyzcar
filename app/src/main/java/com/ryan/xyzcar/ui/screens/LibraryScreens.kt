@@ -75,6 +75,7 @@ import com.ryan.xyzcar.ui.components.RoundIconButton
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.SectionTitle
 import com.ryan.xyzcar.ui.components.SkeletonRows
+import com.ryan.xyzcar.ui.components.Swap
 import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
@@ -115,7 +116,7 @@ internal class SearchState {
     }
 
     fun onQueryChange(value: String) {
-        if (value.isEmpty()) clear() else query = value
+        if (value.isBlank()) clear() else query = value
     }
 
     fun clear() { job?.cancel(); query = ""; submitted = ""; result = null; error = null; loading = false }
@@ -381,18 +382,20 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
         end = h.end,
         hasError = h.error != null,
     )
-    if (showListeningEmpty) {
-        HistoryListeningEmptyBox(
-            loadedCount = h.items.size,
-            end = h.end,
-            onShowAll = { st.listeningOnly = false },
-            onLoadMore = { h.loadMore() },
-        )
-    } else {
-        PagedBody(h, "还没有收听记录") {
-            items(shown, key = { it.eid }) { ep ->
-                EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
-                    playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+    Swap(if (showListeningEmpty) 0 else 1, Modifier.fillMaxSize()) { phase ->
+        if (phase == 0) {
+            HistoryListeningEmptyBox(
+                loadedCount = h.items.size,
+                end = h.end,
+                onShowAll = { st.listeningOnly = false },
+                onLoadMore = { h.loadMore() },
+            )
+        } else {
+            PagedBody(h, "还没有收听记录") {
+                items(shown, key = { it.eid }) { ep ->
+                    EpisodeRow(ep, onOpen = { actions.open(ep) }, onPlay = { actions.play(ep) }, onEnqueue = { actions.enqueue(ep) },
+                        playing = playingEid == ep.eid, modifier = Modifier.animateItem())
+                }
             }
         }
     }

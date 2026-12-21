@@ -410,29 +410,31 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                     end = inbox.end,
                     hasError = inbox.error != null,
                 )
-                if (showTodoEmpty) {
-                    SubscriptionsTodoEmptyBox(
-                        loadedCount = inbox.items.size,
-                        end = inbox.end,
-                        onShowAll = { st.filter = SubsFeedFilter.All },
-                        onLoadMore = { inbox.loadMore() },
-                    )
-                } else {
-                    PagedGridBody(
-                        h = inbox,
-                        empty = "暂无更新",
-                        minCell = 560.dp,
-                        onRetry = { st.forceInbox = true; inbox.refresh() },
-                    ) {
-                        items(shownInbox, key = { it.eid }) { ep ->
-                            EpisodeRow(
-                                ep,
-                                onOpen = { actions.open(ep) },
-                                onPlay = { actions.play(ep) },
-                                onEnqueue = { actions.enqueue(ep) },
-                                playing = playingEid == ep.eid,
-                                modifier = Modifier.animateItem(),
-                            )
+                Swap(if (showTodoEmpty) 0 else 1, Modifier.fillMaxSize()) { phase ->
+                    if (phase == 0) {
+                        SubscriptionsTodoEmptyBox(
+                            loadedCount = inbox.items.size,
+                            end = inbox.end,
+                            onShowAll = { st.filter = SubsFeedFilter.All },
+                            onLoadMore = { inbox.loadMore() },
+                        )
+                    } else {
+                        PagedGridBody(
+                            h = inbox,
+                            empty = "暂无更新",
+                            minCell = 560.dp,
+                            onRetry = { st.forceInbox = true; inbox.refresh() },
+                        ) {
+                            items(shownInbox, key = { it.eid }) { ep ->
+                                EpisodeRow(
+                                    ep,
+                                    onOpen = { actions.open(ep) },
+                                    onPlay = { actions.play(ep) },
+                                    onEnqueue = { actions.enqueue(ep) },
+                                    playing = playingEid == ep.eid,
+                                    modifier = Modifier.animateItem(),
+                                )
+                            }
                         }
                     }
                 }
