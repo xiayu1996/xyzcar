@@ -52,7 +52,6 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.isTodo
-import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.components.AutoLoadList
 import com.ryan.xyzcar.ui.components.Chip
@@ -181,7 +180,6 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
     val info = vm.loadHolder("pod:$pid:info") { force -> vm.repo.podcast(pid, force) }
     LaunchedEffect(pid) { info.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
-    val liveProgress by vm.repo.progressFlow.collectAsState()
     val actions = EpisodeActions(vm)
     val queue by vm.repo.queueFlow.collectAsState()
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
@@ -199,18 +197,29 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
         }
         LaunchedEffect(pid, order) { eps.ensureLoaded() }
 
-        val epsWithLive = eps.items.map { it.withLiveProgress(liveProgress) }
-        val shownEps = if (st.unplayedOnly) epsWithLive.filter { it.isTodo() } else epsWithLive
+        val epsSnapshot = rememberEpisodeSnapshot(eps.items)
+        val epsProgress = vm.holder("pod:$pid:eps:$order:progress") { RetainedProgress() }
+        val relevantProgress = rememberRelevantProgress(
+            progressFlow = vm.repo.progressFlow,
+            items = epsSnapshot,
+            retained = epsProgress,
+            refreshVersion = eps.refreshVersion,
+            refreshedGen = eps::refreshedGen,
+        )
+        val shownEps = remember(epsSnapshot, st.unplayedOnly, relevantProgress, info.data) {
+            val withLive = projectPodcastEpisodes(epsSnapshot, relevantProgress, info.data)
+            if (st.unplayedOnly) withLive.filter { it.isTodo() } else withLive
+        }
         // 只看未听时一页可能大半已听完：自动向后补页，最多到 PODCAST_AUTO_FILL_CAP 集
-        LaunchedEffect(order, st.unplayedOnly, shownEps.size, eps.items.size, eps.loading, eps.end, eps.error, eps.loadedOnce) {
-            if (st.unplayedOnly && eps.loadedOnce && shownEps.size < 8 && !eps.end && !eps.loading && eps.error == null && eps.items.size < Repository.PODCAST_AUTO_FILL_CAP) {
+        LaunchedEffect(order, st.unplayedOnly, shownEps.size, epsSnapshot.size, eps.loading, eps.end, eps.error, eps.loadedOnce) {
+            if (st.unplayedOnly && eps.loadedOnce && shownEps.size < 8 && !eps.end && !eps.loading && eps.error == null && epsSnapshot.size < Repository.PODCAST_AUTO_FILL_CAP) {
                 eps.loadMore()
             }
         }
         val showUnplayedEmpty = shouldShowPodcastUnplayedEmpty(
             unplayedOnly = st.unplayedOnly,
             loadedOnce = eps.loadedOnce,
-            totalItems = eps.items.size,
+            totalItems = epsSnapshot.size,
             shownCount = shownEps.size,
             loading = eps.loading,
             end = eps.end,
@@ -218,12 +227,12 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
         )
         val blockAutoLoad = shouldBlockPodcastAutoLoad(
             unplayedOnly = st.unplayedOnly,
-            totalItems = eps.items.size,
+            totalItems = epsSnapshot.size,
             hasError = eps.error != null,
         )
         val showManualLoadMore = shouldShowPodcastManualLoadMore(
             unplayedOnly = st.unplayedOnly,
-            totalItems = eps.items.size,
+            totalItems = epsSnapshot.size,
             shownCount = shownEps.size,
             loading = eps.loading,
             end = eps.end,
@@ -233,7 +242,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
             loadedOnce = eps.loadedOnce,
             loading = eps.loading,
             hasError = eps.error != null,
-            totalItems = eps.items.size,
+            totalItems = epsSnapshot.size,
             showUnplayedEmpty = showUnplayedEmpty,
         )
 
@@ -269,7 +278,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                         1 -> ErrorBox(eps.error.orEmpty()) { eps.refresh() }
                         2 -> EmptyBox("还没有单集")
                         3 -> PodcastUnplayedEmptyBox(
-                            loadedCount = eps.items.size,
+                            loadedCount = epsSnapshot.size,
                             end = eps.end,
                             onShowAll = { st.unplayedOnly = false },
                             onLoadMore = { eps.loadMore() },
@@ -278,8 +287,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     }
                 }
             }
-            items(shownEps, key = { it.eid }) { ep ->
-                val e = if (ep.podcastTitle.isEmpty()) ep.copy(podcastTitle = info.data?.title.orEmpty(), coverUrl = ep.coverUrl.ifEmpty { info.data?.coverUrl.orEmpty() }, color = ep.color ?: info.data?.color) else ep
+            items(shownEps, key = { it.eid }) { e ->
                 EpisodeRow(
                     e,
                     onOpen = { actions.open(e) },
@@ -300,7 +308,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                         modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp).animateItem(),
                     ) {
                         Text(
-                            "已加载 ${eps.items.size} 集",
+                            "已加载 ${epsSnapshot.size} 集",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Xyz.sub,
                         )
@@ -309,7 +317,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     }
                 }
             }
-            if (eps.error != null && eps.items.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
+            if (eps.error != null && epsSnapshot.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
         }
     }
     } }

@@ -195,7 +195,7 @@ class PlaybackCoordinator(
             durationSec: Int,
             finished: Boolean,
             manualOverride: Boolean,
-        ) = repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
+        ) = repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride, force = true)
         override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
         override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
         override fun knownRemoteBaseline(eid: String): Repository.RemoteBaseline? = repo.knownRemoteBaseline(eid)

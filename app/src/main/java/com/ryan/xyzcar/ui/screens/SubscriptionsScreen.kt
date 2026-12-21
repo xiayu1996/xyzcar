@@ -64,8 +64,6 @@ import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.Repository
-import com.ryan.xyzcar.data.isTodo
-import com.ryan.xyzcar.data.withLiveProgress
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
@@ -306,7 +304,6 @@ fun SubscriptionsScreen(vm: AppViewModel) {
         }
     }
     val syncVersion by vm.player.syncVersion.collectAsState()
-    val liveProgress by vm.repo.progressFlow.collectAsState()
     val playingEid by vm.player.playingEid.collectAsState()
 
     fun maybeAutoRefresh() {
@@ -348,18 +345,6 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     val refreshing = if (st.view == SubsView.Shows) shows.loading else inbox.loading
     val showsCountText = if (shows.loadedOnce) "${shows.items.size}${if (shows.end) "" else "+"}" else null
-
-    val inboxWithLive = inbox.items.map { it.withLiveProgress(liveProgress) }
-    val shownInbox = if (st.filter == SubsFeedFilter.Todo) inboxWithLive.filter { it.isTodo() } else inboxWithLive
-    // 只看未听时一页可能大半已听完：按波次批量拉取原始页再统一并发补进度，最多到 100 集
-    LaunchedEffect(st.view, st.filter, shownInbox.size, inbox.items.size, inbox.loading, inbox.end, inbox.error) {
-        if (st.view == SubsView.Feed && st.filter == SubsFeedFilter.Todo && inbox.loadedOnce && shownInbox.size < 8 && !inbox.end && !inbox.loading && inbox.error == null && inbox.items.size < Repository.INBOX_AUTO_FILL_CAP) {
-            val remaining = Repository.INBOX_AUTO_FILL_CAP - inbox.items.size
-            inbox.loadMoreBatch { key ->
-                vm.repo.inboxBatch(key, maxPages = Repository.FILTER_WAVE_PAGES, maxItems = remaining)
-            }
-        }
-    }
 
     val x = Xyz
     Column(Modifier.fillMaxSize()) {
@@ -447,10 +432,32 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                     }
                 }
             } else {
+                val inboxSnapshot = rememberEpisodeSnapshot(inbox.items)
+                val inboxProgress = vm.holder("${AppViewModel.SUBS_INBOX_HOLDER_KEY}:progress") { RetainedProgress() }
+                val relevantProgress = rememberRelevantProgress(
+                    progressFlow = vm.repo.progressFlow,
+                    items = inboxSnapshot,
+                    enabled = st.view == SubsView.Feed,
+                    retained = inboxProgress,
+                    refreshVersion = inbox.refreshVersion,
+                    refreshedGen = inbox::refreshedGen,
+                )
+                val shownInbox = remember(inboxSnapshot, st.filter, relevantProgress) {
+                    projectSubscriptionsInbox(inboxSnapshot, st.filter, relevantProgress)
+                }
+                // 只看未听时一页可能大半已听完：按波次批量拉取原始页再统一并发补进度，最多到 100 集
+                LaunchedEffect(st.view, st.filter, shownInbox.size, inboxSnapshot.size, inbox.loading, inbox.end, inbox.error) {
+                    if (st.view == SubsView.Feed && st.filter == SubsFeedFilter.Todo && inbox.loadedOnce && shownInbox.size < 8 && !inbox.end && !inbox.loading && inbox.error == null && inboxSnapshot.size < Repository.INBOX_AUTO_FILL_CAP) {
+                        val remaining = Repository.INBOX_AUTO_FILL_CAP - inboxSnapshot.size
+                        inbox.loadMoreBatch { key ->
+                            vm.repo.inboxBatch(key, maxPages = Repository.FILTER_WAVE_PAGES, maxItems = remaining)
+                        }
+                    }
+                }
                 val showTodoEmpty = shouldShowSubsTodoEmpty(
                     filter = st.filter,
                     loadedOnce = inbox.loadedOnce,
-                    totalItems = inbox.items.size,
+                    totalItems = inboxSnapshot.size,
                     shownCount = shownInbox.size,
                     loading = inbox.loading,
                     end = inbox.end,
@@ -459,7 +466,7 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                 Swap(if (showTodoEmpty) 0 else 1, Modifier.fillMaxSize()) { phase ->
                     if (phase == 0) {
                         SubscriptionsTodoEmptyBox(
-                            loadedCount = inbox.items.size,
+                            loadedCount = inboxSnapshot.size,
                             end = inbox.end,
                             onShowAll = { st.filter = SubsFeedFilter.All },
                             onLoadMore = { inbox.loadMore() },

@@ -191,6 +191,13 @@ class PagedHolder<T>(
     private var key: JsonElement? = null
     private var job: Job? = null
     private var loadSeq = 0L
+    /** 每次全量刷新或静默刷新递增，配合 [refreshedGen] 标识哪些条目已拿到网络新快照 */
+    var refreshVersion by mutableStateOf(0L)
+        private set
+    private var fullRefreshGen = 0L
+    private val itemRefreshGen = HashMap<String, Long>()
+
+    fun refreshedGen(id: String): Long = maxOf(fullRefreshGen, itemRefreshGen[id] ?: 0L)
 
     fun cancel() {
         loadSeq++
@@ -253,6 +260,8 @@ class PagedHolder<T>(
                 items.clear()
                 items.addAll(fresh)
                 items.addAll(tail)
+                val gen = ++refreshVersion
+                fresh.forEach { itemRefreshGen[dedupeKey(it)] = gen }
                 if (tail.isEmpty()) {
                     key = page.loadMoreKey
                     end = page.loadMoreKey == null
@@ -278,6 +287,10 @@ class PagedHolder<T>(
                 if (reset) items.clear()
                 val seen = items.mapTo(HashSet(), dedupeKey)
                 items.addAll(page.items.filter { seen.add(dedupeKey(it)) })
+                if (reset) {
+                    itemRefreshGen.clear()
+                    fullRefreshGen = ++refreshVersion
+                }
                 key = page.loadMoreKey
                 end = page.loadMoreKey == null || page.items.isEmpty()
                 loadedOnce = true

@@ -84,9 +84,18 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
     val h = vm.loadHolder("ep:${initial.eid}") { _ -> vm.repo.episode(initial.eid) }
     LaunchedEffect(initial.eid) { h.ensureLoaded() }
     val playingEid by vm.player.playingEid.collectAsState()
-    val liveProgress by vm.repo.progressFlow.collectAsState()
     val currentEid by vm.player.currentEid.collectAsState()
-    val ep = (h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial).withLiveProgress(liveProgress)
+    val retainedProgress = vm.holder("ep:${initial.eid}:progress") { RetainedEpisodeProgress() }
+    val episodeProgress = rememberEpisodeProgress(
+        progressFlow = vm.repo.progressFlow,
+        eid = initial.eid,
+        retained = retainedProgress,
+        episode = initial,
+    )
+    val ep = remember(h.data, initial, episodeProgress) {
+        val base = h.data?.let { it.copy(progressSec = initial.progressSec) } ?: initial
+        episodeProgress?.let { base.withLiveProgress(mapOf(base.eid to it)) } ?: base
+    }
     val actions = EpisodeActions(vm)
     val hasShownotesText = ep.shownotes.isNotEmpty() || ep.description.isNotEmpty()
 

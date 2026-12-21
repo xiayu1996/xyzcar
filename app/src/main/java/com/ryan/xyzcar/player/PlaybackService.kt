@@ -281,7 +281,7 @@ class PlaybackService : MediaLibraryService() {
             if (prevEp != null && prevEp.eid != nextEid && hasPlayableProgress && coordinator.canWrite(prevSession, account)) {
                 val prevSec = (prevPos / 1000).toInt()
                 coordinator.saveVerifiedLocal(prevSession!!, prevPos, exo.playbackParameters.speed)
-                App.instance.repo.recordLocalProgress(prevEp.eid, prevSec, prevEp.durationSec)
+                App.instance.repo.recordLocalProgress(prevEp.eid, prevSec, prevEp.durationSec, force = true)
                 coordinator.submitVerifiedProgress(prevSession, prevSec, account)
                 sessionDirty = false
             }
@@ -631,7 +631,7 @@ class PlaybackService : MediaLibraryService() {
         sessionDirty = false
         if (pos <= 0L) return
         val sec = (pos / 1000).toInt()
-        App.instance.repo.recordLocalProgress(ep.eid, sec, ep.durationSec)
+        App.instance.repo.recordLocalProgress(ep.eid, sec, ep.durationSec, force = true)
         coordinator.submitVerifiedProgress(s, sec, account)
     }
 
@@ -695,7 +695,7 @@ class PlaybackService : MediaLibraryService() {
                 if ((sessionDirty || exo.playWhenReady) && coordinator.canWrite(s, account)) {
                     sessionDirty = false
                     coordinator.saveVerifiedLocal(s!!, dur * 1000L, exo.playbackParameters.speed)
-                    App.instance.repo.recordLocalProgress(ep.eid, dur.toInt(), ep.durationSec, finished = true)
+                    App.instance.repo.recordLocalProgress(ep.eid, dur.toInt(), ep.durationSec, finished = true, force = true)
                     coordinator.submitVerifiedProgress(s, dur.toInt(), account)
                 }
                 // 恢复到「已播完」位置也会触发 ENDED：只有一直在播时才接着播，避免自己出声
@@ -734,7 +734,7 @@ class PlaybackService : MediaLibraryService() {
             val account = App.instance.tokens.activeId
             if (!coordinator.canWrite(s, account)) return
             sessionDirty = true
-            App.instance.repo.recordLocalProgress(ep.eid, (pos / 1000).toInt(), ep.durationSec)
+            App.instance.repo.recordLocalProgress(ep.eid, (pos / 1000).toInt(), ep.durationSec, force = true)
             // 暂停或播放中拖动进度条 / 快进快退：防抖 1.5 秒后立即同步给服务端
             seekReportJob?.cancel()
             seekReportJob = scope.launch {
@@ -759,7 +759,7 @@ class PlaybackService : MediaLibraryService() {
             val account = App.instance.tokens.activeId
             if (prev != null && prev.eid != next?.eid && prevPos > 0L && sessionDirty && coordinator.canWrite(prevSession, account)) {
                 val sec = (prevPos / 1000).toInt()
-                App.instance.repo.recordLocalProgress(prev.eid, sec, prev.durationSec)
+                App.instance.repo.recordLocalProgress(prev.eid, sec, prev.durationSec, force = true)
                 coordinator.submitVerifiedProgress(prevSession, sec, account)
             }
             trackedSession = coordinator.activeSession
@@ -915,7 +915,7 @@ class PlaybackService : MediaLibraryService() {
         if (force || lastSaveElapsedMs == 0L || nowElapsed - lastSaveElapsedMs >= 5_000L) {
             lastSaveElapsedMs = nowElapsed
             coordinator.saveVerifiedLocal(sessionObj, pos, exo.playbackParameters.speed)
-            App.instance.repo.recordLocalProgress(ep.eid, sec, ep.durationSec)
+            App.instance.repo.recordLocalProgress(ep.eid, sec, ep.durationSec, force = force)
         }
         val firstPlayDue = !reportedCurrentOnce && exo.isPlaying && playingSinceElapsedMs > 0L && nowElapsed - playingSinceElapsedMs >= FIRST_REPORT_DELAY_MS
         val periodicDue = reportedCurrentOnce && nowElapsed - lastReportElapsedMs >= REPORT_INTERVAL_MS
