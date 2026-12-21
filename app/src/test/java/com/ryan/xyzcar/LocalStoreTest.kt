@@ -21,6 +21,14 @@ class LocalStoreTest {
         private val data = LinkedHashMap<String, Any>()
         private val listeners = LinkedHashSet<SharedPreferences.OnSharedPreferenceChangeListener>()
         val putStringLog = mutableListOf<Pair<String, String?>>()
+        var writeCount = 0
+            private set
+
+        @Synchronized
+        fun resetWriteStats() {
+            putStringLog.clear()
+            writeCount = 0
+        }
 
         @Synchronized
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
@@ -123,6 +131,9 @@ class LocalStoreTest {
 
             override fun apply() {
                 synchronized(this@InMemorySharedPreferences) {
+                    if (clearRequested || updates.isNotEmpty()) {
+                        writeCount++
+                    }
                     if (clearRequested) data.clear()
                     for ((k, v) in updates) {
                         if (v == null) data.remove(k) else data[k] = v
@@ -357,5 +368,137 @@ class LocalStoreTest {
         val rejected = (1..120).map { "ep-$it" }
         store.autoRejected = rejected
         assertEquals((21..120).map { "ep-$it" }, store.autoRejected)
+    }
+
+    @Test
+    fun lastPlayedMigratesOnceFromLocalStateToPlaybackStateAcrossAllScopes() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+
+        // Seed legacy entries in local_state only
+        val legacyStore = LocalStore(localPrefs) { activeAccount }
+        val mainPlayed = LastPlayed(sampleEpisode("main"), 11_000L, savedAt = 100L)
+        val nonePlayed = LastPlayed(sampleEpisode("none"), 22_000L, savedAt = 200L)
+        val slot2Played = LastPlayed(sampleEpisode("slot2"), 33_000L, savedAt = 300L)
+        activeAccount = AccountStore.MAIN
+        legacyStore.lastPlayed = mainPlayed
+        legacyStore.putCache("subs", """[{"pid":"p1"}]""")
+        activeAccount = null
+        legacyStore.lastPlayed = nonePlayed
+        activeAccount = "slot2"
+        legacyStore.lastPlayed = slot2Played
+
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+
+        // MAIN migrates on first read
+        activeAccount = AccountStore.MAIN
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played"))
+        assertFalse(localPrefs.contains("last_played"))
+        localPrefs.resetWriteStats()
+        assertEquals(mainPlayed, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // @none migrates on first read
+        activeAccount = null
+        assertEquals(nonePlayed, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played@none"))
+        assertFalse(localPrefs.contains("last_played@none"))
+        localPrefs.resetWriteStats()
+        assertEquals(nonePlayed, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // @slot2 migrates on first read
+        activeAccount = "slot2"
+        assertEquals(slot2Played, store.lastPlayed)
+        assertTrue(playbackPrefs.contains("last_played@slot2"))
+        assertFalse(localPrefs.contains("last_played@slot2"))
+        localPrefs.resetWriteStats()
+        assertEquals(slot2Played, store.lastPlayed)
+        assertEquals(0, localPrefs.writeCount)
+
+        // Cached subscriptions in local_state remain intact
+        activeAccount = AccountStore.MAIN
+        assertEquals("""[{"pid":"p1"}]""", store.getCache("subs")?.first)
+    }
+
+    @Test
+    fun lastPlayedWritesOnlyToPlaybackStateWithoutTouchingLocalState() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+
+        store.putCache("subs", """[{"pid":"p1","title":"Podcast"}]""")
+        localPrefs.resetWriteStats()
+        playbackPrefs.resetWriteStats()
+
+        val ep = sampleEpisode("e1")
+        repeat(5) { i ->
+            store.lastPlayed = LastPlayed(ep, positionMs = (i + 1) * 5_000L, savedAt = 1000L + i)
+        }
+        assertEquals(0, localPrefs.writeCount)
+        assertTrue(localPrefs.putStringLog.isEmpty())
+        assertEquals(5, playbackPrefs.writeCount)
+        assertEquals(25_000L, store.lastPlayed?.positionMs)
+        assertEquals("""[{"pid":"p1","title":"Podcast"}]""", store.getCache("subs")?.first)
+
+        store.lastPlayed = null
+        assertEquals(0, localPrefs.writeCount)
+        assertNull(store.lastPlayed)
+        assertFalse(playbackPrefs.contains("last_played"))
+    }
+
+    @Test
+    fun writingNullLastPlayedClearsUnmigratedLegacyKeySoItCannotResurrect() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        LocalStore(localPrefs) { AccountStore.MAIN }.lastPlayed =
+            LastPlayed(sampleEpisode("legacy"), 5_000L, savedAt = 10L)
+        assertTrue(localPrefs.contains("last_played"))
+
+        val store = LocalStore(localPrefs, playbackPrefs) { AccountStore.MAIN }
+        store.lastPlayed = null
+
+        assertFalse(localPrefs.contains("last_played"))
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertNull(store.lastPlayed)
+    }
+
+    @Test
+    fun dropAccountClearsBothLocalStateAndPlaybackStateWithoutAffectingOtherAccounts() {
+        val localPrefs = InMemorySharedPreferences()
+        val playbackPrefs = InMemorySharedPreferences()
+        var activeAccount: String? = AccountStore.MAIN
+        val store = LocalStore(localPrefs, playbackPrefs) { activeAccount }
+
+        activeAccount = AccountStore.MAIN
+        store.lastPlayed = LastPlayed(sampleEpisode("main"), 1_000L, savedAt = 1L)
+        store.queue = listOf(sampleEpisode("main-q"))
+        store.putCache("subs", "main-subs")
+
+        activeAccount = "slot2"
+        store.lastPlayed = LastPlayed(sampleEpisode("slot2"), 2_000L, savedAt = 2L)
+        store.queue = listOf(sampleEpisode("slot2-q"))
+        store.putCache("subs", "slot2-subs")
+
+        // Unmigrated legacy entry for slot3 in local_state
+        localPrefs.edit().putString("last_played@slot3", """{"episode":{"eid":"s3"},"positionMs":3000}""").apply()
+
+        store.dropAccount("slot2")
+        assertFalse(playbackPrefs.contains("last_played@slot2"))
+        assertFalse(localPrefs.contains("queue@slot2"))
+        assertFalse(localPrefs.contains("cache_subs@slot2"))
+        assertTrue(playbackPrefs.contains("last_played"))
+        assertTrue(localPrefs.contains("queue"))
+        assertTrue(localPrefs.contains("cache_subs"))
+
+        store.dropAccount("slot3")
+        assertFalse(localPrefs.contains("last_played@slot3"))
+
+        store.dropAccount(AccountStore.MAIN)
+        assertFalse(playbackPrefs.contains("last_played"))
+        assertFalse(localPrefs.contains("queue"))
+        assertFalse(localPrefs.contains("cache_subs"))
     }
 }
