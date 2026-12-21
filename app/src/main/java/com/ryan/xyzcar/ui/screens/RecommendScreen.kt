@@ -75,6 +75,9 @@ private val SUB_TABS = listOf("RECOMMEND" to "推荐", "HOT" to "热门", "ALL" 
 private val WHITESPACE_REGEX = Regex("\\s+")
 internal const val MAX_RECOMMEND = 36
 
+internal fun sanitizeDescription(description: String): String =
+    description.replace(ShownotesParser.imgTag, "").replace(WHITESPACE_REGEX, " ").trim()
+
 internal class RecommendState {
     var prepended by mutableStateOf<List<Episode>>(emptyList())
     var appended by mutableStateOf<List<Episode>>(emptyList())
@@ -273,7 +276,7 @@ internal fun RecommendCard(ep: Episode, playing: Boolean, onOpen: () -> Unit, on
                 Column(Modifier.weight(1f).heightIn(min = coverSize)) {
                     Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(6.dp))
-                    val desc = ep.description.replace(ShownotesParser.imgTag, "").replace(WHITESPACE_REGEX, " ").trim()
+                    val desc = remember(ep.eid, ep.description) { sanitizeDescription(ep.description) }
                     if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(if (compact) 12.dp else 18.dp))

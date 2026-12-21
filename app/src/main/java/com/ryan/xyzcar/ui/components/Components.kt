@@ -419,16 +419,47 @@ fun loadPhase(loading: Boolean, error: Boolean, empty: Boolean): Int = when {
     else -> 3
 }
 
-fun highlight(text: String, words: List<String>, color: Color): AnnotatedString = buildAnnotatedString {
-    if (words.isEmpty()) { append(text); return@buildAnnotatedString }
-    val re = Regex(words.filter { it.isNotBlank() }.joinToString("|") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
-    var last = 0
-    re.findAll(text).forEach { m ->
-        append(text.substring(last, m.range.first))
-        withStyle(SpanStyle(color = color, fontWeight = FontWeight.Bold)) { append(m.value) }
-        last = m.range.last + 1
+private const val HIGHLIGHT_REGEX_CACHE_MAX_SIZE = 16
+private val highlightRegexCacheLock = Any()
+private val highlightRegexCache =
+    object : LinkedHashMap<List<String>, Regex>(HIGHLIGHT_REGEX_CACHE_MAX_SIZE + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<String>, Regex>?): Boolean =
+            size > HIGHLIGHT_REGEX_CACHE_MAX_SIZE
     }
-    append(text.substring(last))
+
+internal var highlightRegexCompileCountForTest: Int = 0
+    private set
+
+internal fun cachedHighlightRegex(words: List<String>): Regex? {
+    if (words.isEmpty()) return null
+    val nonBlank = words.filter { it.isNotBlank() }
+    if (nonBlank.isEmpty()) return null
+    synchronized(highlightRegexCacheLock) {
+        return highlightRegexCache.getOrPut(nonBlank) {
+            highlightRegexCompileCountForTest++
+            Regex(nonBlank.joinToString("|") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
+        }
+    }
+}
+
+internal fun clearHighlightRegexCacheForTest() {
+    synchronized(highlightRegexCacheLock) {
+        highlightRegexCache.clear()
+        highlightRegexCompileCountForTest = 0
+    }
+}
+
+fun highlight(text: String, words: List<String>, color: Color): AnnotatedString {
+    val re = cachedHighlightRegex(words) ?: return AnnotatedString(text)
+    return buildAnnotatedString {
+        var last = 0
+        re.findAll(text).forEach { m ->
+            append(text.substring(last, m.range.first))
+            withStyle(SpanStyle(color = color, fontWeight = FontWeight.Bold)) { append(m.value) }
+            last = m.range.last + 1
+        }
+        append(text.substring(last))
+    }
 }
 
 /** second 为 true 时用强调色（在听） */
@@ -481,8 +512,11 @@ fun EpisodeRow(
                 Cover(ep.coverUrl, effectiveCover, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
                 Spacer(Modifier.width(gapAfterCover))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val titleText = remember(ep.title, highlightWords, x.accentText) {
+                        highlight(ep.title, highlightWords, x.accentText)
+                    }
                     Text(
-                        highlight(ep.title, highlightWords, x.accentText),
+                        titleText,
                         style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -523,7 +557,10 @@ fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), onOpen: (
         Cover(p.coverUrl, Dims.cover, title = p.title, color = p.color)
         Spacer(Modifier.width(Dims.gap))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(highlight(p.title, highlightWords, x.accentText), style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val titleText = remember(p.title, highlightWords, x.accentText) {
+                highlight(p.title, highlightWords, x.accentText)
+            }
+            Text(titleText, style = MaterialTheme.typography.titleMedium, color = x.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val sub = listOfNotNull(
                 p.author.takeIf { it.isNotEmpty() && it != p.title },
                 p.subscriptionCount.takeIf { it > 0 }?.let { "${Fmt.count(it)} 人订阅" },
