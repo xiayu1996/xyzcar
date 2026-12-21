@@ -1,12 +1,28 @@
 package com.ryan.xyzcar
 
+import com.ryan.xyzcar.data.AccountStore
+import com.ryan.xyzcar.data.DemoData
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.KeyValue
 import com.ryan.xyzcar.data.LastPlayed
 import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.PlaybackSync
+import com.ryan.xyzcar.data.RepoLocalStore
 import com.ryan.xyzcar.data.Repository
+import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.data.withLiveProgress
+import com.ryan.xyzcar.ui.screens.shouldShowPodcastUnplayedEmpty
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -371,5 +387,201 @@ class PlaybackSyncTest {
             latestRemote = null, currentEpisodeRemote = null, remoteQueried = false,
         )
         assertEquals(PlaybackSync.ReconcileAction.StayUnverified, unqueried)
+    }
+
+    @Test
+    fun manualOverrideClearsFinishedStateWhileAutomaticPreservesIt() {
+        val finishedEp = ep("e1", durationSec = 1800, finished = true).copy(progressSec = 1800)
+
+        // 自动进度上报（manualOverride = false）保留原有 finished = true
+        val autoLive = mapOf("e1" to Repository.EpisodeProgress(progressSec = 0, finished = false, manualOverride = false))
+        val afterAuto = finishedEp.withLiveProgress(autoLive)
+        assertEquals(0, afterAuto.progressSec)
+        assertTrue(afterAuto.finished)
+        assertFalse(afterAuto.isTodo())
+
+        // 手动标记未听（manualOverride = true）直接覆写 finished = false
+        val manualUnplayed = mapOf("e1" to Repository.EpisodeProgress(progressSec = 0, finished = false, manualOverride = true))
+        val afterManualUnplayed = finishedEp.withLiveProgress(manualUnplayed)
+        assertEquals(0, afterManualUnplayed.progressSec)
+        assertFalse(afterManualUnplayed.finished)
+        assertTrue(afterManualUnplayed.isTodo())
+
+        // 手动标记已听完（manualOverride = true）直接置 finished = true
+        val unplayedEp = ep("e2", durationSec = 1800, finished = false)
+        val manualPlayed = mapOf("e2" to Repository.EpisodeProgress(progressSec = 1800, finished = true, manualOverride = true))
+        val afterManualPlayed = unplayedEp.withLiveProgress(manualPlayed)
+        assertEquals(1800, afterManualPlayed.progressSec)
+        assertTrue(afterManualPlayed.finished)
+        assertFalse(afterManualPlayed.isTodo())
+    }
+
+    @Test
+    fun repositoryEpisodesCachesByOrderInvalidatesBothAndReversesInDemo() = runBlocking {
+        val requestedOrders = mutableListOf<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/episode/list" -> {
+                    val obj = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                    val order = obj["order"]?.jsonPrimitive?.content.orEmpty()
+                    requestedOrders += order
+                    val eids = if (order == "asc") listOf("e1", "e2") else listOf("e2", "e1")
+                    val items = eids.joinToString(",") { eid ->
+                        """{"eid":"$eid","pid":"p1","title":"单集$eid","duration":1800,"enclosure":{"url":"https://a.example/$eid.m4a"},"podcast":{"pid":"p1","title":"节目1"}}"""
+                    }
+                    MockResponse().setBody("""{"data":[$items]}""")
+                }
+                "/v1/playback-progress/list" -> MockResponse().setBody("""{"data":[]}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val memKv = object : KeyValue {
+                private val map = HashMap<String, String>()
+                override fun get(key: String): String? = map[key]
+                override fun put(vararg pairs: Pair<String, String?>) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = AccountStore(memKv).apply { save("tokA", "refA") }
+            val local = object : RepoLocalStore {
+                override val pendingProgress: List<PendingProgress> = emptyList()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) = Unit
+                override fun dropAccount(id: String) = Unit
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+
+            // desc 与 asc 分别缓存，互不串味
+            assertEquals(listOf("e2", "e1"), repo.episodes("p1", null, "desc").items.map { it.eid })
+            assertEquals(listOf("e1", "e2"), repo.episodes("p1", null, "asc").items.map { it.eid })
+            assertEquals(listOf("desc", "asc"), requestedOrders)
+
+            // 再次读取命中各自缓存
+            assertEquals(listOf("e2", "e1"), repo.episodes("p1", null, "desc").items.map { it.eid })
+            assertEquals(listOf("e1", "e2"), repo.episodes("p1", null, "asc").items.map { it.eid })
+            assertEquals(listOf("desc", "asc"), requestedOrders)
+
+            // invalidateProgressCaches() 清空两种排序缓存
+            repo.invalidateProgressCaches()
+            repo.episodes("p1", null, "desc")
+            repo.episodes("p1", null, "asc")
+            assertEquals(listOf("desc", "asc", "desc", "asc"), requestedOrders)
+
+            // manualOverride = true 不受 5 秒去抖阻挡
+            repo.recordLocalProgress("e1", progressSec = 3, durationSec = 1800, finished = false, manualOverride = false)
+            repo.recordLocalProgress("e1", progressSec = 0, durationSec = 1800, finished = false, manualOverride = true)
+            assertEquals(Repository.EpisodeProgress(0, finished = false, manualOverride = true), repo.progressFlow.value["e1"])
+
+            // demo 模式 asc 倒序排列
+            repo.demo = true
+            val demoDesc = repo.episodes("demo-p1", null, "desc").items.map { it.eid }
+            val demoAsc = repo.episodes("demo-p1", null, "asc").items.map { it.eid }
+            assertEquals(demoDesc.reversed(), demoAsc)
+            assertTrue(demoDesc.isNotEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun podcastUnplayedEmptyRespectsAutoFillCap() {
+        assertFalse(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = false, hasError = false))
+        assertTrue(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = true, hasError = false))
+        assertTrue(shouldShowPodcastUnplayedEmpty(unplayedOnly = true, loadedOnce = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, loading = false, end = false, hasError = false))
+        assertFalse(shouldShowPodcastUnplayedEmpty(unplayedOnly = false, loadedOnce = true, totalItems = 20, shownCount = 0, loading = false, end = true, hasError = false))
+
+        // 达到 100 集自动补页上限后无论当前未听有 0 条还是 1-2 条，均停用外层 AutoLoadList 自动加载，保留手动加载更多按钮
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = true, totalItems = 40, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, hasError = false))
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldBlockPodcastAutoLoad(unplayedOnly = false, totalItems = 20, hasError = true))
+
+        // 达到 100 集上限且存在 1-2 条未听时展示底部手动加载更多按钮；空态时由空态卡片负责不重复展示
+        assertTrue(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 0, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = 40, shownCount = 2, loading = false, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = true, end = false, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = true, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 2, loading = false, end = true, hasError = false))
+        assertFalse(com.ryan.xyzcar.ui.screens.shouldShowPodcastManualLoadMore(unplayedOnly = false, totalItems = Repository.PODCAST_AUTO_FILL_CAP, shownCount = 20, loading = false, end = false, hasError = false))
+    }
+
+    @Test
+    fun manualUnplayedOverrideSurvivesRemoteZeroAndLocalTicksUntilCompleted() = runBlocking {
+        var remoteSec = 0
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v1/playback-progress/list" -> MockResponse().setBody(
+                    """{"data":[{"eid":"e1","progress":$remoteSec,"playedAt":"2026-12-17T09:00:00.000Z"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val memKv = object : KeyValue {
+                private val map = HashMap<String, String>()
+                override fun get(key: String): String? = map[key]
+                override fun put(vararg pairs: Pair<String, String?>) {
+                    pairs.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+                }
+            }
+            val accounts = AccountStore(memKv).apply { save("tokA", "refA") }
+            val local = object : RepoLocalStore {
+                override val pendingProgress: List<PendingProgress> = emptyList()
+                override var recentSearches: List<String> = emptyList()
+                override var autoRejected: List<String> = emptyList()
+                override var autoFresh: Boolean = false
+                override var queue: List<Episode> = emptyList()
+                override fun updatePending(id: String, change: (List<PendingProgress>) -> List<PendingProgress>) = Unit
+                override fun dropAccount(id: String) = Unit
+                override fun putCache(key: String, value: String) = Unit
+                override fun getCache(key: String): Pair<String, Long>? = null
+            }
+            val base = server.url("").toString().trimEnd('/')
+            val repo = Repository(XyzApi(accounts, base = base, webBase = base), local, accounts)
+
+            // 列表中的原条目仍带 finished = true
+            val staleListItem = ep("e1", durationSec = 1800, finished = true).copy(progressSec = 1800)
+
+            // 1. 手动标记未听
+            repo.recordLocalProgress("e1", progressSec = 0, durationSec = 1800, finished = false, manualOverride = true)
+            assertTrue(staleListItem.withLiveProgress(repo.progressFlow.value).isTodo())
+
+            // 2. 远端确认返回 0s（即便传入的 Episode 仍带 finished=true），publishProgress 不得清掉 manualOverride 或盖回已听
+            remoteSec = 0
+            repo.withProgress(listOf(staleListItem))
+            val afterRemoteZero = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(0, afterRemoteZero.progressSec)
+            assertFalse("remote 0s must not revert manually unplayed item back to finished", afterRemoteZero.finished)
+            assertTrue(afterRemoteZero.isTodo())
+
+            // 3. 本端继续播放到 120s（普通进度上报）仍保留未听覆盖，不被旧列表 finished=true 盖回
+            repo.recordLocalProgress("e1", progressSec = 120, durationSec = 1800, finished = false, manualOverride = false)
+            val afterLocalTick = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(120, afterLocalTick.progressSec)
+            assertFalse(afterLocalTick.finished)
+            assertTrue(afterLocalTick.isTodo())
+
+            // 4. 远端按位置重新播满（1790s >= 1800 - 30）时自然结束覆盖，恢复已听完
+            remoteSec = 1790
+            repo.withProgress(listOf(staleListItem))
+            val afterRemoteDone = staleListItem.withLiveProgress(repo.progressFlow.value)
+            assertEquals(1790, afterRemoteDone.progressSec)
+            assertTrue(afterRemoteDone.finished)
+            assertFalse(afterRemoteDone.isTodo())
+            assertFalse(repo.progressFlow.value["e1"]!!.manualOverride)
+        } finally {
+            server.shutdown()
+        }
     }
 }

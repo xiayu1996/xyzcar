@@ -45,7 +45,9 @@ class PlaybackCoordinatorTest {
         val flushedBeforeSwitch = mutableListOf<Pair<String?, String>>()
         var playCurrentCalls = 0
         var pauseCalls = 0
+        var pauseSilentCalls = 0
         var autoStartAudio = true
+        var onNonSilentPause: (() -> Unit)? = null
 
         override fun flushBeforeSwitch(nextEid: String) {
             flushedBeforeSwitch += currentEid to nextEid
@@ -89,8 +91,20 @@ class PlaybackCoordinatorTest {
 
         override fun pauseInternal() {
             pauseCalls++
+            val wasPlaying = isPlaying
             isPlaying = false
             playWhenReady = false
+            if (wasPlaying) onNonSilentPause?.invoke()
+        }
+
+        override fun pauseSilent(positionMs: Long?) {
+            pauseSilentCalls++
+            isPlaying = false
+            playWhenReady = false
+            if (positionMs != null) {
+                currentPositionMs = positionMs
+                seekLog += positionMs
+            }
         }
 
         override fun clearInternal() {
@@ -142,6 +156,10 @@ class PlaybackCoordinatorTest {
         ): Repository.FlushOutcome = flushImpl(account, knownRemoteMap, knownQueriedEids, onConflicts)
 
         var stagedPlayedAtIso: String = "2026-12-17T08:00:00.000Z"
+        var stageShouldFail: Boolean = false
+        val knownBaselines = mutableMapOf<String, Repository.RemoteBaseline>()
+
+        override fun knownRemoteBaseline(eid: String): Repository.RemoteBaseline? = knownBaselines[eid]
 
         override fun stagePendingProgress(
             ep: Episode,
@@ -151,6 +169,7 @@ class PlaybackCoordinatorTest {
             baseRemoteProgressSec: Int,
             baseConfirmedEmpty: Boolean,
         ): PendingProgress? {
+            if (stageShouldFail) return null
             val item = PendingProgress(
                 eid = ep.eid,
                 pid = ep.pid,
@@ -166,8 +185,20 @@ class PlaybackCoordinatorTest {
             return item
         }
 
+        data class LocalProgressCall(
+            val eid: String,
+            val progressSec: Int,
+            val durationSec: Int,
+            val finished: Boolean,
+            val manualOverride: Boolean,
+        )
+        val localProgressLog = mutableListOf<LocalProgressCall>()
+        var uploadShouldSucceed: Boolean = true
+        var invalidateCachesCalls: Int = 0
+
         override suspend fun uploadVerifiedProgress(item: PendingProgress, account: String?, guard: () -> Boolean): Boolean {
             beforeUploadGuard?.invoke(item)
+            if (!uploadShouldSucceed) return false
             if (!guard() || account != activeAccountId) return false
             val cur = pending.lastOrNull { it.eid == item.eid } ?: return false
             if (!PlaybackSync.sameRecord(cur, item)) return false
@@ -181,9 +212,17 @@ class PlaybackCoordinatorTest {
             markedPlayedEids += ep.eid to account
         }
 
-        override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) = Unit
+        override fun recordLocalProgress(
+            eid: String,
+            progressSec: Int,
+            durationSec: Int,
+            finished: Boolean,
+            manualOverride: Boolean,
+        ) {
+            localProgressLog += LocalProgressCall(eid, progressSec, durationSec, finished, manualOverride)
+        }
         override fun resetHistoryMark(account: String?) = Unit
-        override fun invalidateProgressCaches() = Unit
+        override fun invalidateProgressCaches() { invalidateCachesCalls++ }
     }
 
     private fun newCoord(
@@ -2188,8 +2227,8 @@ class PlaybackCoordinatorTest {
                     repo.uploadVerifiedProgress(item, account, guard)
                 override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
                     repo.markPlayed(ep, account, guard)
-                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
                 override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
                 override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
             }
@@ -2338,8 +2377,8 @@ class PlaybackCoordinatorTest {
                     repo.uploadVerifiedProgress(item, account, guard)
                 override suspend fun markPlayed(ep: Episode, account: String?, guard: () -> Boolean) =
                     repo.markPlayed(ep, account, guard)
-                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean) =
-                    repo.recordLocalProgress(eid, progressSec, durationSec, finished)
+                override fun recordLocalProgress(eid: String, progressSec: Int, durationSec: Int, finished: Boolean, manualOverride: Boolean) =
+                    repo.recordLocalProgress(eid, progressSec, durationSec, finished, manualOverride)
                 override fun resetHistoryMark(account: String?) = repo.resetHistoryMark(account)
                 override fun invalidateProgressCaches() { repo.invalidateProgressCaches() }
             }
@@ -2395,6 +2434,355 @@ class PlaybackCoordinatorTest {
             mainScope.cancel()
             mainExecutor.shutdownNow()
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedMarkPlayedUploadsAndMarksPlayed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("e1", durationSec = 2400)
+            coord.setEpisodePlayed(target, played = true)
+
+            assertEquals(1, store.localProgressLog.size)
+            assertEquals(FakeStore.LocalProgressCall("e1", 2400, 2400, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertTrue(store.invalidateCachesCalls > 0)
+            assertEquals(1, store.uploadedItems.size)
+            assertEquals("e1", store.uploadedItems.single().eid)
+            assertEquals(2400, store.uploadedItems.single().progressSec)
+            assertEquals(listOf("e1" to "accA"), store.markedPlayedEids)
+            assertTrue(store.pending.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedMarkUnplayedClearsWithoutMarkPlayed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("e1", durationSec = 2400).copy(progressSec = 2400, finished = true)
+            coord.setEpisodePlayed(target, played = false)
+
+            assertEquals(FakeStore.LocalProgressCall("e1", 0, 2400, finished = false, manualOverride = true), store.localProgressLog.last())
+            assertEquals(1, store.uploadedItems.size)
+            assertEquals(0, store.uploadedItems.single().progressSec)
+            assertTrue("marking unplayed must not call markPlayed", store.markedPlayedEids.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedPausesAndResetsCurrentlyPlayingEpisode() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val epA = ep("eA", durationSec = 1800)
+            coord.requestPlayEpisode(epA)
+            assertTrue(engine.isPlaying)
+            assertEquals("eA", engine.currentEid)
+
+            coord.setEpisodePlayed(epA, played = true)
+
+            assertFalse("currently playing episode must be paused", engine.isPlaying)
+            assertTrue(engine.pauseSilentCalls > 0)
+            assertEquals(1800_000L, engine.currentPositionMs)
+            assertEquals(1800_000L, store.lastPlayed?.positionMs)
+            assertTrue(store.lastPlayed?.episode?.finished == true)
+            assertEquals(WriteAuthority.UserOverride, coord.activeSession?.authority)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedFetchesDurationViaEnsurePlayableWhenZero() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            var ensureCalls = 0
+            store.ensurePlayableImpl = { e ->
+                ensureCalls++
+                e.copy(durationSec = 1500)
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val zeroDur = ep("eZero", durationSec = 0)
+            coord.setEpisodePlayed(zeroDur, played = true)
+
+            assertEquals(1, ensureCalls)
+            assertEquals(FakeStore.LocalProgressCall("eZero", 1500, 1500, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertEquals(1500, store.uploadedItems.single().progressSec)
+            assertEquals(listOf("eZero" to "accA"), store.markedPlayedEids)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedOfflineRetainsStagedPendingProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            store.uploadShouldSucceed = false
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val target = ep("eOff", durationSec = 2000)
+            var result: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(target, played = true) { result = it }
+
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.QueuedOffline, result)
+            assertEquals(FakeStore.LocalProgressCall("eOff", 2000, 2000, finished = true, manualOverride = true), store.localProgressLog.last())
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+            assertEquals(1, store.pending.size)
+            assertEquals("eOff", store.pending.single().eid)
+            assertEquals(2000, store.pending.single().progressSec)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedPreservesKnownBaselineUnderFastCarClockSkew() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            store.uploadShouldSucceed = false
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val t1Iso = "2026-12-17T08:00:00.000Z"
+            val phoneIso = "2026-12-17T09:00:00.000Z"
+            val fastCarIso = "2026-12-17T12:00:00.000Z" // 车机时钟比手机快 3 小时
+            val t1 = PlaybackSync.parseIsoMs(t1Iso)!!
+            store.stagedPlayedAtIso = fastCarIso
+
+            // 1. 活跃会话带已知远端基线 (t1, 1800s) -> 离线标记未听 -> 手机听到 600s -> 联网仲裁丢弃旧 pending，绝不覆写手机
+            val epA = ep("eA", durationSec = 1800).copy(progressSec = 1800, finished = true)
+            coord.bindVerifiedSession(epA, PlaybackSync.PlayOrigin.ExplicitEpisode, t1, 1800)
+            coord.setEpisodePlayed(epA, played = false)
+            val stagedA = store.pending.single { it.eid == "eA" }
+            assertEquals(t1, stagedA.baseRemotePlayedAtMs)
+            assertEquals(1800, stagedA.baseRemoteProgressSec)
+            val resolvedA = PlaybackSync.resolvePending(listOf(stagedA), mapOf("eA" to (600 to phoneIso)))
+            assertTrue("stale offline unplayed must not overwrite phone progress", resolvedA.safeToUpload.isEmpty())
+            assertEquals(listOf(stagedA), resolvedA.dropAsStale)
+
+            // 2. 非活跃单集但 Repository 已知远端基线 (t1, 1800s) -> 同样复用远端基线
+            store.pending.clear()
+            val epB = ep("eB", durationSec = 1800).copy(progressSec = 1800, finished = true)
+            store.knownBaselines["eB"] = Repository.RemoteBaseline(playedAtMs = t1, progressSec = 1800, confirmedEmpty = false)
+            coord.setEpisodePlayed(epB, played = false)
+            val stagedB = store.pending.single { it.eid == "eB" }
+            assertEquals(t1, stagedB.baseRemotePlayedAtMs)
+            assertEquals(1800, stagedB.baseRemoteProgressSec)
+            val resolvedB = PlaybackSync.resolvePending(listOf(stagedB), mapOf("eB" to (600 to phoneIso)))
+            assertTrue(resolvedB.safeToUpload.isEmpty())
+            assertEquals(listOf(stagedB), resolvedB.dropAsStale)
+
+            // 3. 无时间戳基线但有已知原进度 1800s -> 兜底携带 baseRemoteProgressSec=1800，手机播到 600s 时触发 baseConflict 保护
+            store.pending.clear()
+            val epC = ep("eC", durationSec = 1800).copy(progressSec = 1800, finished = true)
+            coord.setEpisodePlayed(epC, played = false)
+            val stagedC = store.pending.single { it.eid == "eC" }
+            assertEquals(0L, stagedC.baseRemotePlayedAtMs)
+            assertEquals(1800, stagedC.baseRemoteProgressSec)
+            val resolvedC = PlaybackSync.resolvePending(listOf(stagedC), mapOf("eC" to (600 to phoneIso)))
+            assertTrue(resolvedC.safeToUpload.isEmpty())
+            assertEquals(listOf(stagedC), resolvedC.dropAsStale)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedMetadataAndStageFailuresAbortWithoutMutatingOrMarkingPlayed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 1. 缺时长且补全失败 -> 返回 Failed，绝不写出 progressSec=0 & finished=true，也不调 markPlayed
+            val zeroDur = ep("eNoDur", durationSec = 0)
+            var res1: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(zeroDur, played = true) { res1 = it }
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Failed, res1)
+            assertTrue(store.localProgressLog.isEmpty())
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+
+            // 2. 缺 pid 且补全失败 -> 登录态返回 Failed，绝不提交本地状态也不调 markPlayed
+            val noPid = ep("eNoPid", durationSec = 1800).copy(pid = "")
+            var res2: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(noPid, played = true) { res2 = it }
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Failed, res2)
+            assertTrue(store.localProgressLog.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+
+            // 3. stagePendingProgress 返回 null -> 返回 Failed，绝不误报成功也不调 markPlayed
+            store.stageShouldFail = true
+            val validEp = ep("eStageFail", durationSec = 1800)
+            var res3: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(validEp, played = true) { res3 = it }
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Failed, res3)
+            assertTrue(store.localProgressLog.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+
+            // 4. 正常成功时返回 Synced
+            store.stageShouldFail = false
+            var res4: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(validEp, played = true) { res4 = it }
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Synced, res4)
+            assertEquals(listOf("eStageFail" to "accA"), store.markedPlayedEids)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedStaleMetadataFetchCancelledByConcurrentPlayOrSeek() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val metaGate = CompletableDeferred<Episode>()
+            store.ensurePlayableImpl = { e ->
+                if (e.durationSec <= 0) metaGate.await() else e
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 1. 发起需要补全元数据的标记请求
+            val incomplete = ep("eRace", durationSec = 0)
+            var result: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(incomplete, played = true) { result = it }
+
+            // 2. 补全在途期间用户主动点播并拖动同一集
+            val playable = ep("eRace", durationSec = 1800)
+            coord.requestPlayEpisode(playable)
+            assertTrue(engine.isPlaying)
+            engine.currentPositionMs = 420_000L
+            coord.onUserSeek("eRace", 420_000L)
+            val pausesBefore = engine.pauseCalls
+
+            // 3. 迟到的旧元数据补全返回 -> 必须被单集操作代次拦截，绝不暂停、绝不重置位置、绝不写入标记
+            metaGate.complete(playable)
+            assertNull(result)
+            assertTrue("stale toggle callback must not pause active playback", engine.isPlaying)
+            assertEquals(pausesBefore, engine.pauseCalls)
+            assertEquals(0, engine.pauseSilentCalls)
+            assertEquals(420_000L, engine.currentPositionMs)
+            assertTrue(store.localProgressLog.isEmpty())
+            assertTrue(store.uploadedItems.isEmpty())
+            assertTrue(store.markedPlayedEids.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedPausesSilentlyWithoutPauseCallbackOverwritingStagedProgress() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            val epA = ep("ePlaying", durationSec = 1800)
+            coord.requestPlayEpisode(epA)
+            engine.currentPositionMs = 300_000L
+            assertTrue(engine.isPlaying)
+
+            // 模拟真实 ExoPlayer.pause() 触发 onIsPlayingChanged(false) -> saveAndReport(force = true) 用旧位置 300s 覆写 pending
+            engine.onNonSilentPause = {
+                val oldSec = (engine.currentPositionMs / 1000L).toInt()
+                coord.submitVerifiedProgress(coord.activeSession, oldSec, "accA")
+            }
+
+            var result: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(epA, played = false) { result = it }
+
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Synced, result)
+            assertFalse("episode must be paused", engine.isPlaying)
+            assertEquals("must not trigger non-silent pauseInternal", 0, engine.pauseCalls)
+            assertTrue("must use silent pause", engine.pauseSilentCalls > 0)
+            assertEquals(0L, engine.currentPositionMs)
+            assertEquals(listOf(0), store.uploadedItems.map { it.progressSec })
+            assertEquals(FakeStore.LocalProgressCall("ePlaying", 0, 1800, finished = false, manualOverride = true), store.localProgressLog.last())
+            assertTrue(store.pending.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEpisodePlayedLateMetadataForEpisodeADoesNotCancelPlayEpisodeB() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = FakeStore()
+            val engine = FakeEngine()
+            val metaGateA = CompletableDeferred<Episode>()
+            val progGateB = CompletableDeferred<Pair<Int, Long>?>()
+            val epA = ep("eA", durationSec = 1800)
+            val epB = ep("eB", durationSec = 2400)
+            store.ensurePlayableImpl = { e ->
+                if (e.eid == "eA" && e.durationSec <= 0) metaGateA.await() else e
+            }
+            store.episodeProgImpl = { e, _ ->
+                if (e.eid == "eB") progGateB.await() else null
+            }
+            val coord = newCoord(store, scope)
+            coord.attachEngine(engine)
+
+            // 1. 当前正在播放 A
+            coord.requestPlayEpisode(epA)
+            assertEquals("eA", engine.currentEid)
+            assertTrue(engine.isPlaying)
+
+            // 2. 发起需要异步补全元数据的 A 集标记已听
+            var resultA: PlaybackCoordinator.ManualPlayedResult? = null
+            coord.setEpisodePlayed(epA.copy(durationSec = 0), played = true) { resultA = it }
+
+            // 3. A 补全在途期间，用户点播 B（B 正在解析进度，此时引擎上仍停留在 A）
+            coord.requestPlayEpisode(epB)
+            assertEquals("eA", engine.currentEid)
+
+            // 4. A 的元数据补全返回 -> 必须正常完成 A 的标记，且绝不递增全局 intentId 取消正在解析的 B
+            metaGateA.complete(epA)
+            assertEquals(PlaybackCoordinator.ManualPlayedResult.Synced, resultA)
+            assertEquals(listOf(1800), store.uploadedItems.map { it.progressSec })
+
+            // 5. B 解析返回 -> B 正常起播，未被 A 的迟到回调取消
+            progGateB.complete(null)
+            assertEquals("eB", engine.currentEid)
+            assertTrue("episode B must start playing", engine.isPlaying)
+            assertEquals("eB", coord.activeSession?.eid)
+        } finally {
+            scope.cancel()
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.ryan.xyzcar.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -14,6 +15,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
@@ -55,11 +58,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -103,6 +108,7 @@ import coil.compose.AsyncImage
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.ThemeColor
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.theme.Dims
@@ -571,6 +577,7 @@ fun EpisodeRow(
     onOpen: () -> Unit,
     onPlay: () -> Unit,
     onEnqueue: (() -> Unit)? = null,
+    onTogglePlayed: (() -> Unit)? = null,
     showPodcast: Boolean = true,
     playing: Boolean = false,
     highlightWords: List<String> = emptyList(),
@@ -644,6 +651,35 @@ fun EpisodeRow(
                             color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                }
+                if (onTogglePlayed != null && !ep.paid) {
+                    val completed = !ep.isTodo()
+                    val toggleTint by animateColorAsState(if (completed) x.accent else x.sub, tween(200), label = "playedTint")
+                    val toggleTouch = touch.coerceAtLeast(64.dp)
+                    Spacer(Modifier.width(4.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(toggleTouch)
+                            .clip(CircleShape)
+                            .pressable(pressedScale = 0.9f, onClick = onTogglePlayed),
+                    ) {
+                        AnimatedContent(
+                            targetState = completed,
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.85f)) togetherWith
+                                    (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.85f))
+                            },
+                            label = "playedIcon",
+                        ) { isDone ->
+                            Icon(
+                                if (isDone) Icons.Filled.CheckCircle else Icons.Outlined.CheckCircle,
+                                contentDescription = if (isDone) "标记为未听" else "标记为已听完",
+                                tint = toggleTint,
+                                modifier = Modifier.size(touch * 0.6f),
+                            )
+                        }
                     }
                 }
                 if (onPlayNext != null && !ep.paid && !playing) {
@@ -834,6 +870,7 @@ fun AutoLoadList(
     end: Boolean,
     onLoadMore: () -> Unit,
     modifier: Modifier = Modifier,
+    blocked: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(bottom = 24.dp),
     content: LazyListScope.() -> Unit,
 ) {
@@ -841,6 +878,7 @@ fun AutoLoadList(
         key = state,
         loading = loading,
         end = end,
+        blocked = blocked,
         prefetchThreshold = 3,
         lastVisibleIndex = { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
         totalItemsCount = { state.layoutInfo.totalItemsCount },

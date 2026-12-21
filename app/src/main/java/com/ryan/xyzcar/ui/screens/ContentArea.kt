@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.MotionEase
 import com.ryan.xyzcar.ui.NavDir
@@ -94,6 +95,19 @@ class EpisodeActions(private val vm: AppViewModel) {
             "已设为下一集播放：${ep.title}"
         } else {
             "当前正在播放这一集"
+        }
+    }
+    fun togglePlayed(ep: Episode) {
+        val markPlayed = ep.isTodo()
+        vm.player.setEpisodePlayed(ep, markPlayed) { result ->
+            vm.player.messages.value = when (result) {
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Synced ->
+                    if (markPlayed) "已标记为已听完" else "已标记为未听"
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.QueuedOffline ->
+                    if (markPlayed) "已标记为已听完（离线待同步）" else "已标记为未听（离线待同步）"
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Failed ->
+                    "标记失败，无法获取单集信息"
+            }
         }
     }
 }

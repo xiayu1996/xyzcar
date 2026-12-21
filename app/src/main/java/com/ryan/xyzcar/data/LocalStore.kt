@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -61,6 +62,8 @@ interface RepoLocalStore {
     fun dropAccount(id: String)
     fun putCache(key: String, value: String)
     fun getCache(key: String): Pair<String, Long>?
+    fun putCacheForAccount(accountId: String, key: String, value: String) = putCache(key, value)
+    fun getCacheForAccount(accountId: String, key: String): Pair<String, Long>? = getCache(key)
 }
 
 /**
@@ -97,6 +100,29 @@ class LocalStore internal constructor(
         get() = synchronized(queueCache) {
             _queueFlow ?: MutableStateFlow(queueLocked()).also { _queueFlow = it }
         }.asStateFlow()
+    private val playbackDataListeners = CopyOnWriteArrayList<PlaybackDataListener>()
+
+    interface PlaybackDataListener {
+        fun onLastPlayedChanged() = Unit
+        fun onQueueChanged() = Unit
+    }
+
+    fun addPlaybackDataListener(listener: PlaybackDataListener) {
+        playbackDataListeners.addIfAbsent(listener)
+    }
+
+    fun removePlaybackDataListener(listener: PlaybackDataListener) {
+        playbackDataListeners.remove(listener)
+    }
+
+    private fun sameLastPlayedSummary(a: LastPlayed?, b: LastPlayed?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.episode.eid == b.episode.eid &&
+            a.episode.title == b.episode.title &&
+            a.episode.podcastTitle == b.episode.podcastTitle &&
+            a.episode.coverUrl == b.episode.coverUrl
+    }
 
     /** 添加账号的登录页没有当前账号，写到 @none，不碰任何账号的数据 */
     private fun scoped(key: String, id: String? = account()): String = when (id) {
@@ -142,19 +168,27 @@ class LocalStore internal constructor(
             lastPlayedCache[key] = null
             null
         }
-        set(v) = synchronized(playbackLock) {
-            val key = scoped("last_played")
-            lastPlayedCache[key] = v
-            val encoded = v?.let { json.encodeToString(it) }
-            if (playbackPrefs !== prefs && prefs.contains(key)) {
-                if (v == null) {
-                    playbackPrefs.edit().putString(key, null).apply()
-                    prefs.edit().remove(key).apply()
-                } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
-                    prefs.edit().remove(key).apply()
+        set(v) {
+            val notify = synchronized(playbackLock) {
+                val key = scoped("last_played")
+                val hadCached = lastPlayedCache.containsKey(key)
+                val prev = lastPlayedCache[key]
+                lastPlayedCache[key] = v
+                val encoded = v?.let { json.encodeToString(it) }
+                if (playbackPrefs !== prefs && prefs.contains(key)) {
+                    if (v == null) {
+                        playbackPrefs.edit().putString(key, null).apply()
+                        prefs.edit().remove(key).apply()
+                    } else if (playbackPrefs.edit().putString(key, encoded).commit()) {
+                        prefs.edit().remove(key).apply()
+                    }
+                } else {
+                    playbackPrefs.edit().putString(key, encoded).apply()
                 }
-            } else {
-                playbackPrefs.edit().putString(key, encoded).apply()
+                !hadCached || !sameLastPlayedSummary(prev, v)
+            }
+            if (notify) {
+                playbackDataListeners.forEach { it.onLastPlayedChanged() }
             }
         }
 
@@ -169,12 +203,20 @@ class LocalStore internal constructor(
 
     override var queue: List<Episode>
         get() = synchronized(queueCache) { queueLocked() }
-        set(v) = synchronized(queueCache) {
-            val key = scoped("queue")
-            val copy = v.toList()
-            queueCache[key] = copy
-            prefs.edit().putString(key, json.encodeToString(copy)).apply()
-            _queueFlow?.value = copy
+        set(v) {
+            val notify = synchronized(queueCache) {
+                val key = scoped("queue")
+                val hadCached = queueCache.containsKey(key)
+                val prev = queueCache[key]
+                val copy = v.toList()
+                queueCache[key] = copy
+                prefs.edit().putString(key, json.encodeToString(copy)).apply()
+                _queueFlow?.value = copy
+                !hadCached || prev != copy
+            }
+            if (notify) {
+                playbackDataListeners.forEach { it.onQueueChanged() }
+            }
         }
 
     override fun syncQueue() {
@@ -329,6 +371,17 @@ class LocalStore internal constructor(
     override fun getCache(key: String): Pair<String, Long>? {
         val v = prefs.getString(scoped("cache_$key"), null) ?: return null
         return v to prefs.getLong(scoped("cache_ts_$key"), 0)
+    }
+
+    override fun putCacheForAccount(accountId: String, key: String, value: String) =
+        prefs.edit()
+            .putString(scoped("cache_$key", accountId), value)
+            .putLong(scoped("cache_ts_$key", accountId), System.currentTimeMillis())
+            .apply()
+
+    override fun getCacheForAccount(accountId: String, key: String): Pair<String, Long>? {
+        val v = prefs.getString(scoped("cache_$key", accountId), null) ?: return null
+        return v to prefs.getLong(scoped("cache_ts_$key", accountId), 0)
     }
 
     private companion object {

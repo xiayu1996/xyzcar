@@ -1,5 +1,6 @@
 package com.ryan.xyzcar.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -58,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
@@ -92,7 +94,18 @@ private class SubsState {
     var offline by mutableStateOf(false)
     var forceInbox = false
     var forceShows = false
+    var lastInboxLoadElapsedMs = 0L
+    var lastShowsLoadElapsedMs = 0L
 }
+
+internal const val SUBS_AUTO_REFRESH_MIN_INTERVAL_MS = 60_000L
+
+internal fun shouldAutoRefreshSubs(
+    loadedOnce: Boolean,
+    lastLoadElapsedMs: Long,
+    nowElapsedMs: Long,
+    minIntervalMs: Long = SUBS_AUTO_REFRESH_MIN_INTERVAL_MS,
+): Boolean = loadedOnce && (lastLoadElapsedMs == 0L || nowElapsedMs - lastLoadElapsedMs >= minIntervalMs)
 
 /** 订阅页单行工具栏：常规宽一字排开「未听 + 在听 / 全部 | 节目 | 刷新」，极窄屏自动折叠筛选为大触控单选面板 */
 @Composable
@@ -275,12 +288,16 @@ internal fun shouldShowSubsTodoEmpty(
 fun SubscriptionsScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Subscriptions:state") { SubsState() }
     val inbox = vm.pagedHolder<Episode>(AppViewModel.SUBS_INBOX_HOLDER_KEY, { it.eid }) { key ->
-        vm.repo.inbox(key, st.forceInbox).also { st.forceInbox = false }
+        vm.repo.inbox(key, st.forceInbox).also {
+            st.forceInbox = false
+            if (key == null) st.lastInboxLoadElapsedMs = SystemClock.elapsedRealtime()
+        }
     }
     val shows = vm.pagedHolder<Podcast>(AppViewModel.SUBS_SHOWS_HOLDER_KEY, { it.pid }) { key ->
         if (key == null) {
             val first = vm.repo.subscriptionsFirstPage(st.forceShows)
             st.forceShows = false
+            st.lastShowsLoadElapsedMs = SystemClock.elapsedRealtime()
             st.offline = first.fromDisk
             Page(first.items, first.loadMoreKey)
         } else {
@@ -292,16 +309,38 @@ fun SubscriptionsScreen(vm: AppViewModel) {
     val liveProgress by vm.repo.progressFlow.collectAsState()
     val playingEid by vm.player.playingEid.collectAsState()
 
+    fun maybeAutoRefresh() {
+        val now = SystemClock.elapsedRealtime()
+        if (st.view == SubsView.Shows) {
+            if (!shows.loading && shouldAutoRefreshSubs(shows.loadedOnce, st.lastShowsLoadElapsedMs, now)) {
+                st.lastShowsLoadElapsedMs = now
+                st.forceShows = true
+                shows.refreshSilent()
+            }
+        } else {
+            if (!inbox.loading && shouldAutoRefreshSubs(inbox.loadedOnce, st.lastInboxLoadElapsedMs, now)) {
+                st.lastInboxLoadElapsedMs = now
+                st.forceInbox = true
+                inbox.refreshSilent()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) { inbox.ensureLoaded() }
     LaunchedEffect(st.view) {
-        if (st.view == SubsView.Shows) shows.ensureLoaded()
-    }
-    // 回到前台 / 登录 / 切账号 / 网络恢复完成多端同步后，静默刷新最新列表与进度
-    LaunchedEffect(syncVersion) {
-        if (syncVersion > 0) {
-            if (inbox.loadedOnce) { st.forceInbox = true; inbox.refreshSilent() }
-            if (shows.loadedOnce) { st.forceShows = true; shows.refreshSilent() }
+        if (st.view == SubsView.Shows) {
+            if (!shows.loadedOnce) shows.ensureLoaded() else maybeAutoRefresh()
+        } else if (inbox.loadedOnce) {
+            maybeAutoRefresh()
         }
+    }
+    // 回到前台或同步完成后按 ≥60s 节流静默刷新当前视图，兼顾新集/新订阅自动更新与流量控制
+    LifecycleStartEffect(Unit) {
+        maybeAutoRefresh()
+        onStopOrDispose {}
+    }
+    LaunchedEffect(syncVersion) {
+        if (syncVersion > 0) maybeAutoRefresh()
     }
 
     val actions = EpisodeActions(vm)
