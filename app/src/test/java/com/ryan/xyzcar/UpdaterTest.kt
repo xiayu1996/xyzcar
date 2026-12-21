@@ -2,15 +2,29 @@ package com.ryan.xyzcar
 
 import com.ryan.xyzcar.data.PublicFiles
 import com.ryan.xyzcar.data.Updater
+import com.ryan.xyzcar.ui.FallbackInstallCopier
+import com.ryan.xyzcar.ui.UpdateState
+import com.ryan.xyzcar.ui.fileManagerFallbackMessage
+import com.ryan.xyzcar.ui.hasBadge
+import com.ryan.xyzcar.ui.screens.formatDownloadProgress
+import com.ryan.xyzcar.ui.skippableRelease
+import com.ryan.xyzcar.ui.updateErrorText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -20,6 +34,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class UpdaterTest {
     private val apk = ByteArray(200_000) { (it % 251).toByte() }
@@ -315,6 +332,272 @@ class UpdaterTest {
             } catch (_: IllegalArgumentException) {
                 // expected
             }
+        }
+    }
+
+    private fun assertNoRawExceptionNames(msg: String) {
+        val forbidden = listOf("Exception", "Timeout", "OkHttp", "HTTP", "Socket", "UnknownHost", "Connect")
+        for (token in forbidden) {
+            assertFalse("UI message should not expose raw token '$token': $msg", msg.contains(token, ignoreCase = true))
+        }
+    }
+
+    @Test fun checkClassifiesServerErrorAndMapsToChineseMessage() {
+        serve(gitee, latest = 503)
+        serve(github, latest = 503)
+        try {
+            updater().check("0.0.2")
+            fail("Expected UpdateException")
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.ServerError, e.kind)
+            assertEquals(2, e.sourceErrors.size)
+            assertTrue(e.diagnostics.contains("Gitee：HTTP 503"))
+            assertTrue(e.diagnostics.contains("GitHub：HTTP 503"))
+            val uiMsg = updateErrorText(e, isDownload = false)
+            assertTrue(uiMsg.contains("更新服务"))
+            assertNoRawExceptionNames(uiMsg)
+        }
+    }
+
+    @Test fun checkClassifiesTimeoutAndMapsToChineseMessage() {
+        gitee.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+        }
+        github.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+        }
+        val fastTimeoutClient = OkHttpClient.Builder()
+            .connectTimeout(200, TimeUnit.MILLISECONDS)
+            .readTimeout(200, TimeUnit.MILLISECONDS)
+            .build()
+        val u = Updater(
+            fastTimeoutClient,
+            dir,
+            listOf(
+                Updater.Source("Gitee", gitee.url("/latest").toString(), gitee.url("/dl").toString().trimEnd('/')),
+                Updater.Source("GitHub", github.url("/latest").toString(), github.url("/dl").toString().trimEnd('/')),
+            ),
+        )
+        try {
+            u.check("0.0.2")
+            fail("Expected timeout UpdateException")
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.Timeout, e.kind)
+            val checkMsg = updateErrorText(e, isDownload = false)
+            val dlMsg = updateErrorText(e, isDownload = true)
+            assertTrue(checkMsg.contains("超时"))
+            assertTrue(dlMsg.contains("超时"))
+            assertNoRawExceptionNames(checkMsg)
+            assertNoRawExceptionNames(dlMsg)
+        }
+    }
+
+    @Test fun checkClassifiesNetworkUnreachableAndMapsToChineseMessage() {
+        val deadServer = MockWebServer().apply { start() }
+        val deadUrl = deadServer.url("/latest").toString()
+        val deadDl = deadServer.url("/dl").toString().trimEnd('/')
+        deadServer.shutdown()
+        val u = Updater(
+            OkHttpClient(),
+            dir,
+            listOf(Updater.Source("Gitee", deadUrl, deadDl)),
+        )
+        try {
+            u.check("0.0.2")
+            fail("Expected network unreachable UpdateException")
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.NetworkUnreachable, e.kind)
+            val uiMsg = updateErrorText(e, isDownload = false)
+            assertTrue(uiMsg.contains("网络不可用"))
+            assertNoRawExceptionNames(uiMsg)
+        }
+    }
+
+    @Test fun downloadClassifiesChecksumMismatchAndMapsToChineseMessage() {
+        serve(gitee, body = apk.copyOf().also { it[0] = (it[0] + 1).toByte() })
+        serve(github, body = ByteArray(32))
+        try {
+            updater().download(Updater.Release("v0.0.3", "")) {}
+            fail("Expected checksum mismatch UpdateException")
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.ChecksumMismatch, e.kind)
+            val uiMsg = updateErrorText(e, isDownload = true)
+            assertTrue(uiMsg.contains("校验"))
+            assertNoRawExceptionNames(uiMsg)
+        }
+    }
+
+    @Test fun downloadClassifiesStorageFailureWhenTargetIsNotDirectory() {
+        serve(gitee)
+        val blockingFile = File(dir, "not-a-dir").apply { writeText("occupied") }
+        val u = Updater(
+            OkHttpClient(),
+            blockingFile,
+            listOf(Updater.Source("Gitee", gitee.url("/latest").toString(), gitee.url("/dl").toString().trimEnd('/'))),
+        )
+        try {
+            u.download(Updater.Release("v0.0.3", "")) {}
+            fail("Expected storage failure UpdateException")
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.StorageFailure, e.kind)
+            val uiMsg = updateErrorText(e, isDownload = true)
+            assertTrue(uiMsg.contains("存储空间"))
+            assertNoRawExceptionNames(uiMsg)
+        }
+    }
+
+    @Test fun downloadWithoutContentLengthReportsIndeterminateProgressAndMegabytes() {
+        gitee.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/dl/v0.0.3/xyzcar-0.0.3.apk.sha256" -> MockResponse().setBody("$sha  xyzcar-0.0.3.apk\n")
+                "/dl/v0.0.3/xyzcar-0.0.3.apk" -> MockResponse().setChunkedBody(Buffer().write(apk), 32 * 1024)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val updates = mutableListOf<Updater.DownloadProgress>()
+        val f = updater().downloadWithProgress(Updater.Release("v0.0.3", "")) { updates += it }
+        assertEquals(sha, Updater.sha256(f))
+        assertTrue("Expected multiple indeterminate progress callbacks", updates.size >= 2)
+        assertTrue("All chunked callbacks should report null fraction", updates.all { it.fraction == null })
+        assertEquals(0L, updates.first().downloadedBytes)
+        assertEquals(apk.size.toLong(), updates.last().downloadedBytes)
+
+        val label = formatDownloadProgress(updates.last().fraction, updates.last().downloadedBytes)
+        assertTrue("Expected MB label, got: $label", label.contains("MB"))
+        assertFalse("Should not stall at 0%: $label", label.contains("0%"))
+        assertEquals("45%", formatDownloadProgress(0.45f, 100L))
+        assertEquals("正在连接…", formatDownloadProgress(null, 0L))
+        assertEquals("已下载 2.0 MB", formatDownloadProgress(null, 2L * 1024 * 1024))
+    }
+
+    @Test fun updateStateSkipAndBadgeRules() {
+        val rel = Updater.Release("v0.2.0", "notes")
+        val fakeApk = File(dir, "xyzcar-0.2.0.apk")
+
+        assertNull(UpdateState.Idle.skippableRelease())
+        assertNull(UpdateState.Checking.skippableRelease())
+        assertNull(UpdateState.Latest.skippableRelease())
+        assertNull(UpdateState.Downloading(rel, null, 0L).skippableRelease())
+        assertNull(UpdateState.Failed("检查失败", null).skippableRelease())
+
+        assertEquals(rel, UpdateState.Available(rel).skippableRelease())
+        assertEquals(rel, UpdateState.Ready(rel, fakeApk).skippableRelease())
+        assertEquals(rel, UpdateState.Failed("下载超时", rel).skippableRelease())
+
+        assertFalse(UpdateState.Idle.hasBadge)
+        assertFalse(UpdateState.Checking.hasBadge)
+        assertFalse(UpdateState.Latest.hasBadge)
+        assertFalse(UpdateState.Downloading(rel, 0.5f, 1024L).hasBadge)
+        assertFalse(UpdateState.Failed("下载超时", rel).hasBadge)
+        assertTrue(UpdateState.Available(rel).hasBadge)
+        assertTrue(UpdateState.Ready(rel, fakeApk).hasBadge)
+    }
+
+    @Test fun fileManagerFallbackMessageCoversSavedCopiesAndUsbHint() {
+        val withCopy = fileManagerFallbackMessage(listOf("下载/xyzcar/xyzcar-0.2.0.apk"))
+        assertTrue(withCopy.contains("无法打开文件管理"))
+        assertTrue(withCopy.contains("下载/xyzcar/xyzcar-0.2.0.apk"))
+        assertTrue(withCopy.contains("U 盘"))
+
+        val withoutCopy = fileManagerFallbackMessage(emptyList())
+        assertNotNull(withoutCopy)
+        assertTrue(withoutCopy.contains("无法打开文件管理"))
+        assertTrue(withoutCopy.contains("U 盘"))
+    }
+
+    @Test fun skipDuringAsyncFallbackCopyDoesNotReviveReadyStateOrBadge() = runBlocking {
+        val rel = Updater.Release("v0.2.0", "notes")
+        val fakeApk = File(dir, "xyzcar-0.2.0.apk")
+        val ready = UpdateState.Ready(rel, fakeApk)
+        var state: UpdateState = ready
+        val messages = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+
+        try {
+            val copier = FallbackInstallCopier(
+                scope = scope,
+                ioDispatcher = Dispatchers.IO,
+                getState = { state },
+                setState = { state = it },
+                onMessage = { messages += it },
+            )
+            val job = copier.startCopy(ready) {
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                listOf("下载/xyzcar/xyzcar-0.2.0.apk")
+            }
+            assertNotNull(job)
+            assertTrue("Fallback copy should start", started.await(5, TimeUnit.SECONDS))
+            assertTrue(copier.isCopying)
+
+            // 用户在后台复制期间点击「跳过此版本」
+            copier.invalidate()
+            state = UpdateState.Idle
+            assertFalse(copier.isCopying)
+
+            // 放行阻塞 I/O，等待协程彻底收尾
+            allowFinish.countDown()
+            job!!.join()
+
+            assertEquals(UpdateState.Idle, state)
+            assertFalse(state.hasBadge)
+            assertTrue("Skipped update should not emit stale fallback snackbar: $messages", messages.isEmpty())
+        } finally {
+            allowFinish.countDown()
+            scope.cancel()
+        }
+    }
+
+    @Test fun repeatedInstallTapsDuringFallbackCopyDoNotRunConcurrentCopies() = runBlocking {
+        val rel = Updater.Release("v0.2.0", "notes")
+        val fakeApk = File(dir, "xyzcar-0.2.0.apk")
+        val ready = UpdateState.Ready(rel, fakeApk)
+        var state: UpdateState = ready
+        val messages = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val copyCalls = AtomicInteger(0)
+
+        try {
+            val copier = FallbackInstallCopier(
+                scope = scope,
+                ioDispatcher = Dispatchers.IO,
+                getState = { state },
+                setState = { state = it },
+                onMessage = { messages += it },
+            )
+            val first = copier.startCopy(ready) {
+                copyCalls.incrementAndGet()
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                listOf("下载/xyzcar/xyzcar-0.2.0.apk")
+            }
+            assertNotNull(first)
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+
+            // 重复点击安装不应启动第二个并发复制任务
+            val second = copier.startCopy(ready) {
+                copyCalls.incrementAndGet()
+                listOf("下载/xyzcar/duplicate.apk")
+            }
+            assertNull(second)
+
+            allowFinish.countDown()
+            first!!.join()
+
+            assertEquals(1, copyCalls.get())
+            assertFalse(copier.isCopying)
+            assertEquals(ready.copy(copies = listOf("下载/xyzcar/xyzcar-0.2.0.apk"), directFailed = true), state)
+            assertEquals(1, messages.size)
+            assertTrue(messages.first().contains("已保存到下载目录"))
+        } finally {
+            allowFinish.countDown()
+            scope.cancel()
         }
     }
 }

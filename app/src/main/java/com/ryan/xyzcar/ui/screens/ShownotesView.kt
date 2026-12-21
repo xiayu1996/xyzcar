@@ -282,7 +282,7 @@ private fun ChapterList(
     modifier: Modifier = Modifier,
 ) {
     // 半秒一次的播放进度只更新当前行，跨章节时再更新列表。
-    val activeIdx by remember(chapters) { derivedStateOf { ShownotesParser.currentChapter(chapters, positionMs.value) } }
+    val activeIdx by remember(chapters, positionMs) { derivedStateOf { ShownotesParser.currentChapter(chapters, positionMs.value) } }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = modifier.fillMaxWidth()) {
         chapters.forEachIndexed { i, ch ->
             SpotifyChapterRow(

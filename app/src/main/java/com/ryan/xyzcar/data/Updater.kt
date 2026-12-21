@@ -13,8 +13,16 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 
 /** Gitee 优先（国内稳定），失败再用 GitHub；安装包必须和 CI 同时发布的 .sha256 一致才允许安装 */
 class Updater(
@@ -22,6 +30,40 @@ class Updater(
     private val dir: File,
     private val sources: List<Source> = DEFAULT_SOURCES,
 ) {
+    enum class ErrorKind {
+        NetworkUnreachable,
+        Timeout,
+        ServerError,
+        ChecksumMismatch,
+        StorageFailure,
+    }
+
+    data class SourceError(
+        val source: String,
+        val kind: ErrorKind,
+        val detail: String,
+    )
+
+    class UpdateException(
+        val kind: ErrorKind,
+        val sourceErrors: List<SourceError>,
+        message: String,
+        cause: Throwable? = null,
+    ) : IOException(message, cause) {
+        val diagnostics: String get() = message.orEmpty()
+    }
+
+    data class DownloadProgress(
+        val fraction: Float?,
+        val downloadedBytes: Long,
+        val totalBytes: Long = -1L,
+    )
+
+    private class HttpStatusException(val code: Int) : IOException("HTTP $code")
+    private class ServerResponseException(message: String) : IOException(message)
+    private class ChecksumException(message: String) : IOException(message)
+    private class StorageException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
     data class Source(
         val name: String,
         val latestApi: String,
@@ -40,15 +82,19 @@ class Updater(
     private val metaDir = File(dir, "meta")
 
     private fun <T> trySources(block: (Source) -> T): T {
-        val errors = mutableListOf<String>()
+        val errors = mutableListOf<SourceError>()
+        var lastCause: Throwable? = null
         for (s in sources) {
             try {
                 return block(s)
             } catch (e: Exception) {
-                errors += "${s.name}：${e.message ?: e.javaClass.simpleName}"
+                lastCause = e
+                val detail = e.message ?: e.javaClass.simpleName
+                errors += SourceError(s.name, classifyError(e), detail)
             }
         }
-        throw IOException(errors.joinToString("；"))
+        val diagnostics = errors.joinToString("；") { "${it.source}：${it.detail}" }
+        throw UpdateException(aggregateErrorKind(errors), errors, diagnostics, lastCause)
     }
     /**
      * 拉取发行版列表，汇总从 [currentVersion] 到最新版之间跨越的所有版本中文更新说明；
@@ -65,33 +111,41 @@ class Updater(
             }
             return@trySources top.copy(changelog = sections)
         }
-        val single = parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw IOException("返回内容不对")
+        val single = parseLatest(getCached(s.name + "_latest", s.latestApi)) ?: throw ServerResponseException("返回内容不对")
         val sections = if (isNewer(single.version, currentVersion) && single.notes.isNotBlank()) {
             listOf(VersionNotes(single.tag, single.notes))
         } else emptyList()
         single.copy(changelog = sections)
     }
 
-    fun download(r: Release, onProgress: (Float) -> Unit): File {
-        if (!isValidTag(r.tag)) throw IOException("版本号格式不对")
+    fun download(r: Release, onProgress: (Float) -> Unit): File =
+        downloadWithProgress(r) { p -> p.fraction?.let(onProgress) }
+
+    fun downloadWithProgress(r: Release, onProgress: (DownloadProgress) -> Unit): File {
+        if (!isValidTag(r.tag)) throw UpdateException(ErrorKind.ServerError, emptyList(), "版本号格式不对")
         dir.mkdirs()
         val out = File(dir, r.apkName)
         val part = File(dir, r.apkName + ".part")
-        if (!isConfinedTo(out, dir) || !isConfinedTo(part, dir)) throw IOException("文件路径非法")
+        if (!isConfinedTo(out, dir) || !isConfinedTo(part, dir)) {
+            throw UpdateException(ErrorKind.StorageFailure, emptyList(), "文件路径非法")
+        }
         dir.listFiles()?.filter { it.isFile && it.name != out.name }?.forEach { it.delete() }
         return trySources { s ->
             val baseUrl = s.downloadBase.toHttpUrl()
             val url = baseUrl.newBuilder().addPathSegment(r.tag).addPathSegment(r.apkName).build().toString()
             val shaUrl = baseUrl.newBuilder().addPathSegment(r.tag).addPathSegment("${r.apkName}.sha256").build().toString()
-            val expected = parseSha(get(shaUrl)) ?: throw IOException("校验文件格式不对")
-            if (out.exists() && sha256(out) == expected) return@trySources out.also { onProgress(1f) }
+            val expected = parseSha(get(shaUrl)) ?: throw ChecksumException("校验文件格式不对")
+            if (out.exists() && sha256(out) == expected) {
+                val size = out.length()
+                return@trySources out.also { onProgress(DownloadProgress(1f, size, size)) }
+            }
             val actual = fetchTo(url, part, onProgress)
             if (actual != expected) {
                 part.delete()
-                throw IOException("文件校验不一致")
+                throw ChecksumException("文件校验不一致")
             }
             out.delete()
-            if (!part.renameTo(out)) throw IOException("保存失败")
+            if (!part.renameTo(out)) throw StorageException("保存失败")
             out
         }
     }
@@ -105,8 +159,8 @@ class Updater(
             .apply { if (!etag.isNullOrEmpty()) header("If-None-Match", etag) }.build()
         http.newCall(req).execute().use { resp ->
             if (resp.code == 304 && etag != null) return bodyFile.readText()
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val text = resp.body?.string() ?: throw IOException("空响应")
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code)
+            val text = resp.body?.string() ?: throw ServerResponseException("空响应")
             val newTag = resp.header("ETag")
             runCatching {
                 metaDir.mkdirs()
@@ -119,38 +173,89 @@ class Updater(
 
     private fun get(url: String): String =
         http.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            resp.body?.string() ?: throw IOException("空响应")
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code)
+            resp.body?.string() ?: throw ServerResponseException("空响应")
         }
 
-    private fun fetchTo(url: String, file: File, onProgress: (Float) -> Unit): String =
+    private fun fetchTo(url: String, file: File, onProgress: (DownloadProgress) -> Unit): String =
         http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val body = resp.body ?: throw IOException("空响应")
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code)
+            val body = resp.body ?: throw ServerResponseException("空响应")
             val total = body.contentLength()
             val md = MessageDigest.getInstance("SHA-256")
             var read = 0L
             var lastPct = -1
+            var lastReportedBytes = 0L
+            if (total <= 0) {
+                onProgress(DownloadProgress(null, 0L, total))
+            }
             body.byteStream().use { input ->
-                file.outputStream().use { output ->
+                val output = try {
+                    file.outputStream()
+                } catch (e: IOException) {
+                    throw StorageException(e.message ?: "无法写入文件", e)
+                }
+                output.use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
-                        output.write(buf, 0, n)
+                        try {
+                            out.write(buf, 0, n)
+                        } catch (e: IOException) {
+                            throw StorageException(e.message ?: "写入失败", e)
+                        }
                         md.update(buf, 0, n)
                         read += n
                         if (total > 0) {
-                            val pct = (read * 100 / total).toInt()
-                            if (pct != lastPct) { lastPct = pct; onProgress(pct / 100f) }
+                            val pct = ((read * 100) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(DownloadProgress(pct / 100f, read, total))
+                            }
+                        } else if (read - lastReportedBytes >= 64 * 1024L) {
+                            lastReportedBytes = read
+                            onProgress(DownloadProgress(null, read, total))
                         }
                     }
                 }
+            }
+            if (total <= 0 && read > lastReportedBytes) {
+                onProgress(DownloadProgress(null, read, total))
             }
             md.digest().toHex()
         }
 
     companion object {
+        fun classifyError(e: Throwable): ErrorKind = when (e) {
+            is UpdateException -> e.kind
+            is StorageException, is FileNotFoundException -> ErrorKind.StorageFailure
+            is ChecksumException -> ErrorKind.ChecksumMismatch
+            is HttpStatusException, is ServerResponseException -> ErrorKind.ServerError
+            is SocketTimeoutException, is InterruptedIOException -> ErrorKind.Timeout
+            is UnknownHostException, is ConnectException, is NoRouteToHostException, is SocketException, is SSLException -> ErrorKind.NetworkUnreachable
+            is IOException -> {
+                val msg = e.message.orEmpty()
+                when {
+                    msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true) -> ErrorKind.StorageFailure
+                    msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true) -> ErrorKind.Timeout
+                    else -> ErrorKind.NetworkUnreachable
+                }
+            }
+            else -> ErrorKind.ServerError
+        }
+
+        internal fun aggregateErrorKind(errors: List<SourceError>): ErrorKind {
+            if (errors.isEmpty()) return ErrorKind.ServerError
+            val kinds = errors.map { it.kind }
+            return when {
+                ErrorKind.StorageFailure in kinds -> ErrorKind.StorageFailure
+                ErrorKind.ChecksumMismatch in kinds -> ErrorKind.ChecksumMismatch
+                ErrorKind.ServerError in kinds -> ErrorKind.ServerError
+                ErrorKind.Timeout in kinds -> ErrorKind.Timeout
+                else -> ErrorKind.NetworkUnreachable
+            }
+        }
         val DEFAULT_SOURCES = listOf(
             Source(
                 "Gitee",

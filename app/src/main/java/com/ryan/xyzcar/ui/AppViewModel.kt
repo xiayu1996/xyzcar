@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.App
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
+import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.api.AuthExpiredException
 import com.ryan.xyzcar.player.PlayerConnection
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +52,29 @@ fun errorText(e: Throwable): String = when (e) {
     else -> "出错了：${e.message ?: e.javaClass.simpleName}"
 }
 
+internal fun updateErrorText(e: Throwable, isDownload: Boolean): String =
+    when ((e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)) {
+        Updater.ErrorKind.NetworkUnreachable -> "网络不可用，请检查车机网络"
+        Updater.ErrorKind.Timeout -> if (isDownload) "下载超时，请稍后重试" else "连接超时，请稍后重试"
+        Updater.ErrorKind.ServerError -> "更新服务暂时不可用，请稍后重试"
+        Updater.ErrorKind.ChecksumMismatch -> "安装包校验失败，请重新下载"
+        Updater.ErrorKind.StorageFailure -> "无法保存安装包，请检查存储空间后重试"
+    }
+
+internal fun fileManagerFallbackMessage(copies: List<String>): String =
+    if (copies.isNotEmpty()) "无法打开文件管理，请手动前往「${copies.first()}」安装或使用 U 盘安装"
+    else "无法打开文件管理，请通过 U 盘安装"
+
+internal fun UpdateState.skippableRelease(): Updater.Release? = when (this) {
+    is UpdateState.Available -> release
+    is UpdateState.Ready -> release
+    is UpdateState.Failed -> release
+    else -> null
+}
+
+internal val UpdateState.hasBadge: Boolean
+    get() = this is UpdateState.Available || this is UpdateState.Ready
+
 internal fun transcriptErrorUi(e: Throwable): com.ryan.xyzcar.ui.components.TranscriptUi.None = when (e) {
     is com.ryan.xyzcar.data.api.ApiException ->
         com.ryan.xyzcar.ui.components.TranscriptUi.None("这一集暂时没有文字稿", retryable = false)
@@ -72,20 +96,32 @@ class LoadHolder<T : Any>(
     var error by mutableStateOf<String?>(null)
     val listState = LazyListState()
     private var job: Job? = null
+    private var loadSeq = 0L
+
+    fun cancel() {
+        loadSeq++
+        job?.cancel()
+        job = null
+        loading = false
+    }
 
     fun load(force: Boolean = false) {
         if (loading && !force) return
+        val seq = ++loadSeq
         job?.cancel()
+        loading = true; error = null
         job = scope.launch {
-            loading = true; error = null
             try {
-                data = loader(force)
+                val res = loader(force)
+                if (seq != loadSeq) return@launch
+                data = res
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 error = errorText(e)
             } finally {
-                loading = false
+                if (seq == loadSeq) loading = false
             }
         }
     }
@@ -96,9 +132,13 @@ class LoadHolder<T : Any>(
     fun refreshSilent() {
         if (loading) return
         if (data == null) { load(force = true); return }
+        val seq = ++loadSeq
         job?.cancel()
         job = scope.launch {
-            runCatching { loader(true) }.onSuccess { data = it; error = null }
+            val res = runCatching { loader(true) }
+            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (seq != loadSeq) return@launch
+            res.onSuccess { data = it; error = null }
         }
     }
 }
@@ -117,6 +157,22 @@ class PagedHolder<T>(
     val listState = LazyListState()
     val gridState = LazyGridState()
     private var key: JsonElement? = null
+    private var job: Job? = null
+    private var loadSeq = 0L
+
+    fun cancel() {
+        loadSeq++
+        job?.cancel()
+        job = null
+        loading = false
+    }
+
+    fun updateItem(id: String, transform: (T) -> T): Boolean {
+        val idx = items.indexOfFirst { dedupeKey(it) == id }
+        if (idx < 0) return false
+        items[idx] = transform(items[idx])
+        return true
+    }
 
     fun refresh() {
         key = null; end = false
@@ -142,12 +198,21 @@ class PagedHolder<T>(
 
     fun ensureLoaded() { if (!loadedOnce && !loading) refresh() }
 
-    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容 */
-    fun refreshSilent() {
-        if (loading) return
-        if (!loadedOnce) { refresh(); return }
-        scope.launch {
-            runCatching { loader(null) }.onSuccess { page ->
+    /** 静默刷新第一页并就地合并最新条目与进度：不闪骨架屏、不清空已翻页内容与滚动位 */
+    fun refreshSilent(cancelInFlight: Boolean = false) {
+        if (!cancelInFlight && loading) return
+        if (!loadedOnce) {
+            if (!cancelInFlight || loading) refresh()
+            return
+        }
+        val seq = ++loadSeq
+        job?.cancel()
+        loading = false
+        job = scope.launch {
+            val res = runCatching { loader(null) }
+            res.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (seq != loadSeq) return@launch
+            res.onSuccess { page ->
                 if (page.items.isEmpty()) return@onSuccess
                 val seen = HashSet<String>()
                 val fresh = page.items.filter { seen.add(dedupeKey(it)) }
@@ -165,10 +230,13 @@ class PagedHolder<T>(
     }
 
     private fun fetch(reset: Boolean, pageLoader: suspend (key: JsonElement?) -> Page<T> = loader) {
-        scope.launch {
-            loading = true; error = null
+        val seq = ++loadSeq
+        job?.cancel()
+        loading = true; error = null
+        job = scope.launch {
             try {
                 val page = pageLoader(if (reset) null else key)
+                if (seq != loadSeq) return@launch
                 if (reset) items.clear()
                 val seen = items.mapTo(HashSet(), dedupeKey)
                 items.addAll(page.items.filter { seen.add(dedupeKey(it)) })
@@ -177,10 +245,11 @@ class PagedHolder<T>(
                 loadedOnce = true
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (seq != loadSeq) return@launch
                 if (e is AuthExpiredException) onAuthExpired()
                 error = errorText(e)
             } finally {
-                loading = false
+                if (seq == loadSeq) loading = false
             }
         }
     }
@@ -225,13 +294,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     fun consumePendingAutoInstall() { pendingAutoInstall = null }
     private var updateJob: Job? = null
+    private val fallbackCopier = FallbackInstallCopier(
+        scope = viewModelScope,
+        getState = { update },
+        setState = { update = it },
+        onMessage = { player.messages.value = it },
+    )
 
     /** silent = 启动或回到前台时的自动检查；关闭自动升级时不主动打扰 */
     fun checkUpdate(silent: Boolean) {
         if (updateJob?.isActive == true) return
         val now = System.currentTimeMillis()
         if (silent && (!autoUpdate || repo.demo || now - app.local.lastUpdateCheck < 24 * 3600_000L || now - app.local.lastUpdateFailure < 3600_000L)) return
-        if (!silent) update = UpdateState.Checking
+        if (!silent) {
+            fallbackCopier.invalidate()
+            update = UpdateState.Checking
+        }
         updateJob = viewModelScope.launch {
             val r = runCatching { withContext(Dispatchers.IO) { app.updater.check(BuildConfig.VERSION_NAME) } }
             r.onSuccess { rel ->
@@ -250,15 +328,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     !silent -> update = UpdateState.Latest
                 }
             }.onFailure { e ->
+                val kind = (e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)
+                val detail = (e as? Updater.UpdateException)?.diagnostics ?: (e.message ?: e.javaClass.simpleName)
+                DebugLog.kv("update", "check_failed", "silent" to silent, "kind" to kind.name, "error" to detail)
                 if (silent) app.local.lastUpdateFailure = System.currentTimeMillis()
-                else update = UpdateState.Failed("检查失败：${e.message}", null)
+                else update = UpdateState.Failed(updateErrorText(e, isDownload = false), null)
             }
         }
     }
 
     fun skipUpdate() {
-        val rel = (update as? UpdateState.Available)?.release ?: return
+        val rel = update.skippableRelease() ?: return
+        fallbackCopier.invalidate()
         app.local.skippedUpdate = rel.tag
+        pendingAutoInstall = null
         update = UpdateState.Idle
         player.messages.value = "已跳过 ${rel.tag}，有更新的版本时再提示"
     }
@@ -271,13 +354,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         if (updateJob?.isActive == true) return
+        fallbackCopier.invalidate()
         updateJob = viewModelScope.launch { startDownload(rel, autoLaunch = autoLaunch, notifyReady = false) }
     }
 
     private suspend fun startDownload(rel: Updater.Release, autoLaunch: Boolean, notifyReady: Boolean) {
-        update = UpdateState.Downloading(rel, 0f)
+        update = UpdateState.Downloading(rel, progress = null, downloadedBytes = 0L)
         runCatching {
-            withContext(Dispatchers.IO) { app.updater.download(rel) { p -> update = UpdateState.Downloading(rel, p) } }
+            withContext(Dispatchers.IO) {
+                app.updater.downloadWithProgress(rel) { p ->
+                    update = UpdateState.Downloading(rel, p.fraction, p.downloadedBytes)
+                }
+            }
         }.onSuccess { apk ->
             DebugLog.kv("update", "ready", "tag" to rel.tag, "auto_launch" to autoLaunch, "can_install" to Updater.canInstall(app))
             update = UpdateState.Ready(rel, apk)
@@ -287,29 +375,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 app.local.notifiedUpdate = rel.tag
                 player.messages.value = "新版本 ${rel.tag} 已下载就绪，前往「我的」一键更新"
             }
-        }.onFailure {
+        }.onFailure { e ->
+            val kind = (e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)
+            val detail = (e as? Updater.UpdateException)?.diagnostics ?: (e.message ?: e.javaClass.simpleName)
+            DebugLog.kv("update", "download_failed", "tag" to rel.tag, "silent" to notifyReady, "kind" to kind.name, "error" to detail)
             if (notifyReady) {
                 app.local.lastUpdateFailure = System.currentTimeMillis()
                 update = UpdateState.Available(rel)
             } else {
-                update = UpdateState.Failed("下载失败：${it.message}", rel)
+                update = UpdateState.Failed(updateErrorText(e, isDownload = true), rel)
             }
         }
     }
 
     /** 优先直接调起系统覆盖更新弹窗（海豹 08 等车机可直接完成更新）；仅在系统拒绝调起时才降级保存到下载目录 */
     fun launchDirectInstall(ctx: android.content.Context, file: java.io.File) {
+        if (fallbackCopier.isCopying) return
         val r = runCatching { ctx.startActivity(Updater.installIntent(ctx, file)) }
         DebugLog.kv("update", "install_click", "via" to "installer_direct", "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
         if (r.isFailure) {
             val cur = update as? UpdateState.Ready ?: return
-            viewModelScope.launch {
-                val copies = withContext(Dispatchers.IO) {
-                    PublicFiles.prune(app, "xyzcar-%.apk")
-                    PublicFiles.save(app, file.name, "application/vnd.android.package-archive") { out -> file.inputStream().use { it.copyTo(out) } }
-                }
-                update = cur.copy(copies = copies, directFailed = true)
-                player.messages.value = if (copies.isNotEmpty()) "当前车机限制直接安装，已保存到下载目录，可用文件管理安装" else "无法调起系统安装器，请通过 U 盘安装"
+            fallbackCopier.startCopy(cur) {
+                PublicFiles.prune(app, "xyzcar-%.apk")
+                PublicFiles.save(app, file.name, "application/vnd.android.package-archive") { out -> file.inputStream().use { it.copyTo(out) } }
             }
         }
     }
@@ -318,6 +406,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val fm = Updater.fileManagerIntent(ctx)
         val r = runCatching { ctx.startActivity(fm ?: Updater.installIntent(ctx, file)) }
         DebugLog.kv("update", "install_click", "via" to (fm?.component?.packageName ?: fm?.`package` ?: "installer"), "ok" to r.isSuccess, "error" to r.exceptionOrNull()?.javaClass?.simpleName)
+        if (r.isFailure) {
+            val copies = (update as? UpdateState.Ready)?.copies.orEmpty()
+            player.messages.value = fileManagerFallbackMessage(copies)
+        }
     }
 
     /** 全屏播放页不进路由栈，返回键先关它 */
@@ -384,11 +476,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     @Suppress("UNCHECKED_CAST")
     fun <H : Any> holder(key: String, create: () -> H): H = holders.getOrPut(key, create) as H
 
-    fun dropHolder(key: String) { holders.remove(key) }
+    fun dropHolder(key: String) { dropHolderFrom(holders, key) }
+
+    fun invalidateSubscriptions() {
+        invalidateSubscriptionHolders(holders)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun refreshStarredShow(pid: String, starred: Boolean) {
+        refreshStarredShowHolder(holders[SUBS_SHOWS_HOLDER_KEY] as? PagedHolder<Podcast>, pid, starred)
+    }
 
     /** holder key 约定为 route.key 或 route.key + ":xxx" */
     private fun dropRouteHolders(routeKey: String) {
-        holders.keys.filter { it == routeKey || it.startsWith("$routeKey:") }.forEach { holders.remove(it) }
+        holders.keys.filter { it == routeKey || it.startsWith("$routeKey:") }.forEach { dropHolder(it) }
     }
 
     fun <T : Any> loadHolder(key: String, loader: suspend (Boolean) -> T): LoadHolder<T> =
@@ -460,6 +561,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun enterAccount() {
+        holders.values.forEach(::cancelHolder)
         holders.clear()
         playerExpanded = false
         stack.clear(); stack.add(Route.Home(Tab.Subscriptions))
@@ -556,6 +658,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         player.release()
     }
+
+    companion object {
+        const val SUBS_INBOX_HOLDER_KEY = "tab:Subscriptions:inbox"
+        const val SUBS_SHOWS_HOLDER_KEY = "tab:Subscriptions:shows"
+
+        internal fun cancelHolder(holder: Any?) {
+            when (holder) {
+                is PagedHolder<*> -> holder.cancel()
+                is LoadHolder<*> -> holder.cancel()
+            }
+        }
+
+        internal fun dropHolderFrom(holders: MutableMap<String, Any>, key: String) {
+            cancelHolder(holders.remove(key))
+        }
+
+        internal fun invalidateSubscriptionHolders(holders: MutableMap<String, Any>) {
+            dropHolderFrom(holders, SUBS_SHOWS_HOLDER_KEY)
+            dropHolderFrom(holders, SUBS_INBOX_HOLDER_KEY)
+        }
+
+        internal fun refreshStarredShowHolder(shows: PagedHolder<Podcast>?, pid: String, starred: Boolean) {
+            shows ?: return
+            shows.updateItem(pid) { it.copy(starred = starred) }
+            shows.refreshSilent(cancelInFlight = true)
+        }
+    }
 }
 
 sealed interface UpdateState {
@@ -563,8 +692,64 @@ sealed interface UpdateState {
     data object Checking : UpdateState
     data object Latest : UpdateState
     data class Available(val release: Updater.Release) : UpdateState
-    data class Downloading(val release: Updater.Release, val progress: Float) : UpdateState
+    data class Downloading(val release: Updater.Release, val progress: Float? = null, val downloadedBytes: Long = 0L) : UpdateState
     /** [directFailed]：仅在系统安装器确实拒绝拉起时才降级保存到 [copies] 供文件管理安装 */
     data class Ready(val release: Updater.Release, val file: java.io.File, val copies: List<String> = emptyList(), val directFailed: Boolean = false) : UpdateState
     data class Failed(val message: String, val release: Updater.Release?) : UpdateState
+}
+
+/**
+ * 协调直接安装被拒后的异步降级复制与跳过/状态切换竞争：
+ * - 同一时间最多执行一个复制任务，避免重复点击安装触发并发 prune/save
+ * - 递增代次并取消在途任务，写回前再次校验代次与当前状态，防止跳过版本后被回写复活
+ */
+internal class FallbackInstallCopier(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
+    private val getState: () -> UpdateState,
+    private val setState: (UpdateState) -> Unit,
+    private val onMessage: (String) -> Unit,
+) {
+    private var job: Job? = null
+    private var generation: Long = 0L
+
+    val isCopying: Boolean get() = job?.isActive == true
+
+    fun invalidate() {
+        generation++
+        job?.cancel()
+        job = null
+    }
+
+    fun startCopy(
+        expected: UpdateState.Ready,
+        copyAction: suspend () -> List<String>,
+    ): Job? {
+        if (job?.isActive == true) return null
+        val opGen = ++generation
+        val launched = scope.launch {
+            val copies = try {
+                withContext(ioDispatcher) { copyAction() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DebugLog.kv("update", "fallback_copy_failed", "error" to e.javaClass.simpleName)
+                emptyList()
+            }
+            if (generation == opGen && getState() == expected) {
+                setState(expected.copy(copies = copies, directFailed = true))
+                onMessage(
+                    if (copies.isNotEmpty()) "当前车机限制直接安装，已保存到下载目录，可用文件管理安装"
+                    else "无法调起系统安装器，请通过 U 盘安装",
+                )
+            }
+        }
+        if (launched.isActive) {
+            job = launched
+            launched.invokeOnCompletion {
+                if (job === launched) job = null
+            }
+        }
+        return launched
+    }
 }
