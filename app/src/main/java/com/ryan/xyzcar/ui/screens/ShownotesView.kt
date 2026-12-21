@@ -78,6 +78,7 @@ import com.ryan.xyzcar.ui.components.LocalCoverOverride
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 internal fun ShownotesView(
@@ -232,11 +233,26 @@ internal val XYZ_LINK = Regex(
     """^(?i:(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*xiaoyuzhoufm\.com)/(podcast|episode)/([0-9a-zA-Z]+)(?=[/?#]|$)""",
 )
 
-private val SAFE_EXTERNAL_URL = Regex("""^(?i:https?)://[^/\s?#]+""")
+internal fun normalizeSafeExternalUrl(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    val parsed = trimmed.toHttpUrlOrNull() ?: return null
+    if ((parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.isEmpty()) return null
+    return parsed.toString()
+}
 
-internal fun isSafeExternalUrl(url: String?): Boolean {
-    val trimmed = url?.trim() ?: return false
-    return SAFE_EXTERNAL_URL.containsMatchIn(trimmed)
+internal fun launchExternalActivitySafely(launch: () -> Unit): Boolean = try {
+    launch()
+    true
+} catch (_: ActivityNotFoundException) {
+    // 车机多半没有浏览器，静默忽略避免崩溃
+    false
+} catch (_: SecurityException) {
+    // 车机系统限制外部 Activity 启动时静默忽略避免崩溃
+    false
 }
 
 private fun buildSpannedBlock(
@@ -266,18 +282,17 @@ private fun buildSpannedBlock(
                     ds.isFakeBoldText = true
                 }
             }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        } else if (isSafeExternalUrl(rawUrl)) {
-            spanned.setSpan(object : ClickableSpan() {
-                override fun onClick(widget: View) {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl))
-                        .addCategory(Intent.CATEGORY_BROWSABLE)
-                    try {
-                        widget.context.startActivity(intent)
-                    } catch (_: ActivityNotFoundException) {
-                        // 车机多半没有浏览器，静默忽略避免崩溃
+        } else {
+            val safeUrl = normalizeSafeExternalUrl(rawUrl)
+            if (safeUrl != null) {
+                spanned.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                        launchExternalActivitySafely { widget.context.startActivity(intent) }
                     }
-                }
-            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
         }
     }
     ShownotesParser.timestamps(spanned.toString()).forEach { st ->

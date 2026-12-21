@@ -1,5 +1,6 @@
 package com.ryan.xyzcar
 
+import android.content.ActivityNotFoundException
 import com.ryan.xyzcar.data.AuthTokens
 import com.ryan.xyzcar.data.api.ApiException
 import com.ryan.xyzcar.data.api.ResponseFormatException
@@ -8,7 +9,8 @@ import com.ryan.xyzcar.data.api.XyzParser
 import com.ryan.xyzcar.player.PlayerConnection
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.ShownotesParser
-import com.ryan.xyzcar.ui.screens.isSafeExternalUrl
+import com.ryan.xyzcar.ui.screens.launchExternalActivitySafely
+import com.ryan.xyzcar.ui.screens.normalizeSafeExternalUrl
 import com.ryan.xyzcar.ui.components.TranscriptUi
 import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.transcriptErrorUi
@@ -28,6 +30,7 @@ import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -390,16 +393,17 @@ class ParsingTest {
     @Test
     fun shownotesExternalUrlAllowlistOnlyPermitsHttpAndHttps() {
         val allowed = listOf(
-            "http://example.com",
-            "https://example.com",
-            "https://example.com/path/to/page?a=1&b=2#section",
-            "HTTP://EXAMPLE.COM/UPPER",
-            "HtTpS://Example.Com:8443/mixed",
-            "  https://example.com/trimmed  ",
-            "\thttp://example.com/中文?q=播客\n",
+            "http://example.com" to "http://example.com/",
+            "https://example.com" to "https://example.com/",
+            "https://example.com/path/to/page?a=1&b=2#section" to "https://example.com/path/to/page?a=1&b=2#section",
+            "HTTP://EXAMPLE.COM/UPPER" to "http://example.com/UPPER",
+            "HtTpS://Example.Com:8443/mixed" to "https://example.com:8443/mixed",
+            "  https://example.com/trimmed  " to "https://example.com/trimmed",
+            "\thttp://example.com/中文?q=播客\n" to "http://example.com/%E4%B8%AD%E6%96%87?q=%E6%92%AD%E5%AE%A2",
+            "http://[::1]:8080/ipv6" to "http://[::1]:8080/ipv6",
         )
-        for (url in allowed) {
-            assertTrue("expected safe external URL: $url", isSafeExternalUrl(url))
+        for ((input, expected) in allowed) {
+            assertEquals("expected normalized safe external URL: $input", expected, normalizeSafeExternalUrl(input))
         }
 
         val rejected = listOf(
@@ -426,9 +430,41 @@ class ParsingTest {
             "https:///",
             "https://?query=only",
             "https://#fragment",
+            // empty host
+            "https://:443/path",
+            "http://user@/x",
+            "http://user:pass@/x",
+            // embedded whitespace & control characters
+            "https://foo bar/",
+            "https://example.com/has space",
+            "http://host\nmore",
+            "https://example.com/line\rbreak",
+            "https://example.com/tab\tchar",
+            "https://example.com/nul\u0000byte",
+            // invalid IPv6 & invalid ports
+            "https://[bad",
+            "https://[::1",
+            "https://[2001:db8:::1]/",
+            "https://x:65536",
+            "https://x:0",
+            "https://x:abc",
         )
         for (url in rejected) {
-            assertFalse("expected rejected URL: $url", isSafeExternalUrl(url))
+            assertNull("expected rejected URL: $url", normalizeSafeExternalUrl(url))
+        }
+    }
+
+    @Test
+    fun launchExternalActivitySafelyCatchesNotFoundAndSecurityExceptions() {
+        assertTrue(launchExternalActivitySafely { /* ok */ })
+        assertFalse(launchExternalActivitySafely { throw ActivityNotFoundException("no browser") })
+        assertFalse(launchExternalActivitySafely { throw SecurityException("blocked by head unit") })
+
+        try {
+            launchExternalActivitySafely { throw IllegalStateException("unexpected") }
+            fail("expected unexpected exception to propagate")
+        } catch (_: IllegalStateException) {
+            // expected
         }
     }
 
