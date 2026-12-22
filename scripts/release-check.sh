@@ -79,7 +79,7 @@ info "运行全量纯单元测试 + Android Lint + Release 编译..."
 # 6. 本地具备快照数据时，校验截图未过期（含最新版本号）
 if [ "${RELEASE_SKIP_PAPARAZZI:-0}" != "1" ] && [ -f app/src/debug/assets/demo_snapshot.json ]; then
   info "校验本地 Paparazzi 截图与当前 UI / 版本号一致..."
-  ./gradlew --no-daemon verifyPaparazziDebug
+  ./gradlew --no-daemon verifyPaparazziDebug --tests "com.ryan.xyzcar.UiSnapshots"
 fi
 
 info "全部发版前检查通过！"
