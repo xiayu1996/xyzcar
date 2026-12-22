@@ -459,7 +459,6 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
                             playing = playingEid == ep.eid,
                             currentEid = currentEid,
                             queued = ep.eid in queuedEids,
-                            onPlayNext = { actions.playNext(ep) },
                         )
                     }
                 }
@@ -492,7 +491,6 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                 playing = playingEid == ep.eid,
                 currentEid = currentEid,
                 queued = ep.eid in queuedEids,
-                onPlayNext = { actions.playNext(ep) },
                 modifier = Modifier.animateItem(),
             )
         }

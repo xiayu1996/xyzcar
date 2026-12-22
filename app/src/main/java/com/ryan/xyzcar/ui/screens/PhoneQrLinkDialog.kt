@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,7 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,7 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.theme.Dims
+import com.ryan.xyzcar.ui.theme.Xyz
 
 internal data class PhoneQrLayoutMetrics(
     val sideBySide: Boolean,
@@ -135,7 +137,7 @@ internal fun PhoneQrLinkDialog(
     url: String?,
     onClose: () -> Unit,
     title: String = "手机扫码打开链接",
-    subtitle: String = "车机端不直接打开外部网页，请使用手机扫描二维码查看。",
+    subtitle: String = "用手机扫码打开",
 ) {
     var renderedUrl by remember { mutableStateOf(url) }
     if (url != null) renderedUrl = url
@@ -166,47 +168,54 @@ internal fun PhoneQrLinkDialog(
             enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
             exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
         ) {
+            val x = Xyz
             BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val layout = computePhoneQrLayout(maxWidth, maxHeight)
                 val infoText: @Composable () -> Unit = {
-                    Text(title, style = MaterialTheme.typography.headlineSmall, color = Color(0xFF161517))
-                    Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color(0xFF5C5B61))
+                    Text(title, style = MaterialTheme.typography.headlineSmall, color = x.text)
+                    Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = x.sub)
                     Text(
                         activeUrl,
                         style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = Color(0xFF161517),
+                        color = x.text,
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 val closeButton: @Composable () -> Unit = {
-                    OutlinedButton(
-                        onClick = onClose,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = Dims.touch),
-                    ) {
-                        Text("关闭", style = MaterialTheme.typography.titleMedium)
-                    }
+                    BigButton("关闭", secondary = true, modifier = Modifier.fillMaxWidth(), onClick = onClose)
                 }
                 val qrCanvas: @Composable () -> Unit = {
                     if (matrix != null) {
-                        QrMatrixCanvas(matrix, Modifier.size(layout.qrSize))
+                        // 仅二维码本身固定白底黑码，确保夜间深色主题下清晰可扫且不刺眼
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(layout.qrSize)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                        ) {
+                            QrMatrixCanvas(matrix, Modifier.size(layout.qrSize - 20.dp))
+                        }
                     } else {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .size(layout.qrSize)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(Color(0xFFF2F3F5))
+                                .background(x.fill)
                                 .padding(16.dp),
                         ) {
                             Text(
                                 "链接过长，暂无法生成二维码",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = Color(0xFF5C5B61),
+                                color = x.sub,
                             )
                         }
                     }
                 }
+                val cardShape = RoundedCornerShape(24.dp)
                 if (layout.sideBySide) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -214,8 +223,9 @@ internal fun PhoneQrLinkDialog(
                         modifier = Modifier
                             .padding(layout.outerPadding)
                             .heightIn(max = layout.cardMaxHeight)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(Color.White)
+                            .clip(cardShape)
+                            .background(x.card)
+                            .border(1.dp, x.border, cardShape)
                             .padding(layout.cardPadding),
                     ) {
                         Column(
@@ -243,8 +253,9 @@ internal fun PhoneQrLinkDialog(
                             .widthIn(max = 520.dp)
                             .fillMaxWidth()
                             .heightIn(max = layout.cardMaxHeight)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(Color.White)
+                            .clip(cardShape)
+                            .background(x.card)
+                            .border(1.dp, x.border, cardShape)
                             .padding(layout.cardPadding),
                     ) {
                         Column(

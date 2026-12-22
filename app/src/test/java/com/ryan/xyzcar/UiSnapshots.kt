@@ -474,12 +474,49 @@ class UiSnapshots {
     }
 
     @Test fun autoNextBanner() {
-        paparazzi.unsafeUpdateConfig(config(night = false))
+        paparazzi.unsafeUpdateConfig(
+            DeviceConfig.PIXEL_C.copy(
+                screenWidth = 1200, screenHeight = 1480, xdpi = 240, ydpi = 240,
+                density = ResDensity.HIGH, softButtons = false,
+                orientation = ScreenOrientation.PORTRAIT, nightMode = NightMode.NOTNIGHT,
+            ),
+        )
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
-            Column(Modifier.fillMaxSize().padding(32.dp)) {
-                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("即将连播 · 同节目下一集", "vol.276 一个很长很长的单集标题，用来看截断效果是否正常", "取消", false)) {}
-                com.ryan.xyzcar.ui.components.AutoNextBar(com.ryan.xyzcar.ui.components.AutoNextNotice("已连播 · 未听完单集", "vol.275 桃酥辣条干脆面", "换一集", true)) {}
-                Spacer(Modifier.height(16.dp))
+            Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                com.ryan.xyzcar.ui.components.AutoNextBar(
+                    com.ryan.xyzcar.ui.components.AutoNextNotice(
+                        label = "即将连播 · 同节目下一集",
+                        title = "vol.276 一个很长很长的单集标题，用来看截断效果是否正常",
+                        action = "取消",
+                        swap = false,
+                        coverUrl = eps[0].coverUrl,
+                        podcastTitle = eps[0].podcastTitle,
+                        color = eps[0].color,
+                    ),
+                ) {}
+                com.ryan.xyzcar.ui.components.AutoNextBar(
+                    com.ryan.xyzcar.ui.components.AutoNextNotice(
+                        label = "已连播 · 未听完单集",
+                        title = "vol.275 桃酥辣条干脆面",
+                        action = "换一集",
+                        swap = true,
+                        coverUrl = eps[1].coverUrl,
+                        podcastTitle = eps[1].podcastTitle,
+                        color = eps[1].color,
+                    ),
+                ) {}
+                com.ryan.xyzcar.ui.components.AppToast("已加入播放列表：E88. 中餐出海：餐饮是最难全球化的消费品？")
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    com.ryan.xyzcar.ui.components.AppToast("已标记为已听完")
+                    com.ryan.xyzcar.ui.components.AppToast("付费单集暂不支持播放")
+                }
+                com.ryan.xyzcar.ui.components.FloatingActionNotice(
+                    message = "已清空播放列表（5 集）",
+                    actionLabel = "撤销",
+                    onAction = {},
+                    onDismiss = {},
+                    isUndo = true,
+                )
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -488,9 +525,26 @@ class UiSnapshots {
                         .padding(24.dp),
                 ) {
                     CompositionLocalProvider(com.ryan.xyzcar.ui.theme.LocalOnDarkBackdrop provides true) {
-                        com.ryan.xyzcar.ui.components.AutoNextBar(
-                            com.ryan.xyzcar.ui.components.AutoNextNotice("即将连播 · 全屏常暗底叠加", "vol.276 深色氛围底自动切换不透明暗色卡片", "取消", false),
-                        ) {}
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            com.ryan.xyzcar.ui.components.AutoNextBar(
+                                com.ryan.xyzcar.ui.components.AutoNextNotice(
+                                    label = "即将连播 · 全屏常暗底叠加",
+                                    title = "vol.276 深色氛围底自动切换不透明暗色卡片",
+                                    action = "取消",
+                                    swap = false,
+                                    coverUrl = eps[2].coverUrl,
+                                    podcastTitle = eps[2].podcastTitle,
+                                    color = eps[2].color,
+                                ),
+                            ) {}
+                            com.ryan.xyzcar.ui.components.AppToast("已设为下一集播放：24.法国动乱分析+美国中期选举前瞻")
+                            com.ryan.xyzcar.ui.components.FloatingActionNotice(
+                                message = "手机端进度更靠前（42:10）",
+                                actionLabel = "同步进度",
+                                onAction = {},
+                                onDismiss = {},
+                            )
+                        }
                     }
                 }
             }
@@ -521,6 +575,18 @@ class UiSnapshots {
     @Test fun playerFull() {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(speed = 1f), noop, queue = eps.take(4), pane = PlayerPane.Cover) } }
+    }
+
+    /** 海豹 08「大」档全屏播放页（1.10× → 1163×545dp）：验证两行标题 + 章节下底部四键绝不被压扁 */
+    @Test fun playerFullLarge() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot {
+            CarDisplayScale(CHROME_SCALES[3], displayWidthPx = 1920, displayHeightPx = 1080) {
+                XyzCarTheme(ThemeMode.Light) {
+                    FullPlayer(playing, noop, queue = eps.take(4), pane = PlayerPane.Cover)
+                }
+            }
+        }
     }
 
     /** 海豹 08「特大」档全屏播放页（1.22× → 1049×492dp）：验证矮横屏缩放无裁切 */

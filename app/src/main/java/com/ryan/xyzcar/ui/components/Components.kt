@@ -293,8 +293,12 @@ fun CarToggleCard(
     val x = Xyz
     val shape = RoundedCornerShape(18.dp)
     val border by animateColorAsState(if (checked) x.accent else x.border, tween(250), label = "toggleBorder")
-    val bg by animateColorAsState(if (checked) x.accentFill.copy(alpha = 0.55f) else x.card, tween(250), label = "toggleBg")
-    val stroke by animateDpAsState(if (checked) 2.5.dp else 1.dp, tween(250), label = "toggleStroke")
+    val bg by animateColorAsState(
+        if (checked) { if (x.dark) x.accentFill else x.accentFill.copy(alpha = 0.55f) } else x.card,
+        tween(250),
+        label = "toggleBg",
+    )
+    val stroke by animateDpAsState(if (checked) 2.dp else 1.dp, tween(250), label = "toggleStroke")
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -410,7 +414,7 @@ fun SectionTitle(text: String, action: String? = null, onAction: (() -> Unit)? =
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 6.dp),
     ) {
-        Text(text, style = MaterialTheme.typography.titleLarge, color = Xyz.accent, modifier = Modifier.weight(1f))
+        Text(text, style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.weight(1f))
         if (action != null && onAction != null) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -441,7 +445,7 @@ fun SectionTabHeader(
         ) {
             tabs.forEachIndexed { i, label ->
                 val on = i == selected
-                val color by animateColorAsState(if (on) x.accent else x.tabInactive, tween(250), label = "sectionTabColor")
+                val color by animateColorAsState(if (on) x.text else x.tabInactive, tween(250), label = "sectionTabColor")
                 val scale by animateFloatAsState(if (on) 1f else 0.86f, tween(250), label = "sectionTabScale")
                 Box(
                     contentAlignment = Alignment.CenterStart,
@@ -449,7 +453,7 @@ fun SectionTabHeader(
                         .heightIn(min = Dims.touch)
                         .clip(RoundedCornerShape(14.dp))
                         .pressable(!on, pressedScale = 0.94f) { onSelect(i) }
-                        .padding(horizontal = 10.dp),
+                        .padding(start = if (i == 0) 0.dp else 10.dp, end = 10.dp),
                 ) {
                     Text(
                         label,
@@ -557,11 +561,15 @@ fun highlight(text: String, words: List<String>, color: Color): AnnotatedString 
     }
 }
 
-/** second 为 true 时用强调色（在听） */
+/** second 为 true 时用强调色（在听）；含节目名时仅对「剩 XX」上色，保留节目归属 */
 fun episodeMeta(ep: Episode, showPodcast: Boolean): Pair<String, Boolean> {
     if (ep.paid) return "付费单集 · 暂不支持播放" to false
     val listening = ep.progressSec > 0 && ep.durationSec > 0 && ep.progressSec < ep.durationSec - 30 && !ep.finished
-    if (listening) return "在听 · 剩 ${Fmt.minutes(ep.durationSec - ep.progressSec)}" to true
+    if (listening) {
+        val rem = "剩 ${Fmt.minutes(ep.durationSec - ep.progressSec)}"
+        val prefix = ep.podcastTitle.takeIf { showPodcast && it.isNotEmpty() }
+        return (if (prefix != null) "$prefix · $rem" else "在听 · $rem") to true
+    }
     val done = ep.finished || (ep.durationSec > 0 && ep.progressSec >= ep.durationSec - 30)
     return listOfNotNull(
         ep.podcastTitle.takeIf { showPodcast && it.isNotEmpty() },
@@ -589,12 +597,12 @@ fun EpisodeRow(
     val x = Xyz
     com.ryan.xyzcar.ui.theme.Accented(ep.color) {
         BoxWithConstraints(modifier.fillMaxWidth()) {
-            val compact = maxWidth < 460.dp
+            val compact = maxWidth < 500.dp
             val effectiveCover = if (compact) Dims.cover.coerceAtMost(64.dp) else Dims.cover
-            val playSize = if (compact) 56.dp else 68.dp
-            val touch = if (compact) 64.dp else Dims.touch
-            val iconBtnSize = if (compact) 52.dp else Dims.touch
-            val gapAfterPlay = if (compact) 4.dp else 10.dp
+            val playSize = if (compact) 62.dp else 68.dp
+            val touch = if (compact) 68.dp else 78.dp
+            val iconBtnSize = if (compact) 56.dp else Dims.touch
+            val gapAfterPlay = if (compact) 4.dp else 8.dp
             val gapAfterCover = if (compact) 8.dp else Dims.gap
             val enqueueTint by animateColorAsState(if (queued) x.accent else x.sub, tween(220), label = "enqueueTint")
             Row(
@@ -606,7 +614,7 @@ fun EpisodeRow(
                     .alpha(if (ep.paid) 0.55f else 1f)
                     .padding(vertical = if (compact) 8.dp else 10.dp, horizontal = 4.dp),
             ) {
-                // 播放键放行首，靠驾驶位一侧
+                // 播放键放行首，靠驾驶位一侧；热区适当扩大以抵消默认 0.80 缩放
                 val ring = if (ep.durationSec > 0 && ep.progressSec > 0) ep.progressSec.toFloat() / ep.durationSec else null
                 PlayButton(playing = playing, progress = ring, onClick = onPlay, size = playSize, minTouch = touch, enabled = !ep.paid)
                 Spacer(Modifier.width(gapAfterPlay))
@@ -627,31 +635,23 @@ fun EpisodeRow(
                                 Spacer(Modifier.width(6.dp))
                             }
                         }
-                        AnimatedVisibility(queued, enter = fadeIn(), exit = fadeOut()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(x.accentFill)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                ) {
-                                    Text(
-                                        "已加入",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = x.accentText,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
-                                }
-                                Spacer(Modifier.width(6.dp))
-                            }
-                        }
                         val (meta, strong) = episodeMeta(ep, showPodcast)
-                        Text(
-                            meta, style = MaterialTheme.typography.bodyMedium,
-                            color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+                        if (strong && showPodcast && ep.podcastTitle.isNotEmpty() && " · 剩 " in meta) {
+                            val idx = meta.lastIndexOf(" · 剩 ")
+                            val styled = remember(meta, x.sub, x.accentText) {
+                                buildAnnotatedString {
+                                    withStyle(SpanStyle(color = x.sub)) { append(meta.substring(0, idx + 3)) }
+                                    withStyle(SpanStyle(color = x.accentText, fontWeight = FontWeight.SemiBold)) { append(meta.substring(idx + 3)) }
+                                }
+                            }
+                            Text(styled, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        } else {
+                            Text(
+                                meta, style = MaterialTheme.typography.bodyMedium,
+                                color = if (strong) x.accentText else x.sub, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
                 if (onTogglePlayed != null && !ep.paid) {

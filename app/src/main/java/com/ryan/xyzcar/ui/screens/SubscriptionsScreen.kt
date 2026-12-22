@@ -488,7 +488,6 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                                     playing = playingEid == ep.eid,
                                     currentEid = currentEid,
                                     queued = ep.eid in queuedEids,
-                                    onPlayNext = { actions.playNext(ep) },
                                     modifier = Modifier.animateItem(),
                                 )
                             }

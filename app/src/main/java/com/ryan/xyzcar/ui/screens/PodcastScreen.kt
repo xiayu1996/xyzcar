@@ -1,6 +1,7 @@
 package com.ryan.xyzcar.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -40,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.ryan.xyzcar.ui.components.BigButton
+import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.errorText
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
@@ -299,7 +301,6 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     playing = playingEid == e.eid,
                     currentEid = currentEid,
                     queued = e.eid in queuedEids,
-                    onPlayNext = { actions.playNext(e) },
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -332,36 +333,35 @@ internal fun PodcastHeaderSkeleton() {
     val c = Xyz.fill
     BoxWithConstraints(Modifier.fillMaxWidth().alpha(a)) {
         val compact = maxWidth < 520.dp
-        val coverSize = if (compact) 112.dp else 168.dp
+        val coverSize = if (compact) 96.dp else 120.dp
         Column(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(coverSize).clip(RoundedCornerShape(Dims.radius)).background(c))
-                Spacer(Modifier.width(if (compact) 16.dp else 24.dp))
+                Spacer(Modifier.width(if (compact) 16.dp else 20.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.fillMaxWidth(0.45f).height(24.dp).clip(RoundedCornerShape(6.dp)).background(c))
                     Box(Modifier.fillMaxWidth(0.35f).height(20.dp).clip(RoundedCornerShape(6.dp)).background(c))
                     Box(Modifier.width(148.dp).height(52.dp).clip(RoundedCornerShape(50)).background(c))
                 }
             }
-            Spacer(Modifier.height(Dims.gap))
-            Box(Modifier.fillMaxWidth(0.92f).height(20.dp).clip(RoundedCornerShape(6.dp)).background(c))
-            Spacer(Modifier.height(8.dp))
-            Box(Modifier.fillMaxWidth(0.65f).height(20.dp).clip(RoundedCornerShape(6.dp)).background(c))
-            Spacer(Modifier.height(Dims.gap))
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.fillMaxWidth(0.82f).height(20.dp).clip(RoundedCornerShape(6.dp)).background(c))
+            Spacer(Modifier.height(12.dp))
         }
     }
 }
 
 @Composable
 private fun PodcastHeader(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit) {
+    var descExpanded by remember(p.pid) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxWidth < 520.dp
-        val coverSize = if (compact) 112.dp else 168.dp
+        val coverSize = if (compact) 96.dp else 120.dp
         Column(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Cover(p.coverUrl, coverSize, title = p.title, color = p.color)
-                Spacer(Modifier.width(if (compact) 16.dp else 24.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.width(if (compact) 16.dp else 20.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(p.author, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         listOfNotNull(p.episodeCount.takeIf { it > 0 }?.let { "$it 集" }, p.subscriptionCount.takeIf { it > 0 }?.let { "${Fmt.count(it)} 人订阅" }).joinToString(" · "),
@@ -371,10 +371,22 @@ private fun PodcastHeader(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> 
                 }
             }
             if (p.description.isNotEmpty()) {
-                Spacer(Modifier.height(Dims.gap))
-                Text(p.description, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    p.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Xyz.sub,
+                    maxLines = if (descExpanded) Int.MAX_VALUE else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .pressable(pressedScale = 0.99f) { descExpanded = !descExpanded }
+                        .animateContentSize(tween(240))
+                        .padding(vertical = 4.dp),
+                )
             }
-            Spacer(Modifier.height(Dims.gap))
+            Spacer(Modifier.height(10.dp))
         }
     }
 }
@@ -384,6 +396,13 @@ private fun PodcastHeader(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> 
 fun SubscribeButtons(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
+    var confirmUnsub by remember(p.pid, p.subscribed) { mutableStateOf(false) }
+    LaunchedEffect(confirmUnsub) {
+        if (confirmUnsub) {
+            kotlinx.coroutines.delay(3_000L)
+            confirmUnsub = false
+        }
+    }
     fun run(block: suspend () -> Podcast?, fallback: Podcast, onAfter: (Podcast) -> Unit) {
         scope.launch {
             busy = true
@@ -399,7 +418,23 @@ fun SubscribeButtons(vm: AppViewModel, p: Podcast, onUpdated: (Podcast) -> Unit)
         }
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        BigButton(if (p.subscribed) "已订阅 · 点击取消" else "订阅", enabled = !busy, secondary = p.subscribed) {
+        val subLabel = when {
+            !p.subscribed -> "订阅"
+            confirmUnsub -> "确认取消"
+            else -> "已订阅"
+        }
+        BigButton(
+            text = subLabel,
+            enabled = !busy,
+            secondary = p.subscribed && !confirmUnsub,
+            containerColor = if (confirmUnsub) MaterialTheme.colorScheme.error.copy(alpha = 0.14f) else null,
+            contentColor = if (confirmUnsub) MaterialTheme.colorScheme.error else null,
+        ) {
+            if (p.subscribed && !confirmUnsub) {
+                confirmUnsub = true
+                return@BigButton
+            }
+            confirmUnsub = false
             val nextSubscribed = !p.subscribed
             run(
                 block = { vm.repo.setSubscribed(p.pid, nextSubscribed) },

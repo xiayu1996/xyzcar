@@ -127,18 +127,25 @@ fun LoginContent(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
+        val stacked = maxWidth < 860.dp
         val qrSize = minOf(300.dp, (maxWidth - 64.dp).coerceAtLeast(160.dp), (maxHeight - 80.dp).coerceAtLeast(160.dp))
+        val textAlign = if (stacked) TextAlign.Center else TextAlign.Start
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(if (maxWidth < 720.dp) 24.dp else 48.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(if (stacked) 24.dp else 48.dp, Alignment.CenterHorizontally),
             verticalArrangement = Arrangement.spacedBy(24.dp),
             modifier = Modifier.widthIn(max = 1000.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(if (maxWidth < 500.dp) 20.dp else 32.dp),
         ) {
             QrBox(effective, qrSize, onRefresh)
             Column(
+                horizontalAlignment = if (stacked) Alignment.CenterHorizontally else Alignment.Start,
                 verticalArrangement = Arrangement.spacedBy(20.dp),
                 modifier = Modifier.widthIn(min = 280.dp, max = 460.dp).align(Alignment.CenterVertically),
             ) {
-                Text(if (onCancel != null) "添加账号" else androidx.compose.ui.res.stringResource(com.ryan.xyzcar.R.string.app_name), style = MaterialTheme.typography.headlineLarge)
+                Text(
+                    if (onCancel != null) "添加账号" else androidx.compose.ui.res.stringResource(com.ryan.xyzcar.R.string.app_name),
+                    style = MaterialTheme.typography.headlineLarge,
+                    textAlign = textAlign,
+                )
                 expiryNotice?.let { AuthExpiryBanner(it) }
                 Text(
                     when (effective) {
@@ -155,6 +162,7 @@ fun LoginContent(
                         }
                     },
                     style = MaterialTheme.typography.titleLarge,
+                    textAlign = textAlign,
                     color = when {
                         effective is QrLifecycleState.Ready && effective.state == QrState.SCANNED -> MaterialTheme.colorScheme.primary
                         effective is QrLifecycleState.Failed -> MaterialTheme.colorScheme.error
@@ -163,9 +171,11 @@ fun LoginContent(
                 )
                 Text(
                     "和手机端是同一个账号。登录后会自动续期，一般不需要再扫。",
-                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = textAlign,
                 )
-                displayError?.let { Text(it, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error) }
+                displayError?.let { Text(it, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error, textAlign = textAlign) }
                 BigButton(
                     if (effective is QrLifecycleState.Failed) "重新获取二维码" else "刷新二维码",
                     secondary = true,
@@ -283,7 +293,7 @@ private fun QrBox(lifecycle: QrLifecycleState, size: Dp, onRefresh: () -> Unit) 
                 if (lifecycle.state == QrState.EXPIRED || lifecycle.state == QrState.SCANNED) {
                     Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.92f)), contentAlignment = Alignment.Center) {
                         Text(
-                            if (lifecycle.state == QrState.EXPIRED) "已失效\n点击刷新" else "已扫码\n请在手机上确认",
+                            if (lifecycle.state == QrState.EXPIRED) "已失效\n点击刷新" else "请在手机上确认",
                             color = Color(0xFF161517), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         )

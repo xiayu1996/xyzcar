@@ -376,7 +376,7 @@ class PositionMsRecompositionTest {
             LaunchedEffect(Unit) {
                 // Phase 1: Static progress (ep is NOT currently playing, progressSec = 0 -> chapter 0 active)
                 repeat(3) { withFrameNanos { } }
-                snapshots += view.collectSemanticsTexts()
+                snapshots += view.collectSelectedSemanticsTexts()
 
                 // Phase 2: User starts playing this episode; positionMs State<Long> instance is replaced
                 playerFlow.value = PlayerUi(
@@ -388,17 +388,17 @@ class PositionMsRecompositionTest {
                 )
                 currentEidFlow.value = sampleEpisode.eid
                 repeat(3) { withFrameNanos { } }
-                snapshots += view.collectSemanticsTexts()
+                snapshots += view.collectSelectedSemanticsTexts()
 
                 // Phase 3: Advance across chapter 1 boundary (01:00 = 60_000ms)
                 playerFlow.value = playerFlow.value.copy(positionMs = 65_000L)
                 repeat(3) { withFrameNanos { } }
-                snapshots += view.collectSemanticsTexts()
+                snapshots += view.collectSelectedSemanticsTexts()
 
                 // Phase 4: Advance across chapter 2 boundary (10:00 = 600_000ms)
                 playerFlow.value = playerFlow.value.copy(positionMs = 605_000L)
                 repeat(3) { withFrameNanos { } }
-                snapshots += view.collectSemanticsTexts()
+                snapshots += view.collectSelectedSemanticsTexts()
             }
 
             XyzCarTheme(ThemeMode.Light) {
@@ -417,25 +417,25 @@ class PositionMsRecompositionTest {
 
         assertEquals("Expected 4 chapter highlight snapshots", 4, snapshots.size)
 
-        // Inactive chapters show their 2-digit index ("01", "02", "03"); the active chapter shows MiniWaveBars instead.
+        // Active chapter row exposes SemanticsProperties.Selected = true
         // Phase 1 (static, 00:00): chapter 0 active
-        assertFalse("Static: chapter 0 should be active", "01" in snapshots[0])
-        assertTrue("Static: chapter 1 should be inactive", "02" in snapshots[0])
-        assertTrue("Static: chapter 2 should be inactive", "03" in snapshots[0])
+        assertTrue("Static: chapter 0 should be active", "Intro" in snapshots[0])
+        assertFalse("Static: chapter 1 should be inactive", "Deep Dive" in snapshots[0])
+        assertFalse("Static: chapter 2 should be inactive", "Wrap Up" in snapshots[0])
 
         // Phase 2 (live, 00:05): chapter 0 still active
-        assertFalse("Live 00:05: chapter 0 should be active", "01" in snapshots[1])
-        assertTrue("Live 00:05: chapter 1 should be inactive", "02" in snapshots[1])
+        assertTrue("Live 00:05: chapter 0 should be active", "Intro" in snapshots[1])
+        assertFalse("Live 00:05: chapter 1 should be inactive", "Deep Dive" in snapshots[1])
 
         // Phase 3 (live, 01:05): chapter 1 must become active
-        assertTrue("Live 01:05: chapter 0 should become inactive", "01" in snapshots[2])
-        assertFalse("Live 01:05: chapter 1 should become active", "02" in snapshots[2])
-        assertTrue("Live 01:05: chapter 2 should be inactive", "03" in snapshots[2])
+        assertFalse("Live 01:05: chapter 0 should become inactive", "Intro" in snapshots[2])
+        assertTrue("Live 01:05: chapter 1 should become active", "Deep Dive" in snapshots[2])
+        assertFalse("Live 01:05: chapter 2 should be inactive", "Wrap Up" in snapshots[2])
 
         // Phase 4 (live, 10:05): chapter 2 must become active
-        assertTrue("Live 10:05: chapter 0 should be inactive", "01" in snapshots[3])
-        assertTrue("Live 10:05: chapter 1 should become inactive", "02" in snapshots[3])
-        assertFalse("Live 10:05: chapter 2 should become active", "03" in snapshots[3])
+        assertFalse("Live 10:05: chapter 0 should be inactive", "Intro" in snapshots[3])
+        assertFalse("Live 10:05: chapter 1 should become inactive", "Deep Dive" in snapshots[3])
+        assertTrue("Live 10:05: chapter 2 should become active", "Wrap Up" in snapshots[3])
     }
 
     @Test fun miniPlayerUsesLivePositionProviderWhenNotInErrorAndShowsErrorWhenSet() {
@@ -771,6 +771,27 @@ private fun ComposeView.findClickableNodeContainingText(target: String): Semanti
         return if (hasClick && containsText(node)) node else null
     }
     return find(root)
+}
+
+private fun ComposeView.collectSelectedSemanticsTexts(): Set<String> {
+    val root = (0 until childCount)
+        .map { getChildAt(it) }
+        .filterIsInstance<RootForTest>()
+        .firstOrNull() ?: return emptySet()
+    val out = mutableSetOf<String>()
+    fun collectAll(node: SemanticsNode) {
+        node.config.getOrNull(SemanticsProperties.Text)?.forEach { out += it.text }
+        node.children.forEach(::collectAll)
+    }
+    fun visit(node: SemanticsNode) {
+        if (node.config.getOrNull(SemanticsProperties.Selected) == true) {
+            collectAll(node)
+        } else {
+            node.children.forEach(::visit)
+        }
+    }
+    visit(root.semanticsOwner.unmergedRootSemanticsNode)
+    return out
 }
 
 private fun ComposeView.collectSemanticsTexts(): Set<String> {

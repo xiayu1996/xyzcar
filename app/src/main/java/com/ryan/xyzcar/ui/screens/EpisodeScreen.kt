@@ -174,7 +174,6 @@ internal fun EpisodeActionBar(
             BigButton("下一集播放", secondary = true, enabled = currentEid != ep.eid, onClick = onPlayNext)
         }
         if (!ep.paid) BigButton("加入播放列表", secondary = true, onClick = onEnqueue)
-        if (ep.pid.isNotEmpty()) BigButton("查看节目", secondary = true, onClick = onOpenPodcast)
     }
 }
 

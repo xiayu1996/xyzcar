@@ -218,8 +218,12 @@ internal fun CarLabMusicRoleCard(
     val x = Xyz
     val shape = RoundedCornerShape(18.dp)
     val border by animateColorAsState(if (state.isSelf) x.accent else x.border, tween(250), label = "carLabBorder")
-    val bg by animateColorAsState(if (state.isSelf) x.accentFill.copy(alpha = 0.55f) else x.card, tween(250), label = "carLabBg")
-    val stroke by animateDpAsState(if (state.isSelf) 2.5.dp else 1.dp, tween(250), label = "carLabStroke")
+    val bg by animateColorAsState(
+        if (state.isSelf) { if (x.dark) x.accentFill else x.accentFill.copy(alpha = 0.55f) } else x.card,
+        tween(250),
+        label = "carLabBg",
+    )
+    val stroke by animateDpAsState(if (state.isSelf) 2.dp else 1.dp, tween(250), label = "carLabStroke")
     val statusText = when {
         state.loading -> "正在读取当前默认音乐应用…"
         state.currentLabel != null -> "当前默认音乐：${state.currentLabel}"
@@ -354,7 +358,9 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
         onClose()
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val x = Xyz
         val matrix = remember(s) { qrMatrix(s.urls.first(), ErrorCorrectionLevel.M, margin = 2) }
+        val cardShape = RoundedCornerShape(24.dp)
         BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
             val sideBySide = maxWidth >= 740.dp
             val qrSize = if (sideBySide) {
@@ -364,20 +370,29 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
             }
             val infoCol: @Composable (Modifier) -> Unit = { m ->
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = m) {
-                    Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = Color(0xFF161517))
-                    Text("手机和车机要在同一个网络：车机连手机热点，或手机连车机热点。扫码后用浏览器打开，把页面内容或文件发给开发者。", style = MaterialTheme.typography.bodyMedium, color = Color(0xFF5C5B61))
-                    s.urls.forEach { Text(it, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = Color(0xFF161517)) }
-                    Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = Color(0xFF5C5B61))
-                    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth().heightIn(min = Dims.touch)) { Text("关闭") }
+                    Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = x.text)
+                    Text("手机和车机需在同一局域网或热点下，用手机扫码打开即可保存诊断文件。", style = MaterialTheme.typography.bodyMedium, color = x.sub)
+                    s.urls.forEach { Text(it, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = x.text) }
+                    Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = x.sub)
+                    com.ryan.xyzcar.ui.components.BigButton("关闭", secondary = true, modifier = Modifier.fillMaxWidth(), onClick = onClose)
                 }
             }
             val qrCanvas: @Composable () -> Unit = {
-                QrMatrixCanvas(matrix, Modifier.size(qrSize))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(qrSize)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White)
+                        .padding(10.dp),
+                ) {
+                    QrMatrixCanvas(matrix, Modifier.size(qrSize - 20.dp))
+                }
             }
             if (sideBySide) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp),
-                    modifier = Modifier.clip(RoundedCornerShape(24.dp)).background(Color.White).padding(28.dp),
+                    modifier = Modifier.clip(cardShape).background(x.card).border(1.dp, x.border, cardShape).padding(28.dp),
                 ) {
                     infoCol(Modifier.widthIn(min = 260.dp, max = 380.dp))
                     qrCanvas()
@@ -385,7 +400,7 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
             } else {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color.White)
+                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(cardShape).background(x.card).border(1.dp, x.border, cardShape)
                         .verticalScroll(rememberScrollState()).padding(24.dp),
                 ) {
                     qrCanvas()

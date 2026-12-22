@@ -25,7 +25,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,12 +40,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,7 +49,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,6 +64,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,12 +85,10 @@ import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.theme.Xyz
-import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal val SHOWNOTES_IMAGE_HEIGHT = 240.dp
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ShownotesView(
     ep: Episode,
@@ -117,40 +110,11 @@ internal fun ShownotesView(
     val titleColor = if (darkGlass) Color.White.copy(alpha = 0.90f) else Color.Unspecified
     val weight = if (darkGlass) FontWeight.Bold else null
     var qrLinkUrl by remember { mutableStateOf<String?>(null) }
-    val chaptersRequester = remember { BringIntoViewRequester() }
-    val scope = rememberCoroutineScope()
     val seekEnabled = !ep.paid
 
     if (blocks.isNotEmpty() || chapters.isEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(if (darkGlass) 12.dp else 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("节目简介", color = titleColor, style = heading, fontWeight = weight, modifier = Modifier.weight(1f))
-                if (chapters.isNotEmpty()) {
-                    val chipBg = if (darkGlass) Color.White.copy(alpha = 0.10f) else Xyz.accentFill
-                    val chipFg = if (darkGlass) Color.White.copy(alpha = 0.90f) else Xyz.accentText
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .heightIn(min = Dims.touch)
-                            .clip(RoundedCornerShape(50))
-                            .background(chipBg)
-                            .pressable(pressedScale = 0.95f) {
-                                scope.launch { chaptersRequester.bringIntoView() }
-                            }
-                            .padding(horizontal = 18.dp),
-                    ) {
-                        Text(
-                            "跳转章节 (${chapters.size})",
-                            color = chipFg,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = chipFg, modifier = Modifier.size(22.dp))
-                    }
-                }
-            }
+            Text("节目简介", color = titleColor, style = heading, fontWeight = weight)
             RichShownotesContent(
                 eid = ep.eid,
                 blocks = blocks,
@@ -165,10 +129,7 @@ internal fun ShownotesView(
         }
     }
     if (chapters.isNotEmpty()) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.bringIntoViewRequester(chaptersRequester),
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("章节", color = titleColor, style = heading, fontWeight = weight, modifier = Modifier.weight(1f))
                 Text(
@@ -480,7 +441,7 @@ private fun SpotifyChapterRow(
     val bg by animateColorAsState(
         targetValue = when {
             isActive && darkGlass -> accent.copy(alpha = 0.18f)
-            isActive -> x.accentFill.copy(alpha = 0.72f)
+            isActive -> if (x.dark) x.accentFill else x.accentFill.copy(alpha = 0.72f)
             darkGlass -> Color.White.copy(alpha = 0.04f)
             else -> x.card
         },
@@ -514,6 +475,7 @@ private fun SpotifyChapterRow(
             .clip(RoundedCornerShape(16.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(16.dp))
+            .semantics { selected = isActive }
             .pressable(enabled = enabled, pressedScale = 0.985f) { onClick() }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -538,12 +500,6 @@ private fun SpotifyChapterRow(
                     )
                     if (isActive) {
                         MiniWaveBars(playing = playing, color = accent, height = 13.dp)
-                    } else {
-                        Text(
-                            "%02d".format(index + 1),
-                            color = textMain.copy(alpha = if (darkGlass) 0.28f else 0.30f),
-                            style = MaterialTheme.typography.labelSmall.merge(NumberStyle),
-                        )
                     }
                 }
                 Text(

@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,7 +48,6 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -76,6 +74,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ryan.xyzcar.player.SyncNotice
+import com.ryan.xyzcar.ui.components.AppToast
+import com.ryan.xyzcar.ui.components.FloatingActionNotice
 import com.ryan.xyzcar.ui.components.FullPlayer
 import com.ryan.xyzcar.ui.components.MiniPlayer
 import com.ryan.xyzcar.ui.components.AutoNextBanner
@@ -174,7 +174,6 @@ fun MainLayout(vm: AppViewModel) {
             retryTranscript = vm::retryTranscript,
             playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
             moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx) },
-            moveQueueBy = { ep, delta -> vm.repo.moveInQueue(ep.eid, delta) },
             removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid) },
             clearQueue = vm::clearQueueWithUndo,
         )
@@ -186,8 +185,10 @@ fun MainLayout(vm: AppViewModel) {
     val contentWithSnackbar = @Composable { m: Modifier ->
         Box(m) {
             content()
-            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)) { data ->
-                Snackbar(data, shape = RoundedCornerShape(50), containerColor = Xyz.text, contentColor = Xyz.bg)
+            if (!vm.playerExpanded) {
+                SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 14.dp)) { data ->
+                    AppToast(data.visuals.message)
+                }
             }
         }
     }
@@ -324,24 +325,33 @@ fun MainLayout(vm: AppViewModel) {
                         }
                     }
                 }
+                // 全屏清空撤销条：放进 LocalOnDarkBackdrop 暗色作用域，横屏贴右下队列面板区不挡主控与文字稿按钮
+                AnimatedVisibility(
+                    visible = undoClear != null,
+                    enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
+                    exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
+                    modifier = Modifier
+                        .align(if (narrow) Alignment.BottomCenter else Alignment.BottomEnd)
+                        .padding(start = 24.dp, end = if (narrow) 24.dp else 44.dp, bottom = if (narrow) 24.dp else 40.dp),
+                ) {
+                    shownUndoClear?.let { cur ->
+                        UndoClearPill(
+                            count = cur.items.size,
+                            onUndo = vm::undoClearQueue,
+                            onDismiss = { vm.dismissUndoClear(cur.id) },
+                        )
+                    }
                 }
-            }
-        }
-        // 全屏播放页底部清空撤销条：顶部已放置 AutoNextBanner 与 SyncNoticePill，底部互不遮挡
-        AnimatedVisibility(
-            visible = vm.playerExpanded && undoClear != null,
-            enter = slideInVertically(tween(260, easing = PlayerEase)) { it / 2 } + fadeIn(tween(220)),
-            exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = 32.dp),
-        ) {
-            shownUndoClear?.let { cur ->
-                UndoClearPill(
-                    count = cur.items.size,
-                    onUndo = vm::undoClearQueue,
-                    onDismiss = { vm.dismissUndoClear(cur.id) },
-                )
+                // 全屏态轻提示：放进暗色作用域并置顶于全屏层之上，简介跳单集失败等提示不再被挡在底层
+                SnackbarHost(
+                    snackbar,
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                ) { data ->
+                    AppToast(data.visuals.message)
+                }
+                }
             }
         }
     }
@@ -349,85 +359,24 @@ fun MainLayout(vm: AppViewModel) {
 
 @Composable
 internal fun UndoClearPill(count: Int, onUndo: () -> Unit, onDismiss: () -> Unit) {
-    val x = Xyz
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .widthIn(max = 680.dp)
-            .clip(RoundedCornerShape(50))
-            .background(x.text.copy(alpha = 0.94f))
-            .pressable(pressedScale = 0.985f) { onDismiss() }
-            .padding(start = 8.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .defaultMinSize(minWidth = 88.dp, minHeight = Dims.touch)
-                .clip(RoundedCornerShape(50))
-                .background(x.accent)
-                .pressable(pressedScale = 0.94f) { onUndo() }
-                .padding(horizontal = 22.dp),
-        ) {
-            Text(
-                "撤销",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onPrimary,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-        Text(
-            "已清空播放列表（$count 集）",
-            style = MaterialTheme.typography.bodyLarge,
-            color = x.bg,
-            maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
-        )
-    }
+    FloatingActionNotice(
+        message = "已清空播放列表（$count 集）",
+        actionLabel = "撤销",
+        onAction = onUndo,
+        onDismiss = onDismiss,
+        isUndo = true,
+    )
 }
 
-/** 按钮在左（驾驶位一侧，遵循 AutoNextBanner 规范），触控高度 ≥ 72dp，深浅主题均采用 onPrimary 保证对比度 */
+/** 按钮在左（驾驶位一侧，遵循 AutoNextBanner 规范），柔和浮卡风格并自适应全屏深色底 */
 @Composable
 internal fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss: () -> Unit) {
-    val x = Xyz
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .widthIn(max = 680.dp)
-            .clip(RoundedCornerShape(50))
-            .background(x.text.copy(alpha = 0.94f))
-            .pressable(pressedScale = 0.985f) { onDismiss() }
-            .padding(start = if (notice.actionLabel != null) 8.dp else 24.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
-    ) {
-        notice.actionLabel?.let { label ->
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 88.dp, minHeight = Dims.touch)
-                    .clip(RoundedCornerShape(50))
-                    .background(x.accent)
-                    .pressable(pressedScale = 0.94f) { onAction() }
-                    .padding(horizontal = 22.dp),
-            ) {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-        Text(
-            notice.message,
-            style = MaterialTheme.typography.bodyLarge,
-            color = x.bg,
-            maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
-        )
-    }
+    FloatingActionNotice(
+        message = notice.message,
+        actionLabel = notice.actionLabel,
+        onAction = onAction,
+        onDismiss = onDismiss,
+    )
 }
 
 @Composable

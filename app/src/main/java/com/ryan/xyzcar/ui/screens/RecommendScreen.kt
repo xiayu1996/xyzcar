@@ -318,15 +318,13 @@ internal fun RecommendCard(ep: Episode, playing: Boolean, onOpen: () -> Unit, on
             .pressable(pressedScale = 0.98f) { onOpen() },
     ) {
         val compact = maxWidth < 380.dp
-        val coverSize = if (compact) 84.dp else 112.dp
+        val coverSize = if (compact) 84.dp else 104.dp
+        val titleMinH = maxOf(coverSize, 108.dp)
         val pad = if (compact) 14.dp else 18.dp
         Column(Modifier.fillMaxWidth().padding(pad)) {
-            Row {
-                Column(Modifier.weight(1f).heightIn(min = coverSize)) {
-                    Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(6.dp))
-                    val desc = remember(ep.eid, ep.description) { sanitizeDescription(ep.description) }
-                    if (desc.isNotEmpty()) Text(desc, style = MaterialTheme.typography.bodyMedium, color = x.sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).heightIn(min = titleMinH), verticalArrangement = Arrangement.Center) {
+                    Text(ep.title, style = MaterialTheme.typography.titleLarge, color = x.text, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(if (compact) 12.dp else 18.dp))
                 Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color, radius = 16.dp)

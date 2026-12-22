@@ -35,8 +35,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -240,7 +238,6 @@ private fun LazyListScope.searchEpisodeSection(
             currentEid = currentEid,
             highlightWords = words,
             queued = ep.eid in queuedEids,
-            onPlayNext = { actions.playNext(ep) },
         )
     }
 }
@@ -311,7 +308,6 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 currentEid = currentEid,
                                 highlightWords = words,
                                 queued = ep.eid in queuedEids,
-                                onPlayNext = { actions.playNext(ep) },
                             )
                         }
                     }
@@ -436,7 +432,6 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                         playing = playingEid == ep.eid,
                         currentEid = currentEid,
                         queued = ep.eid in queuedEids,
-                        onPlayNext = { actions.playNext(ep) },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -466,9 +461,6 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                             onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
                             onTop = { vm.repo.moveInQueue(ep.eid, -i) },
                             onRemove = { vm.repo.removeFromQueue(ep.eid) },
-                            last = i == q.lastIndex,
-                            onMoveUp = { vm.repo.moveInQueue(ep.eid, -1) },
-                            onMoveDown = { vm.repo.moveInQueue(ep.eid, 1) },
                         )
                     }
                 }
@@ -477,7 +469,7 @@ fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     }
 }
 
-/** 支持逐格上/下移、移到最前与移除；首尾越界按钮隐藏并占位对齐，窄屏自动折行 */
+/** 车里逐格挪太费事，排序只留「移到最前」；第一项不显示按钮但占位，两列对齐 */
 @Composable
 internal fun QueueRow(
     ep: Episode,
@@ -486,29 +478,12 @@ internal fun QueueRow(
     onPlay: () -> Unit,
     onTop: () -> Unit,
     onRemove: () -> Unit,
-    last: Boolean = false,
-    onMoveUp: (() -> Unit)? = null,
-    onMoveDown: (() -> Unit)? = null,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val stacked = maxWidth < QUEUE_ROW_INLINE_MIN
         val x = Xyz
         val tools: @Composable () -> Unit = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onMoveUp != null) {
-                    Box(Modifier.size(Dims.touch)) {
-                        androidx.compose.animation.AnimatedVisibility(!first, enter = fadeIn(), exit = fadeOut()) {
-                            RoundIconButton(Icons.Filled.KeyboardArrowUp, "上移", size = 56.dp, tint = x.sub, onClick = onMoveUp)
-                        }
-                    }
-                }
-                if (onMoveDown != null) {
-                    Box(Modifier.size(Dims.touch)) {
-                        androidx.compose.animation.AnimatedVisibility(!last, enter = fadeIn(), exit = fadeOut()) {
-                            RoundIconButton(Icons.Filled.KeyboardArrowDown, "下移", size = 56.dp, tint = x.sub, onClick = onMoveDown)
-                        }
-                    }
-                }
                 Box(Modifier.size(Dims.touch)) {
                     androidx.compose.animation.AnimatedVisibility(!first, enter = fadeIn(), exit = fadeOut()) {
                         RoundIconButton(Icons.Filled.VerticalAlignTop, "移到最前", size = 56.dp, tint = x.sub, onClick = onTop)
@@ -531,5 +506,5 @@ internal fun QueueRow(
     }
 }
 
-/** 封面 96 + 标题至少 260 + 播放键 72 + 4 个按钮 312 */
-private val QUEUE_ROW_INLINE_MIN = 800.dp
+/** 封面 96 + 标题至少 260 + 播放键 72 + 2 个按钮 152 */
+private val QUEUE_ROW_INLINE_MIN = 640.dp

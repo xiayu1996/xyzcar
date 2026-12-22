@@ -306,8 +306,9 @@ class LocalStore internal constructor(
         }
         set(v) = prefs.edit().putInt("content_size", v.coerceIn(0, SIZE_SCALES.lastIndex)).remove("size_level").remove("ui_scale").apply()
 
+    /** 全屏播放页右侧默认面板：首次默认展示大封面，用户主动切到文字稿后记住偏好 */
     var transcriptOn: Boolean
-        get() = prefs.getBoolean("player_transcript_default", true)
+        get() = prefs.getBoolean("player_transcript_default", false)
         set(v) = prefs.edit().putBoolean("player_transcript_default", v).apply()
 
     /** 文字稿字号：0 紧凑 / 1 标准 / 2 放大 */
