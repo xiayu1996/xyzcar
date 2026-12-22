@@ -1094,3 +1094,20 @@
 - [x] `app/build.gradle.kts` 递增 `versionCode` `14 → 15`、`versionName` `0.1.6 → 0.1.7`。
 - [x] 同步 `CHANGELOG.md`（新增 `## v0.1.7` 中文更新说明）、`README.md`、`docs/PRD.md` 与带 `v0.1.7` 版本号的 Paparazzi 界面截图。
 - [x] 通过 `./scripts/release-check.sh v0.1.7` 全套发版门禁后提交推送 `main` 与 `v0.1.7` 标签触发 CI 发布。
+
+
+## 2026-12-22 记录 072 · 工程优化汇总、Test Lab 复测与 UI/UX 深度打磨
+
+- [x] **42 项核心改进合入与双审签收**：完成 Stitch Loop 42 项功能、性能、稳定性与安全改进（#6–#12、#14–#48，经 Codex 双审后合并至 `main`；#13 Tink 迁移继续暂缓留待实车升级测试），覆盖人声增强与跳过静音、节目排序/只看未听/已听切换、下一集播放与 6 秒清空撤销、外链手机扫码接力、MediaLibraryService、进度刷新重组隔离、推荐并行刷新、异步日志脱敏、崩溃日志内部存储脱敏、SemVer 校验与登录断网自动重试。
+- [x] **云端 Firebase Test Lab 复测**：执行 `./scripts/testlab.sh`（`.testlab/20261222-095748`，`matrix-2sf0c178s4rhp`），`MediumTablet.arm` API 32 横/竖屏两台均 `Passed`，logcat 0 崩溃 0 ANR 0 掉帧告警，共采集 93 张实机截图。
+- [x] **用户反馈与 Claude Opus 5.6 两轮独立 UI/UX 审查打磨**：
+  - 按车机克制原则收敛冗余控件：去掉列表行重复「下一集播放」图标、队列上/下移按钮与简介「跳转章节」胶囊，恢复 5 档倍速与车机信息柔和模糊隐私遮罩，保留 80dp 大触控播放设置卡与列表封面取色。
+  - 彻底重构浮动提示体系：告别原始黑条，统一柔白 / 深炭玻璃悬浮卡片家族（含带封面的即将连播/已连播浮卡、主副两层语义轻提示浮岛、72dp 驾驶位撤销与同步浮卡，支持颠簸防误触与全屏暗底置顶显示）。
+  - 修复深色选中卡过亮对比度 Bug、海豹 08「大 / 特大」档全屏播放键与底部四键挤压（新增 `playerFullLarge.png` 截图校验）、横屏点大封面误跳离、推荐卡同排齐底、文字稿去噪提亮无跳动、首次默认展示大封面、节目页压缩头部与二次确认取消订阅、深色二维码弹窗、更新卡精简 3 条要点与自动升级单开关卡、官方纯净黑色标题与底栏正圆角标。
+
+
+## 2026-12-22 记录 073 · 发布 v0.1.8（versionCode 16）
+
+- [x] `app/build.gradle.kts` 递增 `versionCode` `15 → 16`、`versionName` `0.1.7 → 0.1.8`。
+- [x] 同步 `CHANGELOG.md`（新增 `## v0.1.8` 中文更新说明）、`README.md`、`docs/PRD.md`、`docs/screenshots/index.html` 与带 `v0.1.8` 版本号的 Paparazzi 界面截图。
+- [x] 通过 `./scripts/release-check.sh v0.1.8` 全套发版门禁后提交推送 `main` 与 `v0.1.8` 标签触发 CI 发布。
