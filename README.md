@@ -1,67 +1,51 @@
 <div align="center">
 
-<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="96" alt="icon" />
+<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="96" alt="小宇宙车机版图标" />
 
 # 小宇宙车机版
 
-为比亚迪 DiLink 车机（优先海豹 08 EV）适配的非官方小宇宙 FM 客户端
+适用于比亚迪 DiLink 车机的非官方小宇宙 FM 客户端，优先适配海豹 08 EV。
 
 [![Release](https://img.shields.io/github/v/release/xiayu1996/xyzcar?include_prereleases)](https://github.com/xiayu1996/xyzcar/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20NC%201.0.0-blue)](LICENSE)
 
+[国内下载（Gitee）](https://gitee.com/xiayuryan/xyzcar/releases) · [GitHub 下载](https://github.com/xiayu1996/xyzcar/releases) · [更新日志](CHANGELOG.md)
+
 <img src="docs/screenshots/discoverLight.png" width="720" alt="发现页" />
 
-更多界面预览见 [界面截图总览](docs/screenshots/index.html)（含深色模式、订阅更新、发现推荐与榜单、全屏播放页、文字稿、章节简介与分屏适配）。
+[全屏播放](docs/screenshots/playerFull.png) · [文字稿](docs/screenshots/playerTranscript.png) · [深色模式](docs/screenshots/discoverDark.png) · [分屏](docs/screenshots/narrowSplitLight.png)
 
 </div>
 
-## 功能
+## 主要功能
 
-- 扫码登录与多账号切换，与手机端同一账号，token 401 时按需续期
-- 精简 4 栏车机导航（**订阅 / 发现 / 搜索 / 我的**），默认进入「订阅」：
-  - **订阅**：单行顶栏整合「未听 + 在听 / 全部」更新流与「节目」封面墙原地切换（跨端「正在听」保留在「我的 → 收听历史」），窄屏与特大档自适应折叠防挤压；节目页支持最新/最早排序、只看未听筛选、单集已听标记与防误触二次确认取消订阅
-  - **发现**：单行切换「为你推荐」（首屏多卡 + 换一批 / 加载更多）、「热门榜单」（最热 / 锋芒 / 新星三榜各 15 集横向分页 + 编辑精选与专题）与「分类」（19 个官方分类卡片网格，点击进入对应分类单集页支持推荐 / 热门 / 全部无限翻页）
-  - **搜索**：全局唯一搜索入口，输入框首行直达，支持综合 / 节目 / 单集与关键词高亮
-  - **我的**：多账号管理、收听历史（全部 / 正在听）、播放列表（清空支持 6 秒撤销）、外观与全局 5 档显示大小、播放增强（自动连播 / 人声增强 / 跳过静音 80dp 大开关卡）、应用内自动升级与车机信息
-- 播放与多端同步：后台播放、5 档倍速（0.8x–2x）、后退 15 / 前进 30 秒、人声增强、跳过静音、播放列表（置顶/移出/清空撤销、单集详情下一集播放）、播完自动连播；内置进程级播放与同步协调器，冷启动/切账号/回前台/联网自动对齐手机端最新进度（起播 1.5s 门控 + 弱网未对账只读保护 + 恢复后自动追齐或悬浮卡提示跳转/切换），离线补发先读后仲裁，绝不反向覆盖其他端
-- 全屏播放页：封面主题色氛围光晕，车机三键主控（常规高度播放键外环平滑映射进度，矮屏/大字档保大实心播放键）+ 底部始终显示倍速数值的操作栏，首次默认展示大封面并记住偏好，横屏右侧支持丝滑切换封面、播放列表、一体化图文简介（外链走手机扫码接力）与章节列表及去噪提亮文字稿
-- 车机系统集成：Media3 `MediaLibraryService`（方向盘上一曲/下一曲 = 后退 15 / 前进 30 秒，自动连播 10 秒内按下一曲可换一集，支持车机媒体中心浏览继续收听与待播列表）
-- 车机布局与适配：横屏侧边导航，窄屏（分屏、竖屏）自动切底部导航；多车型分辨率自动密度归一化 + 全局 5 档显示大小，浅色 / 深色 / 跟随系统，统一柔白 / 深炭玻璃悬浮提示卡体系，全程过渡动画
-- 应用内更新：国内走 Gitee，失败自动换 GitHub，校验版本标签与 SHA-256；支持自动升级开关、跨版本中文更新说明（卡内精简前 3 条要点，完整日志弹窗查看），下载完成优先直接唤起系统覆盖更新
+- 支持**扫码登录与多账号切换**。
+- 手机和车机**同步收听历史和播放进度**，上车后可以接着听。
+- 查看订阅更新，筛选未听单集。浏览推荐、榜单和分类，或直接**搜索节目和单集**。
+- 支持后台播放、0.8～2 倍速和自动连播，可开启**人声增强**和**跳过静音**。
+- 在**车机媒体中心**查看最近播放和待播列表。
+- 按**方向盘**上的「上一曲」后退 15 秒，按「下一曲」前进 30 秒。自动连播开始后 10 秒内，按「下一曲」可换一集。
+- 点击**章节**或**文字稿**中的句子，跳到对应位置。简介里的外部链接可用手机扫码打开。
+- 适配**横屏、竖屏和分屏**，提供 5 档显示大小，深浅色可跟随系统切换。
 
-## 安装
+## 安装与更新
 
-系统要求：Android 7.0（API 24）及以上（覆盖 2018 款及以后主流比亚迪 DiLink 车机）。
+车机需运行 Android 7.0 或更高版本。
 
-1. 下载 `xyzcar-<版本>.apk`：国内用 [Gitee 发行版](https://gitee.com/xiayuryan/xyzcar/releases)，或 [GitHub Releases](https://github.com/xiayu1996/xyzcar/releases)
-2. 任选一种方式装到车机：
-   - **U 盘**：APK 放 U 盘根目录，用车机文件管理器打开安装
-   - **ADB**：车机开启调试后执行 `adb install -r xyzcar-<版本>.apk`
-3. 打开 App，用手机小宇宙扫码并确认登录
+1. 从上方下载链接获取最新版 `xyzcar-<版本>.apk`，复制到 U 盘根目录。
+2. 将 U 盘插入车机，在文件管理器中打开 APK 安装。
+3. 打开车机版，用手机上的小宇宙 App 扫码并确认登录。
 
-## 使用
+后续可在「我的 → 检查更新」手动更新或开启自动升级。
 
-| 操作 | 说明 |
-|---|---|
-| 展开播放页 | 点底部迷你播放条；横屏默认大封面（点封面切简介），底部按钮可切播放列表 / 简介与章节 / 文字稿 |
-| 加入播放列表 | 单集右侧按钮（单集详情页支持「下一集播放」）；队列清空后 6 秒内可一键撤销 |
-| 跳转时间点 | 点单集图文简介、播放页右侧章节或文字稿任意一句；外部链接自动出二维码供手机扫码打开 |
-| 播放增强与显示 | 「我的」页可开关自动连播、人声增强、跳过静音，切换外观与 5 档显示大小 |
-| 车机信息 | 我的 → 车机信息（仅展示排查所需参数，设备型号与系统版本默认模糊保护，点按可查看） |
-| 检查更新 | 我的 → 检查更新（右侧支持一键开关自动升级）；下载后优先直接拉起系统覆盖更新，车机不支持时自动存到「下载/xyzcar/」并打开文件管理安装 |
+## 使用限制
 
-已知限制：无离线下载；小迪语音暂不能打开本应用；能否进入分屏取决于车机系统。
+暂不支持离线下载、播放付费单集或通过小迪语音打开应用。能否分屏取决于车机系统。
 
-开发、构建、发布见 [docs/development.md](docs/development.md)。
+## 致谢与许可
 
-## 致谢
+感谢 [ultrazg/xyz](https://github.com/ultrazg/xyz)、[OpenCLI](https://github.com/jackwener/OpenCLI)、[xiaoyuzhoufm-mcp](https://github.com/MosesHe/xiaoyuzhoufm-mcp)、[xyz-dl](https://github.com/shiquda/xyz-dl) 和 [BYDMate](https://github.com/AndyShaman/BYDMate) 提供参考。
 
-- [ultrazg/xyz](https://github.com/ultrazg/xyz)：小宇宙接口定义参考
-- [jackwener/OpenCLI](https://github.com/jackwener/OpenCLI)、[MosesHe/xiaoyuzhoufm-mcp](https://github.com/MosesHe/xiaoyuzhoufm-mcp)、[shiquda/xyz-dl](https://github.com/shiquda/xyz-dl)：token 刷新策略参考
-- [AndyShaman/BYDMate](https://github.com/AndyShaman/BYDMate)：比亚迪车机分屏适配思路参考
+本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可，禁止商业用途。与小宇宙官方无关，应用图标及节目内容版权归小宇宙及原作者所有。
 
-## 许可
-
-[PolyForm Noncommercial 1.0.0](LICENSE)，禁止任何商业用途。
-
-非官方客户端，仅供个人学习交流，与小宇宙官方无关；应用图标及节目内容版权归小宇宙及原作者所有。
+[开发、构建与发布指南](docs/development.md)
