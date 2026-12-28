@@ -3,10 +3,13 @@ package com.ryan.xyzcar.ui.screens
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInHorizontally
+import com.ryan.xyzcar.ui.components.ChipGroup
+import com.ryan.xyzcar.ui.components.rowMotion
 import com.ryan.xyzcar.data.DiscoverySection
 import com.ryan.xyzcar.ui.components.loadPhase
 import com.ryan.xyzcar.ui.components.Swap
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -22,7 +25,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,7 +36,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ryan.xyzcar.data.CategoryFeed
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Podcast
 import com.ryan.xyzcar.data.api.AccountSwitchedException
@@ -76,7 +78,6 @@ import com.ryan.xyzcar.ui.components.SkeletonRows
 import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
-import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -113,6 +114,8 @@ internal class DiscoverState {
     var mode by mutableStateOf(DiscoverMode.ForYou)
     var topTab by mutableStateOf(0)
     val categoryGridState = LazyGridState()
+    /** 上次加载分类是哪一天，跨天后自动更新 */
+    var categoryDay = ""
 }
 
 /** 发现页单行工具栏：合并原发现与推荐为「为你推荐 | 热门榜单 | 分类」，移除重复搜索与多余下拉框 */
@@ -130,31 +133,36 @@ internal fun DiscoverTopBar(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
         ) {
-            DiscoverMode.entries.forEach { m ->
-                val label = if (compact) {
-                    when (m) {
-                        DiscoverMode.ForYou -> "推荐"
-                        DiscoverMode.Square -> "榜单"
-                        DiscoverMode.Categories -> "分类"
-                    }
-                } else m.label
-                Chip(label, selected = mode == m) { onSelectMode(m) }
+            ChipGroup {
+                DiscoverMode.entries.forEach { m ->
+                    val label = if (compact) {
+                        when (m) {
+                            DiscoverMode.ForYou -> "推荐"
+                            DiscoverMode.Square -> "榜单"
+                            DiscoverMode.Categories -> "分类"
+                        }
+                    } else m.label
+                    Chip(label, selected = mode == m) { onSelectMode(m) }
+                }
             }
             Spacer(Modifier.weight(1f))
             val refreshLabel = if (mode == DiscoverMode.ForYou) "换一批" else "刷新"
-            RoundIconButton(Icons.Filled.Refresh, refreshLabel, plain = true, enabled = !refreshing, onClick = onRefresh)
+            // 分类每天自动更新，不需要手动刷新
+            AnimatedVisibility(mode != DiscoverMode.Categories, enter = fadeIn(tween(220)), exit = fadeOut(tween(160))) {
+                RoundIconButton(Icons.Filled.Refresh, refreshLabel, plain = true, enabled = !refreshing, onClick = onRefresh)
+            }
         }
     }
 }
 
-/** 合并后的发现页：默认「为你推荐」，页内单行切换「热门榜单（原公共广场）」与「分类（19 个官方分类网格）」 */
+/** 合并后的发现页：默认「为你推荐」，页内单行切换「热门榜单（原公共广场）」与「分类」 */
 @Composable
 fun DiscoverScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Discover:state") { DiscoverState() }
     val rec = vm.holder("tab:Discover:rec") { RecommendState() }
     val forYou = vm.loadHolder("tab:Discover:forYou") { force -> vm.repo.recommend(force) }
     val square = vm.loadHolder("tab:Discover:data") { force -> vm.repo.discoverSquare(force) }
-    val cats = vm.loadHolder("tab:Discover:cats") { force -> vm.repo.categories(force) }
+    val cats = vm.loadHolder("tab:Discover:cats") { force -> vm.repo.categoryEntries(force) }
     val playingEid by vm.player.playingEid.collectAsState()
     val actions = EpisodeActions(vm)
 
@@ -162,13 +170,17 @@ fun DiscoverScreen(vm: AppViewModel) {
         when (st.mode) {
             DiscoverMode.ForYou -> forYou.ensureLoaded()
             DiscoverMode.Square -> square.ensureLoaded()
-            DiscoverMode.Categories -> cats.ensureLoaded()
+            DiscoverMode.Categories -> {
+                val today = CategoryFeed.day()
+                if (st.categoryDay != today && cats.data != null) cats.refreshSilent() else cats.ensureLoaded()
+                st.categoryDay = today
+            }
         }
     }
 
     fun fetchRecommendBatch(prepend: Boolean) {
         if (rec.refreshing || rec.loadingMore) return
-        vm.viewModelScope.launch {
+        vm.uiScope.launch {
             runRecommendBatch(
                 rec = rec,
                 prepend = prepend,
@@ -226,10 +238,10 @@ fun DiscoverScreen(vm: AppViewModel) {
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         ) { phase ->
                             when (phase) {
-                                0 -> SkeletonRows()
+                                0 -> CategoryGridSkeleton()
                                 1 -> ErrorBox(cats.error.orEmpty()) { cats.load(true) }
                                 2 -> EmptyBox("暂时没有分类内容")
-                                else -> CategoryGrid(list, state = st.categoryGridState) { c -> vm.push(Route.CategoryDetail(c.id, c.name)) }
+                                else -> CategoryGrid(list, state = st.categoryGridState) { c -> vm.push(Route.CategoryDetail(c)) }
                             }
                         }
                     }
@@ -259,7 +271,7 @@ private fun DiscoverSquareBody(
             val sections = h.data
             val phase = loadPhase(sections == null && h.loading, sections == null && h.error != null, sections != null && sections.isEmpty())
             if (phase < 3) item("state") {
-                Swap(phase, Modifier.animateItem()) { p ->
+                Swap(phase, rowMotion()) { p ->
                     when (p) {
                         0 -> SkeletonRows()
                         1 -> ErrorBox(h.error.orEmpty()) { h.load(true) }
@@ -275,7 +287,7 @@ private fun DiscoverSquareBody(
                         topsShown = true
                         item("tops") {
                             TopListsBlock(
-                                modifier = Modifier.animateItem(),
+                                modifier = rowMotion(),
                                 tops = tops,
                                 selected = st.topTab,
                                 onSelect = { st.topTab = it },
@@ -289,7 +301,7 @@ private fun DiscoverSquareBody(
                     return@forEachIndexed
                 }
                 item("sec-$i-title") {
-                    Box(Modifier.animateItem()) {
+                    Box(rowMotion()) {
                         if (sec.title == "编辑精选") SectionTitle(sec.title, "全部") { vm.push(Route.EditorPicks) }
                         else SectionTitle(sec.title)
                     }
@@ -297,7 +309,7 @@ private fun DiscoverSquareBody(
                 if (sec.podcasts.isNotEmpty()) item("sec-$i-pods") { PodcastCards(sec.podcasts) { vm.push(Route.PodcastDetail(it.pid)) } }
                 if (sec.episodes.isNotEmpty()) {
                     item("sec-$i-pager") {
-                        Box(Modifier.animateItem()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play, queuedEids = queuedEids) }
+                        Box(rowMotion()) { EpisodePager(sec.episodes, playingEid, actions::open, actions::play, queuedEids = queuedEids) }
                     }
                 }
             }
@@ -446,7 +458,7 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
             else -> LazyColumn(state = h.listState, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
                 items(list.size, key = { list[it].eid }) { i ->
                     val ep = list[i]
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.animateItem()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = rowMotion()) {
                         Text(
                             "${i + 1}", style = MaterialTheme.typography.titleLarge, color = if (i < 3) Xyz.accent else Xyz.sub,
                             modifier = Modifier.width(56.dp),
@@ -455,7 +467,7 @@ private fun EpisodeListScreen(vm: AppViewModel, title: String, onBack: (() -> Un
                             ep,
                             onOpen = { actions.open(ep) },
                             onPlay = { actions.play(ep) },
-                            onEnqueue = { actions.enqueue(ep) },
+                            onEnqueue = { actions.toggleQueued(ep) },
                             playing = playingEid == ep.eid,
                             currentEid = currentEid,
                             queued = ep.eid in queuedEids,
@@ -487,11 +499,11 @@ fun EditorPicksScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                 ep,
                 onOpen = { actions.open(ep) },
                 onPlay = { actions.play(ep) },
-                onEnqueue = { actions.enqueue(ep) },
+                onEnqueue = { actions.toggleQueued(ep) },
                 playing = playingEid == ep.eid,
                 currentEid = currentEid,
                 queued = ep.eid in queuedEids,
-                modifier = Modifier.animateItem(),
+                modifier = rowMotion(),
             )
         }
     }

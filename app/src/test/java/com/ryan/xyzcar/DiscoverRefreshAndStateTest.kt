@@ -14,7 +14,6 @@ import com.ryan.xyzcar.ui.LoadHolder
 import com.ryan.xyzcar.ui.PagedHolder
 import com.ryan.xyzcar.ui.errorText
 import com.ryan.xyzcar.ui.components.retryPagedFooter
-import com.ryan.xyzcar.ui.screens.CategoryDetailState
 import com.ryan.xyzcar.ui.screens.DiscoverState
 import com.ryan.xyzcar.ui.screens.RecommendState
 import com.ryan.xyzcar.ui.screens.runRecommendBatch
@@ -102,48 +101,6 @@ class DiscoverRefreshAndStateTest {
     }
 
     @Test
-    fun categoryDetailStatePassesLiveForceFlagIntoCachedPagedHolder() {
-        val st = CategoryDetailState()
-        val recordedForces = mutableListOf<Pair<String?, Boolean>>()
-        val sub = st.subTab
-
-        // Simulate vm.pagedHolder retaining the initial lambda across navigation returns
-        val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
-            val force = if (key == null) st.consumeForceRefresh(sub) else false
-            recordedForces += (key?.toString() to force)
-            Page(listOf("ep-${recordedForces.size}"), JsonPrimitive("next-${recordedForces.size}"))
-        }
-
-        // Initial load: force = false
-        h.ensureLoaded()
-        assertEquals(listOf(null to false), recordedForces)
-
-        // Load more pagination: force = false even if another tab has a pending force
-        st.requestForceRefresh("HOT")
-        h.loadMore()
-        assertEquals(listOf(null to false, "\"next-1\"" to false), recordedForces)
-
-        // Returning from EpisodeDetail and tapping Refresh sets force on ViewModel-retained state
-        st.requestForceRefresh(sub)
-        h.refresh()
-        assertEquals(
-            listOf(null to false, "\"next-1\"" to false, null to true),
-            recordedForces,
-        )
-
-        // Subsequent non-forced refresh consumes no leftover flag
-        h.refresh()
-        assertEquals(
-            listOf(null to false, "\"next-1\"" to false, null to true, null to false),
-            recordedForces,
-        )
-
-        // Unrelated sub-tab flag was not disturbed
-        assertTrue(st.consumeForceRefresh("HOT"))
-        assertFalse(st.consumeForceRefresh("HOT"))
-    }
-
-    @Test
     fun loadHolderPreservesCachedDataOnRefreshFailureAndClearsBannerErrorOnRetry() {
         var failNext = false
         var calls = 0
@@ -203,15 +160,14 @@ class DiscoverRefreshAndStateTest {
     }
 
     @Test
-    fun categoryForceRefreshFailureFooterRetryForcesFirstPageAndReplacesItems() {
-        val st = CategoryDetailState()
-        val sub = st.subTab
+    fun forceRefreshFailureFooterRetryForcesFirstPageAndReplacesItems() {
+        var forceNext = false
         val calls = mutableListOf<Pair<String?, Boolean>>()
         var failNext = false
         var pageSeq = 0
 
         val h = PagedHolder<String>(CoroutineScope(Dispatchers.Unconfined), {}, { it }) { key ->
-            val force = if (key == null) st.consumeForceRefresh(sub) else false
+            val force = key == null && forceNext.also { forceNext = false }
             calls += (key?.toString() to force)
             if (failNext) throw IOException("offline")
             pageSeq++
@@ -225,7 +181,7 @@ class DiscoverRefreshAndStateTest {
 
         // 2. Manual force refresh fails: items remain, error is set, lastErrorWasRefresh is true
         failNext = true
-        st.requestForceRefresh(sub)
+        forceNext = true
         h.refresh()
         assertEquals(listOf("ep-1"), h.items.toList())
         assertNotNull(h.error)
@@ -233,7 +189,7 @@ class DiscoverRefreshAndStateTest {
 
         // 3. Clicking footer retry invokes onRefreshRetry -> force=true first page & replaces old items
         failNext = false
-        retryPagedFooter(h) { st.requestForceRefresh(sub); h.refresh() }
+        retryPagedFooter(h) { forceNext = true; h.refresh() }
         assertNull(h.error)
         assertFalse(h.lastErrorWasRefresh)
         assertEquals(listOf("ep-2"), h.items.toList())
@@ -247,7 +203,7 @@ class DiscoverRefreshAndStateTest {
 
         // 5. Clicking footer retry on pagination failure calls h.retry() (force=false) and appends
         failNext = false
-        retryPagedFooter(h) { st.requestForceRefresh(sub); h.refresh() }
+        retryPagedFooter(h) { forceNext = true; h.refresh() }
         assertNull(h.error)
         assertEquals(listOf("ep-2", "ep-3"), h.items.toList())
         assertEquals(
