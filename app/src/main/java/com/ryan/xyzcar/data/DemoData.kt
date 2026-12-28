@@ -65,4 +65,33 @@ object DemoData {
         DiscoverySection("新鲜单集", episodes = episodes.drop(4)),
     ); private set
     var categories = listOf("🎭 人文", "💼 商业", "🔬 科技", "🎬 影视", "📚 知识", "🎵 音乐", "🏃 运动", "🍳 生活").mapIndexed { i, n -> Category("c$i", n) }; private set
+
+    fun categoryEntries(): List<CategoryEntry> {
+        val covers = allEpisodes().map { it.coverUrl }.distinct()
+        val daily = listOf(
+            Triple("商业科技", "关注前沿动态，理解现实世界", "#3B81DE"), Triple("自我成长", "探索自我与人生的更多可能", "#89B457"),
+            Triple("喜剧闲谈", "在闲聊和笑声里享受片刻快乐", "#F38B23"), Triple("心理疗愈", "理解情绪，安定内心", "#DD2663"),
+            Triple("人工智能", "关注 AI 发展，助力职场与生活", "#54B6CC"), Triple("故事奇谈", "聚焦真实故事，体会人间百态", "#895EDF"),
+        ).mapIndexed { i, (name, desc, color) ->
+            DailyCategory("d$i", name, desc, ThemeColor(color), covers = if (covers.size > i + 1) covers.subList(i, i + 2) else covers)
+        }
+        val feeds = listOf("商业", "自我成长", "趣味闲谈", "治愈陪伴", "科技", "故事奇谈", "阅读", "文旅", "饮食", "音乐")
+        return CategoryFeed.entries(daily, feeds.mapIndexed { i, n -> Category("f$i", n) })
+    }
+
+    fun dailyPicks(id: String): List<DailyPicks> {
+        val eps = rotated(id)
+        val now = System.currentTimeMillis()
+        val half = (eps.size / 2).coerceIn(1, 15)
+        return listOf(DailyPicks(CategoryFeed.day(now), eps.take(half)), DailyPicks(CategoryFeed.day(now - 86_400_000L), eps.drop(half).take(15)))
+    }
+
+    fun categoryFeed(id: String, key: kotlinx.serialization.json.JsonElement?): Page<Episode> =
+        if (key != null) Page(emptyList(), null) else Page(rotated(id).takeLast(12), kotlinx.serialization.json.JsonPrimitive("more"))
+
+    private fun rotated(id: String): List<Episode> {
+        val all = allEpisodes()
+        val offset = id.hashCode().mod(maxOf(1, all.size))
+        return all.drop(offset) + all.take(offset)
+    }
 }

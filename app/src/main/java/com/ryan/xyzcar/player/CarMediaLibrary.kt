@@ -196,8 +196,7 @@ internal class CarMediaLibrary(
         mediaId: String,
         currentEid: String?,
         requestResume: () -> Unit,
-        requestPlayEpisode: (Episode, PlaybackSync.PlayOrigin, (() -> Unit)?) -> Unit,
-        removeFromQueue: (String) -> Unit,
+        requestPlayEpisode: (Episode, PlaybackSync.PlayOrigin) -> Unit,
     ): Episode? {
         return when (val sel = resolveSelection(mediaId, currentEid)) {
             null -> null
@@ -207,12 +206,7 @@ internal class CarMediaLibrary(
             }
             is Selection.PlayEpisode -> {
                 val origin = if (sel.fromQueue) PlaybackSync.PlayOrigin.QueueNext else PlaybackSync.PlayOrigin.ExplicitEpisode
-                val onAccepted: (() -> Unit)? = if (sel.fromQueue) {
-                    { removeFromQueue(sel.episode.eid) }
-                } else {
-                    null
-                }
-                requestPlayEpisode(sel.episode, origin, onAccepted)
+                requestPlayEpisode(sel.episode, origin)
                 sel.episode
             }
         }

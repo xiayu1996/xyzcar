@@ -1,11 +1,16 @@
 package com.ryan.xyzcar.data.api
 
 import com.ryan.xyzcar.data.Category
+import com.ryan.xyzcar.data.CloudQueue
+import com.ryan.xyzcar.data.DailyCategory
+import com.ryan.xyzcar.data.DailyPicks
 import com.ryan.xyzcar.data.DiscoverySection
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.PendingProgress
 import com.ryan.xyzcar.data.Podcast
+import com.ryan.xyzcar.data.QueueOp
+import com.ryan.xyzcar.data.QueuePatchResult
 import com.ryan.xyzcar.data.SearchResult
 import com.ryan.xyzcar.data.AuthTokens
 import com.ryan.xyzcar.data.ThemeColor
@@ -111,7 +116,7 @@ class XyzApi(
         .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + com.ryan.xyzcar.CrashLog.guard("api"))
 
     val mediaHttp: OkHttpClient = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
 
@@ -584,6 +589,39 @@ class XyzApi(
         return sections to (r["loadMoreKey"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() && it != "null" }
     }
 
+    /** 批量查单集，单次最多约 100 个；查不到的不会出现在结果里 */
+    suspend fun episodesByIds(eids: List<String>, expectedAccount: String? = null): List<Episode> {
+        val body = buildJsonObject { put("eids", JsonArray(eids.map(::JsonPrimitive))) }
+        val list = exec(Call("POST", "/v1/episode/list-by-ids", body), expectedAccount = expectedAccount)["data"] as? JsonArray
+            ?: throw ResponseFormatException("单集返回内容不完整", diagnostic = "episodes_malformed")
+        return list.mapObj { parseListEpisode(it) }
+    }
+
+    /** 云端待播清单，只有单集 ID */
+    suspend fun pullQueue(expectedAccount: String? = null): CloudQueue =
+        XyzParser.parseCloudQueue(exec(Call("POST", "/v1/playlist/pull"), expectedAccount = expectedAccount).obj("data"))
+
+    /**
+     * 增量写入云端待播清单。[base] 是改动所依据的清单版本，过期时服务端拒绝并返回最新清单。
+     * 另有整份覆盖的 /v1/playlist/push，会抹掉其他设备刚加的内容，不使用。
+     */
+    suspend fun patchQueue(base: String, ops: List<QueueOp>, deviceName: String, expectedAccount: String? = null): QueuePatchResult {
+        require(base.isNotEmpty() && ops.isNotEmpty())
+        val body = buildJsonObject {
+            put("id", java.util.UUID.randomUUID().toString())
+            put("base", base)
+            put("ops", JsonArray(ops.map { op ->
+                buildJsonObject {
+                    put("action", if (op.add) "add" else "rem")
+                    put("item", op.eid)
+                    put("pos", op.pos)
+                }
+            }))
+        }
+        val headers = mapOf("x-jike-device-name" to java.net.URLEncoder.encode(deviceName, "UTF-8").replace("+", "%20"))
+        return XyzParser.parseQueuePatch(exec(Call("POST", "/v1/playlist/patch", body, extraHeaders = headers), expectedAccount = expectedAccount).obj("data"))
+    }
+
     /** 诊断用：只输出结构，不含内容 */
     suspend fun discoveryShape(loadMoreKey: String? = null): String = shapeOf(exec(Call("POST", "/v1/discovery-feed/list",
         buildJsonObject { put("returnAll", "false"); if (loadMoreKey != null) put("loadMoreKey", loadMoreKey) })))
@@ -614,7 +652,8 @@ class XyzApi(
         return TopList(
             title = d.str("title"),
             category = category,
-            episodes = d.arr("items").mapObj { it.obj("item")?.let { e -> parseListEpisode(e) } }.filterNotNull(),
+            // 列表用 id 当 key，服务器给出重复项会直接闪退，下面各处同理
+            episodes = d.arr("items").mapObj { it.obj("item")?.let { e -> parseListEpisode(e) } }.filterNotNull().distinctBy { it.eid },
         )
     }
 
@@ -638,14 +677,32 @@ class XyzApi(
 
     suspend fun categories(): List<Category> = XyzParser.parseCategories(exec(Call("POST", "/v1/category/list-all", abtest = null)))
 
-    /** tab：RECOMMEND 为你推荐 / HOT 近期热门 / ALL 全部；支持 loadMoreKey 翻页 */
-    suspend fun categoryEpisodes(categoryId: String, tab: String = "RECOMMEND", loadMoreKey: JsonElement? = null): Page<Episode> {
+    /** 有每日推荐的分类，分页返回；ID 与 [categories] 不通用 */
+    suspend fun dailyCategories(): List<DailyCategory> {
+        val out = LinkedHashMap<String, DailyCategory>()
+        var key: JsonElement? = null
+        repeat(MAX_CATEGORY_PAGES) {
+            val r = exec(Call("POST", "/v1/tab/category/list", buildJsonObject { key?.let { put("loadMoreKey", it) } }))
+            XyzParser.parseDailyCategories(r).forEach { c -> out[c.id] = c }
+            key = r["loadMoreKey"].nonNull() ?: return out.values.toList()
+        }
+        return out.values.toList()
+    }
+
+    /** 每日推荐：只返回今天和账号近 7 天里看过的那几天；一次最多 3 天，再多会报错 */
+    suspend fun categoryDaily(categoryId: String): List<DailyPicks> {
+        val body = buildJsonObject { put("categoryId", categoryId); put("limit", 3) }
+        return XyzParser.parseCategoryDaily(exec(Call("POST", "/v1/category-daily/list", body)))
+    }
+
+    /** 分类无限流，每页 10 条，不带时长和音频地址 */
+    suspend fun categoryFeed(categoryId: String, loadMoreKey: JsonElement? = null): Page<Episode> {
         val body = buildJsonObject {
-            put("categoryId", categoryId); put("tab", tab); put("omitSubscribed", false)
+            put("categoryId", categoryId); put("count", 10)
             if (loadMoreKey != null && loadMoreKey !is JsonNull) put("loadMoreKey", loadMoreKey)
         }
-        val r = exec(Call("POST", "/v1/category/podcast/list-by-tab", body, abtest = null))
-        return Page(XyzParser.parseCategoryEpisodes(r), r["loadMoreKey"].nonNull())
+        val r = exec(Call("POST", "/v1/category-feed/list", body))
+        return Page(XyzParser.parseCategoryFeed(r), r["loadMoreKey"].nonNull())
     }
 
     /** 签名地址有效期很短，不缓存；CDN 只认小宇宙 App 的 UA（否则 403），只带 UA，不带 token 和设备号 */
@@ -737,12 +794,31 @@ class XyzApi(
         const val APP_BUILD = "2908"
         const val OS_VERSION = "26.2.1"
         const val MODEL = "iPhone18,1"
+        private const val MAX_CATEGORY_PAGES = 5
         private const val MAX_PROGRESS_SEC = 86_400.0 * 30.0
         private val JSON_TYPE = "application/json".toMediaType()
     }
 }
 
 object XyzParser {
+    /** 结构不对一律报错，不能当成空清单，否则会误判成用户清空了清单 */
+    fun parseCloudQueue(d: JsonObject?): CloudQueue {
+        val sha = d?.str("sha").orEmpty()
+        val list = d?.get("list") as? JsonArray
+        val eids = list?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content.orEmpty() }
+        if (sha.isEmpty() || eids == null || eids.any { it.isEmpty() }) {
+            throw ResponseFormatException("播放列表返回内容不完整", diagnostic = "queue_malformed")
+        }
+        return CloudQueue(sha, eids.distinct())
+    }
+
+    fun parseQueuePatch(d: JsonObject?): QueuePatchResult = when {
+        d?.get("list") is JsonArray -> QueuePatchResult.Rejected(parseCloudQueue(d))
+        d?.get("patch") is JsonObject -> QueuePatchResult.Merged
+        d?.str("sha").isNullOrEmpty() -> throw ResponseFormatException("播放列表返回内容不完整", diagnostic = "queue_patch_malformed")
+        else -> QueuePatchResult.Accepted(d!!.str("sha"))
+    }
+
     /**
      * 2026-11 实测 data 是一组卡片：DISCOVERY_EPISODE_RECOMMEND（data 是单个模块）、EDITOR_PICK、第二页的 TOP_LIST；
      * 旧版的 DISCOVERY_COLLECTION（data 是模块数组）、NEW_POWER 也兼容
@@ -756,15 +832,15 @@ object XyzParser {
                 "DISCOVERY_HEADER", "CATEGORY_ENTRANCE" -> {} // App 里有单独的分类页
                 "TOP_LIST" -> (data as? JsonArray)?.forEach { t ->
                     val tl = t as? JsonObject ?: return@forEach
-                    val eps = tl.arr("items").mapObj { it.obj("item")?.let(::parseListEpisode) }.filterNotNull()
+                    val eps = tl.arr("items").mapObj { it.obj("item")?.let(::parseListEpisode) }.filterNotNull().distinctBy { it.eid }
                     if (eps.isNotEmpty()) sections += DiscoverySection(tl.str("title").ifEmpty { "榜单" }, episodes = eps, topCategory = tl.str("category"))
                 }
                 "NEW_POWER" -> {
-                    val pods = o.obj("data").arr("items").mapObj { parsePodcast(it) }
+                    val pods = o.obj("data").arr("items").mapObj { parsePodcast(it) }.distinctBy { it.pid }
                     if (pods.isNotEmpty()) sections += DiscoverySection("新节目", podcasts = pods)
                 }
                 "EDITOR_PICK" -> {
-                    val eps = o.obj("data").arr("picks").mapObj { it.obj("episode")?.let(::parseListEpisode) }.filterNotNull()
+                    val eps = o.obj("data").arr("picks").mapObj { it.obj("episode")?.let(::parseListEpisode) }.filterNotNull().distinctBy { it.eid }
                     if (eps.isNotEmpty()) sections += DiscoverySection("编辑精选", episodes = eps)
                 }
                 else -> when (data) {
@@ -780,8 +856,8 @@ object XyzParser {
     fun parseModule(m: JsonObject): DiscoverySection? {
         val title = m.str("title").ifEmpty { return null }
         val targets = m.arr("target")
-        val eps = targets.mapObj { t -> t.obj("episode")?.let { parseListEpisode(it) } }.filterNotNull()
-        val pods = targets.mapObj { t -> t.obj("podcast")?.let { parsePodcast(it) } }.filterNotNull()
+        val eps = targets.mapObj { t -> t.obj("episode")?.let { parseListEpisode(it) } }.filterNotNull().distinctBy { it.eid }
+        val pods = targets.mapObj { t -> t.obj("podcast")?.let { parsePodcast(it) } }.filterNotNull().distinctBy { it.pid }
         if (eps.isEmpty() && pods.isEmpty()) return null
         return DiscoverySection(title, podcasts = pods, episodes = eps)
     }
@@ -797,7 +873,7 @@ object XyzParser {
             }
         }
         val words = r.obj("highlightWord").arr("words").mapNotNull { (it as? JsonPrimitive)?.content?.takeIf { w -> w.isNotBlank() } }
-        return SearchResult(pods, eps, words)
+        return SearchResult(pods.distinctBy { it.pid }, eps.distinctBy { it.eid }, words)
     }
 
     fun parseCategories(r: JsonObject): List<Category> =
@@ -806,19 +882,30 @@ object XyzParser {
             Category(c.str("id"), c.str("name"), icon.str("smallPicUrl").ifEmpty { icon.str("picUrl") })
         }.filter { it.id.isNotEmpty() && it.name.isNotEmpty() }
 
-    fun parseCategoryEpisodes(r: JsonObject): List<Episode> =
-        r.arr("data").mapObj { item ->
-            val e = item.obj("episode") ?: return@mapObj null
-            val pod = item.obj("podcast")
-            val ep = parseListEpisode(e)
-            val p = pod?.let { parsePodcast(it) }
-            ep.copy(
-                pid = ep.pid.ifEmpty { p?.pid.orEmpty() },
-                podcastTitle = ep.podcastTitle.ifEmpty { p?.title.orEmpty() },
-                coverUrl = ep.coverUrl.ifEmpty { p?.coverUrl.orEmpty() },
-                color = ep.color ?: p?.color,
-            )
-        }.filter { it.eid.isNotEmpty() }
+    fun parseDailyCategories(r: JsonObject): List<DailyCategory> =
+        r.arr("data").flatMap { block -> block.arr("data") }.mapNotNull { item ->
+            val c = item.obj("data") ?: return@mapNotNull null
+            val icon = c.obj("icon")
+            DailyCategory(
+                id = c.str("id"),
+                name = c.str("name"),
+                description = c.str("description"),
+                color = c.str("color").takeIf { it.isNotEmpty() }?.let { ThemeColor(original = it) },
+                iconUrl = icon.str("smallPicUrl").ifEmpty { icon.str("picUrl") },
+                covers = c.arr("episodes").mapObj { parseListEpisode(it).coverUrl.takeIf { u -> u.isNotEmpty() } }.filterNotNull().distinct(),
+            ).takeIf { it.id.isNotEmpty() && it.name.isNotEmpty() }
+        }
+
+    fun parseCategoryDaily(r: JsonObject): List<DailyPicks> {
+        val items = r.obj("data")?.get("items") as? JsonArray
+            ?: throw ResponseFormatException("每日推荐返回内容不完整", diagnostic = "daily_malformed")
+        return items.mapObj { d -> DailyPicks(d.str("date"), d.arr("episodes").mapObj { parseListEpisode(it) }.filter { it.eid.isNotEmpty() }) }
+            .filter { it.date.isNotEmpty() }
+    }
+
+    fun parseCategoryFeed(r: JsonObject): List<Episode> =
+        r.arr("data").mapObj { item -> item.obj("data")?.takeIf { item.str("type") == "EPISODE" }?.let { parseListEpisode(it) } }
+            .filterNotNull().filter { it.eid.isNotEmpty() }
 
     /** 2026-11 实测是 JSON 数组 [{text, startMs}]；也兼容外面再包一层对象 */
     fun parseTranscript(text: String): List<TranscriptLine> {

@@ -225,41 +225,28 @@ class CarMediaLibraryTest {
             mediaId = "ep-resume",
             currentEid = null,
             requestResume = { resumeCount++ },
-            requestPlayEpisode = { ep, origin, _ -> playCalls += ep.eid to origin },
-            removeFromQueue = {},
+            requestPlayEpisode = { ep, origin -> playCalls += ep.eid to origin },
         )
         assertEquals("ep-resume", resumedEp?.eid)
         assertEquals(1, resumeCount)
         assertTrue(playCalls.isEmpty())
 
-        // 2. Selecting Queue item -> requestPlayEpisode(QueueNext) and removes from queue on accept
-        var capturedOnAccepted: (() -> Unit)? = null
+        // 2. Selecting Queue item -> requestPlayEpisode(QueueNext)，听完才移出清单
         val selectedQueue = library.dispatchSelection(
             mediaId = "ep-queue",
             currentEid = "ep-resume",
             requestResume = { resumeCount++ },
-            requestPlayEpisode = { ep, origin, onAccepted ->
-                playCalls += ep.eid to origin
-                capturedOnAccepted = onAccepted
-            },
-            removeFromQueue = { eid -> queue = queue.filterNot { it.eid == eid } },
+            requestPlayEpisode = { ep, origin -> playCalls += ep.eid to origin },
         )
         assertEquals("ep-queue", selectedQueue?.eid)
         assertEquals(listOf("ep-queue" to PlaybackSync.PlayOrigin.QueueNext), playCalls)
-        assertNotNull(capturedOnAccepted)
-        capturedOnAccepted!!.invoke()
-        assertEquals(listOf("ep-paid"), queue.map { it.eid })
 
         // 3. Selecting History item -> requestPlayEpisode(ExplicitEpisode)
         val selectedHistory = library.dispatchSelection(
             mediaId = "ep-history",
             currentEid = "ep-queue",
             requestResume = { resumeCount++ },
-            requestPlayEpisode = { ep, origin, onAccepted ->
-                playCalls += ep.eid to origin
-                assertNull(onAccepted)
-            },
-            removeFromQueue = {},
+            requestPlayEpisode = { ep, origin -> playCalls += ep.eid to origin },
         )
         assertEquals("ep-history", selectedHistory?.eid)
         assertEquals("ep-history" to PlaybackSync.PlayOrigin.ExplicitEpisode, playCalls.last())

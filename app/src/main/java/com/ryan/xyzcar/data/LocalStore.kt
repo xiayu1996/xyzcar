@@ -84,7 +84,7 @@ class LocalStore internal constructor(
     private val prefs: SharedPreferences,
     private val playbackPrefs: SharedPreferences = prefs,
     private val account: () -> String? = { AccountStore.MAIN },
-) : RepoLocalStore {
+) : RepoLocalStore, QueueStore {
     constructor(context: Context, account: () -> String? = { AccountStore.MAIN }) : this(
         prefs = context.getSharedPreferences("local_state", Context.MODE_PRIVATE),
         playbackPrefs = context.getSharedPreferences("playback_state", Context.MODE_PRIVATE),
@@ -93,6 +93,7 @@ class LocalStore internal constructor(
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val queueCache = HashMap<String, List<Episode>>()
+    private val queueBaseCache = HashMap<String, QueueBase?>()
     private val lastPlayedCache = HashMap<String, LastPlayed?>()
     private val playbackLock = Any()
     private var _queueFlow: MutableStateFlow<List<Episode>>? = null
@@ -105,6 +106,7 @@ class LocalStore internal constructor(
     interface PlaybackDataListener {
         fun onLastPlayedChanged() = Unit
         fun onQueueChanged() = Unit
+        fun onQueueAccountChanged() = Unit
     }
 
     fun addPlaybackDataListener(listener: PlaybackDataListener) {
@@ -192,8 +194,8 @@ class LocalStore internal constructor(
             }
         }
 
-    private fun queueLocked(): List<Episode> {
-        val key = scoped("queue")
+    private fun queueLocked(id: String? = account()): List<Episode> {
+        val key = scoped("queue", id)
         return queueCache.getOrPut(key) {
             prefs.getString(key, null)?.let {
                 runCatching { json.decodeFromString<List<Episode>>(it) }.getOrNull()
@@ -223,6 +225,32 @@ class LocalStore internal constructor(
         synchronized(queueCache) {
             _queueFlow?.value = queueLocked()
         }
+        playbackDataListeners.forEach { it.onQueueAccountChanged() }
+    }
+
+    override fun queueOf(accountId: String): List<Episode> = synchronized(queueCache) { queueLocked(accountId) }
+
+    override fun queueBase(accountId: String): QueueBase? = synchronized(queueCache) {
+        queueBaseCache.getOrPut(accountId) {
+            if (getScopedJson<List<Episode>>("queue", accountId) == null) null else getScopedJson<QueueBase>("queue_base", accountId)
+        }
+    }
+
+    override fun commitQueue(accountId: String, base: QueueBase, change: (List<Episode>) -> List<Episode>) {
+        val notify = synchronized(queueCache) {
+            val prev = queueLocked(accountId)
+            val next = change(prev)
+            queueCache[scoped("queue", accountId)] = next
+            queueBaseCache[accountId] = base
+            prefs.edit()
+                .putString(scoped("queue", accountId), json.encodeToString(next))
+                .putString(scoped("queue_base", accountId), json.encodeToString(base))
+                .apply()
+            val active = accountId == account()
+            if (active) _queueFlow?.value = next
+            active && prev != next
+        }
+        if (notify) playbackDataListeners.forEach { it.onQueueChanged() }
     }
 
     override val pendingProgress: List<PendingProgress> get() = pendingProgressOf(account())
@@ -282,6 +310,7 @@ class LocalStore internal constructor(
                     pe.apply()
                 }
                 queueCache.remove(scoped("queue", id))
+                queueBaseCache.remove(id)
                 lastPlayedCache.remove(scoped("last_played", id))
                 if (id == account()) _queueFlow?.value = emptyList()
             }
@@ -310,6 +339,16 @@ class LocalStore internal constructor(
     var transcriptOn: Boolean
         get() = prefs.getBoolean("player_transcript_default", false)
         set(v) = prefs.edit().putBoolean("player_transcript_default", v).apply()
+
+    /** 大窗口里上次停在专注阅读还是左右并排 */
+    var playerFocused: Boolean
+        get() = prefs.getBoolean("player_focused", false)
+        set(v) = prefs.edit().putBoolean("player_focused", v).apply()
+
+    /** 动画效果：true 丰富，false 精简 */
+    var richMotion: Boolean
+        get() = prefs.getBoolean("rich_motion", true)
+        set(v) = prefs.edit().putBoolean("rich_motion", v).apply()
 
     /** 文字稿字号：0 紧凑 / 1 标准 / 2 放大 */
     var transcriptSize: Int
@@ -349,10 +388,10 @@ class LocalStore internal constructor(
         get() = prefs.getString("music_original", "") ?: ""
         set(v) = prefs.edit().putString("music_original", v).apply()
 
-    /** 车机快照变化时才整份重写事件日志 */
-    var lastSnapshotHash: String
-        get() = prefs.getString("last_snapshot_hash", "") ?: ""
-        set(v) = prefs.edit().putString("last_snapshot_hash", v).apply()
+    /** 已写进日志的最近一次退出时间 */
+    var lastExitSeen: Long
+        get() = prefs.getLong("last_exit_seen", 0L)
+        set(v) = prefs.edit().putLong("last_exit_seen", v).apply()
 
     var speed: Float
         get() = prefs.getFloat("speed", 1f)
@@ -386,6 +425,6 @@ class LocalStore internal constructor(
     }
 
     private companion object {
-        val SCOPED = setOf("last_played", "queue", "pending_progress", "recent_searches", "auto_rejected")
+        val SCOPED = setOf("last_played", "queue", "queue_base", "pending_progress", "recent_searches", "auto_rejected")
     }
 }

@@ -34,7 +34,9 @@ import com.google.common.util.concurrent.SettableFuture
 import com.ryan.xyzcar.App
 import com.ryan.xyzcar.MainActivity
 import com.ryan.xyzcar.data.DebugLog
+import com.ryan.xyzcar.data.RunState
 import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.isCompletedAt
 import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.PlaybackSync
 import kotlinx.coroutines.Job
@@ -43,6 +45,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.serialization.json.Json
 
 private const val KEY_EPISODE = "episode_json"
@@ -103,6 +106,10 @@ internal inline fun shouldPlanAutoNext(
     if (hasQueue()) return false
     return true
 }
+
+/** 清单里下一集：跳过正在播的、付费的和已听完的，但都留在清单里，想重听可以手动点 */
+internal fun nextQueued(queue: List<Episode>, currentEid: String, completed: (Episode) -> Boolean): Episode? =
+    queue.firstOrNull { it.eid != currentEid && !it.paid && !completed(it) }
 
 /** 封装人声增强（LoudnessEnhancer）生命周期，不支持该音效的音频 HAL 安全降级为空操作。 */
 internal interface VoiceBoostHandle {
@@ -188,7 +195,7 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var mediaLibrary: CarMediaLibrary
     private var session: MediaLibrarySession? = null
     private lateinit var exo: ExoPlayer
-    private val scope = MainScope()
+    private val scope = MainScope() + com.ryan.xyzcar.CrashLog.guard("service")
     private var tickJob: Job? = null
     private var seekReportJob: Job? = null
 
@@ -392,7 +399,7 @@ class PlaybackService : MediaLibraryService() {
         mediaLibrary = CarMediaLibrary(
             isAuthenticated = { app.tokens.isLoggedIn || app.repo.demo },
             readLastPlayed = { app.local.lastPlayed },
-            readQueue = { app.local.queue },
+            readQueue = { val cur = currentEpisode()?.eid; app.local.queue.filter { it.eid != cur } },
             readRecentHistory = { app.repo.cachedRecentHistory() },
             initialMounted = !coordinator.isAccountSwitching,
         )
@@ -536,10 +543,7 @@ class PlaybackService : MediaLibraryService() {
                 mediaId = pendingMediaId,
                 currentEid = currentEpisode()?.eid,
                 requestResume = { coordinator.requestResume() },
-                requestPlayEpisode = { ep, origin, onAccepted ->
-                    coordinator.requestPlayEpisode(ep, origin = origin, onAccepted = onAccepted)
-                },
-                removeFromQueue = { eid -> App.instance.repo.removeFromQueue(eid) },
+                requestPlayEpisode = { ep, origin -> coordinator.requestPlayEpisode(ep, origin = origin) },
             )
             if (selected != null) {
                 DebugLog.kv("media", "library_play", "eid" to selected.eid.take(8))
@@ -601,6 +605,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         if (current === this) current = null
+        RunState.onPlayer("off", null)
         App.instance.local.removePlaybackDataListener(playbackDataListener)
         App.instance.repo.removeRecentHistoryListener(recentHistoryListener)
         pendingExternalSelection.clear()
@@ -642,6 +647,23 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (!events.containsAny(
+                    Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                )
+            ) return
+            val state = when {
+                player.isPlaying -> "playing"
+                player.playbackState == Player.STATE_ENDED -> "ended"
+                player.playbackState == Player.STATE_IDLE -> "idle"
+                !player.playWhenReady -> "paused"
+                player.playbackState == Player.STATE_BUFFERING -> "buffering"
+                else -> "suppressed"
+            }
+            RunState.onPlayer(state, currentEpisode()?.eid)
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             tickJob?.cancel()
             // 换一集的 10 秒从真正出声算起，弱网缓冲不占用
@@ -700,7 +722,8 @@ class PlaybackService : MediaLibraryService() {
                 }
                 // 恢复到「已播完」位置也会触发 ENDED：只有一直在播时才接着播，避免自己出声
                 if (!exo.playWhenReady) return
-                if (App.instance.local.queue.isNotEmpty()) playNextInQueue() else continueAfter(ep)
+                App.instance.repo.removeFromQueue(ep.eid)
+                nextInQueue(ep.eid)?.let(::playQueued) ?: continueAfter(ep)
             }
         }
 
@@ -786,15 +809,14 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun playNextInQueue() {
-        val local = App.instance.local
-        val next = local.queue.firstOrNull() ?: return
-        // 仅在协调器确认意图有效且音频可播后才真正出队，失败保留队列项
-        coordinator.requestPlayEpisode(
-            ep = next,
-            origin = PlaybackSync.PlayOrigin.QueueNext,
-            onAccepted = { local.queue = local.queue.filterNot { it.eid == next.eid } },
-        )
+    private fun nextInQueue(currentEid: String): Episode? {
+        val app = App.instance
+        val live = app.repo.progressFlow.value
+        return nextQueued(app.local.queue, currentEid) { ep -> live[ep.eid]?.finished ?: ep.isCompletedAt() }
+    }
+
+    private fun playQueued(next: Episode) {
+        coordinator.requestPlayEpisode(ep = next, origin = PlaybackSync.PlayOrigin.QueueNext)
     }
 
     private var planJob: Job? = null
@@ -809,7 +831,7 @@ class PlaybackService : MediaLibraryService() {
                 episodeId = ep.eid,
                 plannedFor = plannedFor,
                 autoContinue = { app.local.autoContinue },
-                hasQueue = { app.local.queue.isNotEmpty() },
+                hasQueue = { nextInQueue(ep.eid) != null },
             )
         ) return
         plannedFor = ep.eid

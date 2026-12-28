@@ -329,17 +329,6 @@ class AuthFlowTest {
         assertTrue(histBody.contains("\"eid\":\"e42\""))
     }
 
-    @Test fun categoryEpisodesSupportsPagination() = runBlocking {
-        val t = MemTokens().apply { accessToken = "new-access" }
-        val a = api(t)
-        val page = a.categoryEpisodes("cat1", "ALL", JsonPrimitive(10))
-        assertEquals(listOf("e1"), page.items.map { it.eid })
-        assertEquals("10", page.loadMoreKey?.toString())
-        val reqBody = recordedBodies["/v1/category/podcast/list-by-tab"].orEmpty()
-        assertTrue(reqBody.contains("\"loadMoreKey\":10"))
-        assertTrue(reqBody.contains("\"tab\":\"ALL\""))
-    }
-
     @Test fun qrStatusAndFailureCodesHaveDistinctOutcomes() = runBlocking {
         val session = MemTokens()
         val a = api(session)

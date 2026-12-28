@@ -8,6 +8,8 @@ import com.ryan.xyzcar.data.LocalStore
 import com.ryan.xyzcar.data.Repository
 import com.ryan.xyzcar.data.ThemeColor
 import com.ryan.xyzcar.data.api.XyzApi
+import com.ryan.xyzcar.data.isCompletedAt
+import com.ryan.xyzcar.player.nextQueued
 import com.ryan.xyzcar.ui.AppViewModel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -118,31 +120,31 @@ class QueueOperationsTest {
     }
 
     @Test
-    fun moveInQueue_movesUpAndDownAndClampsAtBoundaries() {
+    fun moveToTop_keepsPlayingEpisodeFirst() {
         val repo = newRepo()
-        repo.enqueue(ep("e1"))
-        repo.enqueue(ep("e2"))
-        repo.enqueue(ep("e3"))
+        listOf("e1", "e2", "e3").forEach { repo.enqueue(ep(it)) }
 
-        // Boundary clamp: moving index 0 up is a no-op
-        repo.moveInQueue("e1", -1)
-        assertEquals(listOf("e1", "e2", "e3"), repo.queue.map { it.eid })
-
-        // Boundary clamp: moving lastIndex down is a no-op
-        repo.moveInQueue("e3", 1)
-        assertEquals(listOf("e1", "e2", "e3"), repo.queue.map { it.eid })
-
-        // Step move up from index 2 -> 1
-        repo.moveInQueue("e3", -1)
-        assertEquals(listOf("e1", "e3", "e2"), repo.queue.map { it.eid })
-
-        // Step move down from index 0 -> 1
-        repo.moveInQueue("e1", 1)
+        repo.moveToTop("e3")
         assertEquals(listOf("e3", "e1", "e2"), repo.queue.map { it.eid })
+        // e3 正在播：置顶与下一集播放都插到它后面
+        repo.moveToTop("e2", currentEid = "e3")
+        assertEquals(listOf("e3", "e2", "e1"), repo.queue.map { it.eid })
+        repo.playNext(ep("e4"), currentEid = "e3")
+        assertEquals(listOf("e3", "e4", "e2", "e1"), repo.queue.map { it.eid })
+        repo.moveToTop("missing")
+        assertEquals(listOf("e3", "e4", "e2", "e1"), repo.queue.map { it.eid })
+        repo.clearQueue(currentEid = "e3")
+        assertEquals(listOf("e3"), repo.queue.map { it.eid })
+        repo.clearQueue()
+        assertTrue(repo.queue.isEmpty())
+    }
 
-        // Unknown episode is a no-op
-        repo.moveInQueue("missing", 1)
-        assertEquals(listOf("e3", "e1", "e2"), repo.queue.map { it.eid })
+    @Test
+    fun nextQueued_skipsPlayingPaidAndCompleted() {
+        val list = listOf(ep("now"), ep("paid", paid = true), ep("done").copy(finished = true), ep("tail").copy(progressSec = 1_790), ep("half").copy(progressSec = 600), ep("new"))
+        assertEquals("half", nextQueued(list, "now") { it.isCompletedAt() }?.eid)
+        assertEquals("new", nextQueued(list, "half") { it.eid != "new" }?.eid)
+        assertNull(nextQueued(list.take(4), "now") { it.isCompletedAt() })
     }
 
     @Test

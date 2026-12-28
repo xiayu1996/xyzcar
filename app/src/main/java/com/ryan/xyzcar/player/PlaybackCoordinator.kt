@@ -94,7 +94,7 @@ data class PlaybackErrorState(
 class PlaybackCoordinator(
     private val store: Store,
     private val ioScope: CoroutineScope,
-    private val mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    private val mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + com.ryan.xyzcar.CrashLog.guard("playback")),
     private val clockElapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val retryDelaysMs: LongArray = DEFAULT_RETRY_LOOP_MS,
 ) {
@@ -103,7 +103,7 @@ class PlaybackCoordinator(
         local: LocalStore,
         tokens: TokenStore,
         ioScope: CoroutineScope,
-        mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+        mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + com.ryan.xyzcar.CrashLog.guard("playback")),
         clockElapsedMs: () -> Long = SystemClock::elapsedRealtime,
     ) : this(DefaultStore(repo, local, tokens), ioScope, mainScope, clockElapsedMs)
 
@@ -981,7 +981,7 @@ class PlaybackCoordinator(
                 // 弱网超时或同步失败：先出声不卡死，严格挂 Unverified 只读保护
                 val fallback = activeSession?.episode ?: store.lastPlayed?.episode
                 if (fallback == null) {
-                    postMessage("网络较慢，正在同步收听进度")
+                    postMessage("网络较慢，请稍候")
                     if (res == null || res.retryable) ensureRetryLoopIfNeeded()
                     return@launch
                 }
@@ -1964,7 +1964,7 @@ class PlaybackCoordinator(
                         id = ++nextNoticeId,
                         accountEpoch = epoch,
                         sessionId = unlocked.sessionId,
-                        message = "已同步至最新进度 ${Fmt.clock(action.positionMs)}",
+                        message = "从 ${Fmt.clock(action.positionMs)} 继续播放",
                         durationMs = 3_500L,
                         writeEpoch = unlocked.writeEpoch,
                     )
@@ -1978,7 +1978,7 @@ class PlaybackCoordinator(
                             id = ++nextNoticeId,
                             accountEpoch = epoch,
                             sessionId = curSession.sessionId,
-                            message = "其他端进度在 ${Fmt.clock(action.positionMs)}",
+                            message = "上次听到 ${Fmt.clock(action.positionMs)}",
                             actionLabel = "跳转",
                             action = SyncNotice.Action.SeekEarlier(curSession.eid, action.positionMs, action.playedAtMs, action.serverSec),
                             durationMs = CONFLICT_NOTICE_DURATION_MS,
@@ -1999,7 +1999,7 @@ class PlaybackCoordinator(
                             id = ++nextNoticeId,
                             accountEpoch = epoch,
                             sessionId = curSession.sessionId,
-                            message = "手机上次听到《$title》$posText",
+                            message = "继续听《$title》$posText",
                             actionLabel = "切换",
                             action = SyncNotice.Action.SwitchEpisode(action.episode, action.positionMs, action.playedAtMs),
                             durationMs = CONFLICT_NOTICE_DURATION_MS,

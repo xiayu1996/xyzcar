@@ -1,7 +1,9 @@
 package com.ryan.xyzcar.data
 
 import com.ryan.xyzcar.data.api.AccountSwitchedException
+import com.ryan.xyzcar.data.api.ApiException
 import com.ryan.xyzcar.data.api.AuthExpiredException
+import com.ryan.xyzcar.data.api.ResponseFormatException
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.data.api.isRetryableSyncError
 import kotlinx.coroutines.CancellationException
@@ -66,7 +68,7 @@ class Repository(
     private val invalidatedKeyGen = HashMap<String, Long>()
     /** 非强制读缓存的按 (account, epoch, key, channel) 单飞合并表（由 memCache 锁统一保护），单调用方取消不影响其他等待者 */
     private val inFlight: MutableMap<InFlightKey, Deferred<Any>> = HashMap()
-    private val cacheFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cacheFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + com.ryan.xyzcar.CrashLog.guard("cache"))
     private class AccountSyncSlot(
         val uploadLock: Mutex = Mutex(),
         val historyLock: Mutex = Mutex(),
@@ -963,14 +965,8 @@ class Repository(
                     api.markEpisodePlayed(ep.eid, expectedAccount = account)
                     // 服务端已落库该集历史：即使在途期间会话已切到下一集（guard 失效），只要账号未切走就必须更新
                     // lastHistoryEid，避免快速 A -> B（在途）-> A 时排队中的 A 误判重复跳过上报
-                    val recorded = stateLock.withLock {
-                        if (isSlotActive(account, slot)) {
-                            lastHistoryEid[account] = ep.eid
-                            true
-                        } else false
-                    }
-                    if (recorded) {
-                        DebugLog.kv("sync", "history_ok", "eid" to ep.eid.take(8))
+                    stateLock.withLock {
+                        if (isSlotActive(account, slot)) lastHistoryEid[account] = ep.eid
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -1003,7 +999,6 @@ class Repository(
                 try {
                     api.updateProgress(listOf(latestInQueue), expectedAccount = acct)
                     acknowledgeUploadedProgress(acct, listOf(latestInQueue))
-                    DebugLog.kv("sync", "push_ok", "eid" to latestInQueue.eid.take(8), "sec" to latestInQueue.progressSec)
                     true
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -1322,18 +1317,34 @@ class Repository(
         return out.values.toList()
     }
 
-    /** [tab]：RECOMMEND 为你推荐 / HOT 近期热门 / ALL 全部，支持翻页 */
-    suspend fun categoryEpisodes(id: String, tab: String, key: JsonElement? = null, force: Boolean = false): Page<Episode> =
-        if (demo) {
-            val all = DemoData.allEpisodes()
-            val offset = (id.hashCode() + tab.hashCode()).mod(maxOf(1, all.size))
-            val rotated = all.drop(offset) + all.take(offset)
-            Page(rotated.take(12), null)
-        } else if (key == null) {
-            cached("catEps:$id:$tab", force) { api.categoryEpisodes(id, tab, null) }
-        } else {
-            api.categoryEpisodes(id, tab, key)
+    /** 发现页分类：有每日推荐的在前。取不到每日推荐分类时退回只有无限流的分类 */
+    suspend fun categoryEntries(force: Boolean = false): List<CategoryEntry> {
+        if (demo) return DemoData.categoryEntries()
+        return cached("catEntries", force) {
+            coroutineScope {
+                val daily = async { catchNonCancel { api.dailyCategories() } }
+                val all = categories(force)
+                val top = daily.await().getOrElse { e ->
+                    if (e !is ApiException && e !is ResponseFormatException) throw e
+                    DebugLog.kv("category", "daily_unavailable", "error" to e.javaClass.simpleName)
+                    emptyList()
+                }
+                CategoryFeed.entries(top, all)
+            }
         }
+    }
+
+    suspend fun categoryDaily(id: String): List<DailyPicks> =
+        if (demo) DemoData.dailyPicks(id) else api.categoryDaily(id)
+
+    /** 无限流不带时长和音频地址，按 ID 补齐；补不到就用原来的 */
+    suspend fun categoryFeed(id: String, key: JsonElement?): Page<Episode> {
+        if (demo) return DemoData.categoryFeed(id, key)
+        val page = api.categoryFeed(id, key)
+        if (page.items.isEmpty()) return page
+        val full = catchNonCancel { api.episodesByIds(page.items.map { it.eid }) }.getOrNull().orEmpty().associateBy { it.eid }
+        return page.copy(items = page.items.map { full[it.eid] ?: it })
+    }
 
     /** type：ALL 综合（一页）/ PODCAST / EPISODE（可翻页）；服务端排序和官方一致（2026-11 实测），不自己重排 */
     suspend fun search(keyword: String, type: String = "ALL", key: JsonElement? = null): Pair<SearchResult, JsonElement?> {
@@ -1413,19 +1424,23 @@ class Repository(
     fun enqueue(ep: Episode) { local.queue = local.queue.filter { it.eid != ep.eid } + ep.lite() }
     fun playNext(ep: Episode, currentEid: String? = null): Boolean {
         if (ep.paid || (currentEid != null && ep.eid == currentEid)) return false
-        local.queue = listOf(ep.lite()) + local.queue.filter { it.eid != ep.eid }
+        putFirst(ep.lite(), currentEid)
         return true
     }
     fun removeFromQueue(eid: String) { local.queue = local.queue.filter { it.eid != eid } }
-    fun moveInQueue(eid: String, delta: Int) {
-        val q = local.queue.toMutableList()
-        val i = q.indexOfFirst { it.eid == eid }
-        val j = i + delta
-        if (i < 0 || j !in q.indices) return
-        q.add(j, q.removeAt(i))
-        local.queue = q
+    fun moveToTop(eid: String, currentEid: String? = null) {
+        local.queue.firstOrNull { it.eid == eid }?.let { putFirst(it, currentEid) }
     }
-    fun clearQueue() { local.queue = emptyList() }
+
+    /** 正在播的单集在清单里排第一时，插到它后面 */
+    private fun putFirst(ep: Episode, currentEid: String?) {
+        val rest = local.queue.filter { it.eid != ep.eid }
+        val at = if (currentEid != null && rest.firstOrNull()?.eid == currentEid) 1 else 0
+        local.queue = rest.take(at) + ep + rest.drop(at)
+    }
+
+    /** 正在播的单集听完才移出，清空时保留 */
+    fun clearQueue(currentEid: String? = null) { local.queue = local.queue.filter { currentEid != null && it.eid == currentEid } }
     fun restoreQueue(items: List<Episode>) { local.queue = items.distinctBy { it.eid }.map { it.lite() } }
 
     companion object {

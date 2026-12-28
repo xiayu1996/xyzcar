@@ -480,24 +480,6 @@ class ParsingTest {
     // 以下样例结构照 2026-11 实测，内容是编的
 
     @Test
-    fun parseCategoryEpisodesFillsPodcast() {
-        val r = json.parseToJsonElement("""{"data":[
-            {"podcast":{"pid":"p9","title":"声音节目","image":{"middlePicUrl":"https://i.example/p9.jpg"},"color":{"original":"#112233","light":"#AABBCC","dark":"#001122"}},
-             "episode":{"eid":"e9","title":"一集","duration":1800,"payType":"FREE"},"readTrackInfo":{}},
-            {"podcast":{"pid":"p8","title":"付费节目"},"episode":{"eid":"e8","title":"付费一集","payType":"PAY_EPISODE"}},
-            {"podcast":{"pid":"p7","title":"没有单集"}}
-        ]}""").jsonObject
-        val eps = api.parseCategoryEpisodes(r)
-        assertEquals(listOf("e9", "e8"), eps.map { it.eid })
-        assertEquals("p9", eps[0].pid)
-        assertEquals("声音节目", eps[0].podcastTitle)
-        assertEquals("https://i.example/p9.jpg", eps[0].coverUrl)
-        assertEquals("#112233", eps[0].color?.original)
-        assertEquals(false, eps[0].paid)
-        assertEquals(true, eps[1].paid)
-    }
-
-    @Test
     fun parseCategoriesWithIcons() {
         val r = json.parseToJsonElement("""{"data":[
             {"id":"c1","name":"商业","emoji":"🏷️","icon":{"picUrl":"https://i.example/c1.png","smallPicUrl":"https://i.example/c1.png@small"}},
@@ -550,5 +532,17 @@ class ParsingTest {
     fun recommendRefreshModule() {
         val m = json.parseToJsonElement("""{"title":"为你推荐","target":[{"episode":{"eid":"e1","title":"a"}},{"episode":{"eid":"e2","title":"b"}}]}""").jsonObject
         assertEquals(listOf("e1", "e2"), api.parseModule(m)?.episodes?.map { it.eid })
+    }
+
+    @Test
+    fun shownotesImagesUseSizedCdnAndOneWidth() {
+        val u = "https://image.xyzcdn.net/abc.png"
+        assertEquals("$u?imageView2/2/w/1120/format/webp", com.ryan.xyzcar.ui.screens.shownotesImageUrl(u))
+        assertEquals("$u?x=1", com.ryan.xyzcar.ui.screens.shownotesImageUrl("$u?x=1"))
+        assertEquals("https://imagev2.xmcdn.com/a.jpg", com.ryan.xyzcar.ui.screens.shownotesImageUrl("https://imagev2.xmcdn.com/a.jpg"))
+        fun w(px: Int, col: Int) = com.ryan.xyzcar.ui.screens.shownotesImageWidth(px, androidx.compose.ui.unit.Dp(col.toFloat())).value.toInt()
+        assertEquals(listOf(560, 560, 560), listOf(w(1000, 1200), w(448, 1200), w(0, 1200)))
+        assertEquals(listOf(320, 320), listOf(w(2926, 320), w(448, 320)))
+        assertEquals(96, w(96, 1200))
     }
 }

@@ -6,6 +6,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import kotlinx.coroutines.flow.combine
 import com.ryan.xyzcar.App
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.LastPlayed
@@ -31,6 +32,8 @@ data class PlayerUi(
     val episode: Episode? = null,
     val isPlaying: Boolean = false,
     val buffering: Boolean = false,
+    /** 缓冲好就会出声；暂停时的缓冲不算 */
+    val waiting: Boolean = false,
     val resolving: Boolean = false,
     val syncingBar: Boolean = false,
     val positionMs: Long = 0,
@@ -49,7 +52,7 @@ class PlayerConnection(
     private val context: Context,
     private val onPlaybackInitiated: () -> Unit = {},
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + com.ryan.xyzcar.CrashLog.guard("player_ui"))
     private val app = App.instance
     private val coordinator = app.coordinator
     private val episodes = EpisodeReader()
@@ -83,6 +86,13 @@ class PlayerConnection(
         .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, null)
     val currentEid: StateFlow<String?> = _state.map { it.episode?.eid }
         .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, _state.value.episode?.eid)
+
+    /** 刚点过播放、还在找音频的那一集。此时 [state] 里仍是上一集 */
+    private val requestedEid = MutableStateFlow<String?>(null)
+
+    /** 已经点了播放但还没出声的单集 */
+    val loadingEid: StateFlow<String?> = combine(_state, requestedEid) { s, asked -> loadingEpisode(s, asked) }
+        .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, null)
 
     val messages = MutableStateFlow<String?>(null)
     val notice: StateFlow<SyncNotice?> = coordinator.notice
@@ -141,6 +151,7 @@ class PlayerConnection(
             episode = ep,
             isPlaying = c.isPlaying,
             buffering = c.playbackState == Player.STATE_BUFFERING,
+            waiting = c.playbackState == Player.STATE_BUFFERING && c.playWhenReady,
             resolving = coordinator.resolving.value,
             syncingBar = coordinator.syncingBar.value,
             positionMs = pos,
@@ -149,6 +160,7 @@ class PlayerConnection(
             connected = true,
             errorMessage = errorMsg,
         )
+        if (!coordinator.resolving.value && ep?.eid == requestedEid.value) requestedEid.value = null
     }
 
     fun cancelAutoNext(afterEid: String) {
@@ -190,17 +202,21 @@ class PlayerConnection(
 
     fun play(ep: Episode) {
         onPlaybackInitiated()
+        requestedEid.value = ep.eid
         coordinator.requestPlayEpisode(ep, origin = PlaybackSync.PlayOrigin.ExplicitEpisode)
     }
 
     /** 队列点播：仅在意图有效且音频可播后才回调 [onAccepted] 移除队列项 */
-    fun playFromQueue(ep: Episode, onAccepted: () -> Unit) {
+    /** 听完才移出清单，没听完换别的，它仍留在原位 */
+    fun playFromQueue(ep: Episode) {
         onPlaybackInitiated()
-        coordinator.requestPlayEpisode(ep, origin = PlaybackSync.PlayOrigin.QueueNext, onAccepted = onAccepted)
+        requestedEid.value = ep.eid
+        coordinator.requestPlayEpisode(ep, origin = PlaybackSync.PlayOrigin.QueueNext)
     }
 
     fun playAt(ep: Episode, ms: Long) {
         onPlaybackInitiated()
+        requestedEid.value = ep.eid
         coordinator.requestPlayAt(ep, ms)
     }
 
@@ -217,6 +233,7 @@ class PlayerConnection(
     }
 
     fun togglePlay() {
+        requestedEid.value = null
         val c = controller
         val ep = c?.currentMediaItem?.let { PlaybackService.resolveEpisode(it) ?: episodes.read(it) } ?: coordinator.activeSession?.episode ?: app.local.lastPlayed?.episode
         val hasActiveError = coordinator.hasActivePlaybackError(ep?.eid)
@@ -278,6 +295,13 @@ internal data class ResolvedPlaybackSnapshot(
     val episode: Episode?,
     val positionMs: Long,
 )
+
+/** 换集时播放器里还是上一集，以刚点的 [asked] 为准 */
+internal fun loadingEpisode(s: PlayerUi, asked: String?): String? = when {
+    s.resolving -> asked ?: s.episode?.eid
+    s.waiting && !s.isPlaying -> s.episode?.eid
+    else -> null
+}
 
 /** 单次 refresh 内最多读取一次 lastPlayed，避免 mediaItemCount == 0 时重复读 SharedPreferences 与 JSON 解码 */
 internal fun resolvePlaybackSnapshot(

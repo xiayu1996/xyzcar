@@ -1,6 +1,14 @@
 package com.ryan.xyzcar
 
 import com.ryan.xyzcar.data.AuthTokens
+import com.ryan.xyzcar.data.ApiQueueRemote
+import com.ryan.xyzcar.data.Episode
+import com.ryan.xyzcar.data.QueueBase
+import com.ryan.xyzcar.data.QueueOp
+import com.ryan.xyzcar.data.QueuePatchResult
+import com.ryan.xyzcar.data.QueueRemote
+import com.ryan.xyzcar.data.QueueStore
+import com.ryan.xyzcar.data.QueueSync
 import com.ryan.xyzcar.data.api.XyzApi
 import com.ryan.xyzcar.ui.screens.qrMatrix
 import kotlinx.coroutines.runBlocking
@@ -150,7 +158,7 @@ class LoginCheck {
         val spec = File(requireNotNull(System.getenv("XYZ_PROBE")) { "缺少 XYZ_PROBE" })
         val out = File(stateDir, "probe").apply { mkdirs() }
         // 不拦 create：搜索接口叫 create 但只是查询
-        val write = Regex("(update|delete|remove|add|follow|star|comment|logout|set)", RegexOption.IGNORE_CASE)
+        val write = Regex("(update|delete|remove|add|follow|star|comment|logout|set|push|patch)", RegexOption.IGNORE_CASE)
         runBlocking {
             spec.readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.forEachIndexed { i, line ->
                 val parts = line.split(" ", limit = 3)
@@ -162,6 +170,64 @@ class LoginCheck {
                     { r -> File(out, "$name.json").writeText(r.toString()); log("probe $name OK  $m $path → ${r.keys}") },
                     { e -> File(out, "$name.json").writeText("""{"error":${kotlinx.serialization.json.JsonPrimitive(e.message ?: e.toString())}}"""); log("probe $name ERR $m $path → ${e.message}") },
                 )
+            }
+        }
+    }
+
+    /** 只读：用正式同步逻辑从空清单拉取一次，任何写入都会直接报错 */
+    @Test
+    fun queue() {
+        assumeTrue(step == "queue")
+        val tokens = FileTokens(File(stateDir, "tokens.properties"))
+        require(tokens.isLoggedIn) { "还没有登录记录，请先完整跑一次 scripts/login-check.sh" }
+        val real = ApiQueueRemote(api(tokens), "xyzcar")
+        val readOnly = object : QueueRemote by real {
+            override suspend fun patch(accountId: String, base: String, ops: List<QueueOp>) = error("只读验证不允许写入")
+        }
+        val store = object : QueueStore {
+            var queue = emptyList<Episode>()
+            var base: QueueBase? = null
+            override fun queueOf(accountId: String) = queue
+            override fun queueBase(accountId: String) = base
+            override fun commitQueue(accountId: String, base: QueueBase, change: (List<Episode>) -> List<Episode>) { queue = change(queue); this.base = base }
+        }
+        val id = requireNotNull(tokens.accountId)
+        val t0 = System.currentTimeMillis()
+        val ok = runBlocking { QueueSync(store, readOnly, this, { id }).sync(id) }
+        val q = store.queue
+        log("同步 $ok，云端 ${store.base?.eids?.size} 集，显示 ${q.size} 集，查不到 ${store.base?.hidden?.size} 集，用时 ${System.currentTimeMillis() - t0} ms")
+        log("有标题 ${q.count { it.title.isNotEmpty() }}，有封面 ${q.count { it.coverUrl.isNotEmpty() }}，有音频 ${q.count { it.audioUrl.isNotEmpty() }}，付费 ${q.count { it.paid }}，已听完 ${q.count { it.finished }}")
+    }
+
+    /**
+     * 待播清单写入实测，会短暂改动账号数据，需用户同意才能跑：末尾加一集 → 核对 → 只删这一集 → 核对与原来一致。
+     * 原清单先备份到 .logincheck/，只打印数量和比对结果。
+     */
+    @Test
+    fun queueWrite() {
+        assumeTrue(step == "queue-write")
+        val tokens = FileTokens(File(stateDir, "tokens.properties"))
+        require(tokens.isLoggedIn) { "还没有登录记录，请先完整跑一次 scripts/login-check.sh" }
+        val api = api(tokens)
+        val device = "xyzcar"
+        runBlocking {
+            val before = api.pullQueue()
+            File(stateDir, "queue-backup-${System.currentTimeMillis()}.txt").writeText((listOf(before.sha) + before.eids).joinToString("\n"))
+            log("原清单 ${before.eids.size} 集，已备份")
+            val cat = api.categories().first()
+            val eid = api.categoryFeed(cat.id).items.map { it.eid }.first { it !in before.eids }
+            try {
+                val r = api.patchQueue(before.sha, listOf(QueueOp(true, eid, before.eids.size)), device)
+                log("添加：${r.javaClass.simpleName}")
+                val added = api.pullQueue()
+                log("添加后 ${added.eids.size} 集，末尾是测试单集且其余不变：${added.eids == before.eids + eid}，版本号与返回一致：${(r as? QueuePatchResult.Accepted)?.sha == added.sha}")
+            } finally {
+                val now = api.pullQueue()
+                val at = now.eids.indexOf(eid)
+                if (at >= 0) log("删除：${api.patchQueue(now.sha, listOf(QueueOp(false, eid, at)), device).javaClass.simpleName}")
+                else log("清单里没有测试单集，无需删除")
+                val after = api.pullQueue()
+                log("删除后 ${after.eids.size} 集，与原清单一致：${after.eids == before.eids}，版本号复原：${after.sha == before.sha}")
             }
         }
     }
@@ -293,6 +359,8 @@ class LoginCheck {
             "编辑精选" to { api.editorPicks(null).items.size },
             "新节目广场" to { api.newEpisodesSquare().size },
             "分类" to { api.categories().size },
+            "每日推荐" to { api.dailyCategories().also { log("每日推荐分类 ${it.size} 个") }.firstOrNull()?.let { api.categoryDaily(it.id).sumOf { d -> d.episodes.size } } ?: 0 },
+            "分类无限流" to { api.categories().firstOrNull()?.let { c -> api.categoryFeed(c.id).let { p -> p.items.size + api.categoryFeed(c.id, p.loadMoreKey).items.size } } ?: 0 },
             "分类下的节目" to { api.categories().firstOrNull()?.let { c -> api.categoryTabs(c.id).firstOrNull()?.let { t -> api.categoryPodcasts(c.id, t.id).items.size } } ?: 0 },
             "热门搜索词" to { api.searchPresets().size },
             "搜索「播客」" to { api.search("播客").first.let { it.podcasts.size + it.episodes.size } },
