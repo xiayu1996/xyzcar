@@ -10,6 +10,8 @@
 ./gradlew assembleRelease      # 正式包，需要 signing/ 目录
 ```
 
+连不上 `dl.google.com` 时，Gradle 会一直等待。依赖已缓存过的话，在 `local.properties` 写 `gradle.offline=true` 就只用本机缓存；升级依赖时改回 `false`。
+
 调试包有演示模式，不登录也能看到界面，适合截图：
 
 ```bash
@@ -91,3 +93,28 @@ git tag v<版本> && git push origin v<版本>
 ## 提交规范
 
 见 `.claude/rules/git-commit.md`。clone 后执行一次 `git config core.hooksPath .githooks`。
+
+## 排查闪退
+
+覆盖安装后打开「我的 → 车机信息」（页脚），看「异常退出」，再保存报告或扫码下载。不要卸载重装，旧的崩溃记录会丢。
+
+报告从上到下：
+
+| 段落 | 内容 |
+| --- | --- |
+| `device` | 系统、屏幕、内存、分屏支持 |
+| `exits` | 系统记录的最近 16 次退出，竖线后是退出前的状态：版本、运行分钟数、前后台（`fg` / `bg`）、播放状态、内存、页面 |
+| `crashes` | 最近 3 次崩溃堆栈，每层原因都保留 |
+| `log` | 操作时间线：`start` 启动、`exit` 上次怎么退出的、`state` 页面 / 前后台 / 播放变化、`mem` 播放中每 5 分钟的内存、`error` 被兜底的后台错误 |
+
+常见 `exits`：
+
+| 记录 | 含义 | 先看 |
+| --- | --- | --- |
+| `low_memory`，或 `signaled status=9` | 被系统回收 | `mem` 是否一路上涨，`free` 是否很低 |
+| `anr` | 界面卡死 | `anr main thread` |
+| `crash` | 代码出错 | `crashes` |
+| `crash_native` | 底层崩溃 | `native crash` 的线程和库 |
+| `user_requested` | 被强行停止，可能是车机清理后台 | 当时是否在后台播放 |
+
+有启动记录、前面却没有 `exit`，多半是整车断电。
