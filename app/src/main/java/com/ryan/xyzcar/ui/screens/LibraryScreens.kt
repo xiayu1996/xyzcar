@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -55,7 +54,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewModelScope
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.ryan.xyzcar.ui.components.lifted
+import com.ryan.xyzcar.ui.components.rememberLiftedRow
+import com.ryan.xyzcar.ui.components.ChipGroup
+import com.ryan.xyzcar.ui.components.rowMotion
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
@@ -155,7 +158,7 @@ fun SearchScreen(vm: AppViewModel) {
     val st = vm.holder("tab:Search:state") { SearchState() }
     val presets = vm.loadHolder("tab:Search:presets") { _ -> vm.repo.searchPresets() }
     LaunchedEffect(Unit) { presets.ensureLoaded() }
-    val scope = vm.viewModelScope
+    val scope = vm.uiScope
     val focus = LocalFocusManager.current
     fun go(k: String) { focus.clearFocus(); st.search(vm, scope, k) }
 
@@ -233,7 +236,7 @@ private fun LazyListScope.searchEpisodeSection(
             ep,
             onOpen = { actions.open(ep) },
             onPlay = { actions.play(ep) },
-            onEnqueue = { actions.enqueue(ep) },
+            onEnqueue = { actions.toggleQueued(ep) },
             playing = playingEid == ep.eid,
             currentEid = currentEid,
             highlightWords = words,
@@ -251,7 +254,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
     val queuedEids = remember(queue) { queue.mapTo(HashSet()) { it.eid } }
     val words = result.highlight.ifEmpty { listOf(st.submitted) }
     Column(Modifier.fillMaxSize()) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+        ChipGroup(Modifier.padding(bottom = 8.dp), spacing = 12.dp) {
             SearchTab.entries.forEach { t -> Chip(t.label, selected = st.tab == t) { st.tab = t } }
         }
         AnimatedContent(st.tab, transitionSpec = { fadeIn(tween(250)) togetherWith fadeOut(tween(150)) }, label = "searchTab") { tab ->
@@ -303,7 +306,7 @@ private fun SearchResults(vm: AppViewModel, st: SearchState, result: SearchResul
                                 ep,
                                 onOpen = { actions.open(ep) },
                                 onPlay = { actions.play(ep) },
-                                onEnqueue = { actions.enqueue(ep) },
+                                onEnqueue = { actions.toggleQueued(ep) },
                                 playing = playingEid == ep.eid,
                                 currentEid = currentEid,
                                 highlightWords = words,
@@ -343,25 +346,11 @@ private fun HistoryListeningEmptyBox(
     onShowAll: () -> Unit,
     onLoadMore: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    com.ryan.xyzcar.ui.components.StateBox(
+        if (end) "暂无正在听的单集" else "已加载的 $loadedCount 条记录中暂无正在听的单集",
     ) {
-        Text(
-            if (end) "暂无正在听的单集" else "已加载的 $loadedCount 条记录中暂无正在听的单集",
-            style = MaterialTheme.typography.titleMedium,
-            color = Xyz.sub,
-        )
-        Spacer(Modifier.height(Dims.gap))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            BigButton("查看全部", onClick = onShowAll)
-            if (!end) {
-                BigButton("加载更多", secondary = true, onClick = onLoadMore)
-            }
-        }
+        BigButton("查看全部", onClick = onShowAll)
+        if (!end) BigButton("加载更多", secondary = true, onClick = onLoadMore)
     }
 }
 
@@ -389,7 +378,7 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
     ScreenHeader("收听历史", onBack) {
         RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !h.loading) { h.refresh() }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+    ChipGroup(Modifier.padding(bottom = 8.dp), spacing = 12.dp) {
         Chip("全部", selected = !st.listeningOnly) { st.listeningOnly = false }
         Chip("正在听", selected = st.listeningOnly) { st.listeningOnly = true }
     }
@@ -428,11 +417,11 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
                         ep,
                         onOpen = { actions.open(ep) },
                         onPlay = { actions.play(ep) },
-                        onEnqueue = { actions.enqueue(ep) },
+                        onEnqueue = { actions.toggleQueued(ep) },
                         playing = playingEid == ep.eid,
                         currentEid = currentEid,
                         queued = ep.eid in queuedEids,
-                        modifier = Modifier.animateItem(),
+                        modifier = rowMotion(),
                     )
                 }
             }
@@ -442,24 +431,42 @@ fun HistoryScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
 
 @Composable
 fun QueueScreen(vm: AppViewModel, onBack: (() -> Unit)?) {
-    val q by vm.repo.queueFlow.collectAsState()
+    val all by vm.repo.queueFlow.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
+    val q = remember(all, currentEid) { all.filter { it.eid != currentEid } }
+    val sync = com.ryan.xyzcar.App.instance.queueSync
+    val syncState by sync.state.collectAsState()
+    LaunchedEffect(Unit) { sync.refresh(com.ryan.xyzcar.data.QueueSync.OPEN_INTERVAL_MS) }
+    val failed = syncState == com.ryan.xyzcar.data.QueueSyncState.Failed
 
     ScreenHeader("播放列表", onBack) {
         if (q.isNotEmpty()) BigButton("清空", secondary = true) { vm.clearQueueWithUndo() }
     }
-    Swap(if (q.isEmpty()) 0 else 1, Modifier.fillMaxSize()) { phase ->
-        if (phase == 0) {
+    val phase = when {
+        q.isNotEmpty() -> 1
+        syncState == com.ryan.xyzcar.data.QueueSyncState.Running -> 2
+        failed -> 3
+        else -> 0
+    }
+    Swap(phase, Modifier.fillMaxSize()) { p ->
+        if (p == 0) {
             EmptyBox("暂无待播单集")
+        } else if (p == 2) {
+            SkeletonRows()
+        } else if (p == 3) {
+            ErrorBox("播放列表加载失败") { sync.refresh(0L) }
         } else {
-            LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
+            val list = rememberLazyListState()
+            val lift = rememberLiftedRow()
+            LazyColumn(state = list, contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.fillMaxSize()) {
                 itemsIndexed(q, key = { _, ep -> ep.eid }) { i, ep ->
-                    Box(Modifier.animateItem()) {
+                    Box(Modifier.lifted(lift.eid == ep.eid, Xyz.card, Dims.radius).then(rowMotion())) {
                         QueueRow(
                             ep = ep,
                             first = i == 0,
                             onOpen = { vm.push(Route.EpisodeDetail(ep)) },
-                            onPlay = { vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
-                            onTop = { vm.repo.moveInQueue(ep.eid, -i) },
+                            onPlay = { vm.player.playFromQueue(ep) },
+                            onTop = { lift.lift(ep.eid, list); vm.repo.moveToTop(ep.eid, currentEid) },
                             onRemove = { vm.repo.removeFromQueue(ep.eid) },
                         )
                     }

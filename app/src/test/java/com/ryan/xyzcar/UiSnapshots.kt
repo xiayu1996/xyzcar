@@ -23,7 +23,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -67,10 +66,15 @@ import com.ryan.xyzcar.ui.CarDisplayScale
 import com.ryan.xyzcar.ui.ContentScale
 import com.ryan.xyzcar.ui.NavRail
 import com.ryan.xyzcar.ui.Tab
+import com.ryan.xyzcar.ui.components.AppToast
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Chip
 import com.ryan.xyzcar.ui.components.Cover
+import com.ryan.xyzcar.ui.components.EmptyBox
 import com.ryan.xyzcar.ui.components.EpisodeRow
+import com.ryan.xyzcar.ui.components.ErrorBanner
+import com.ryan.xyzcar.ui.components.ErrorBox
+import com.ryan.xyzcar.ui.components.FloatingActionNotice
 import com.ryan.xyzcar.ui.components.FullPlayer
 import com.ryan.xyzcar.ui.components.MiniPlayer
 import com.ryan.xyzcar.ui.components.PlayerActions
@@ -147,7 +151,8 @@ class UiSnapshots {
     private fun config(night: Boolean, portrait: Boolean = false, widthPx: Int = 1920) = DeviceConfig.PIXEL_C.copy(
         screenWidth = if (portrait) 1080 else widthPx, screenHeight = if (portrait) 1920 else 900, xdpi = 240, ydpi = 240,
         density = ResDensity.HIGH, softButtons = false,
-        orientation = if (portrait) ScreenOrientation.PORTRAIT else ScreenOrientation.LANDSCAPE,
+        // 窗口竖长时要写明方向，否则宽高会被对调
+        orientation = if (portrait || widthPx < 900) ScreenOrientation.PORTRAIT else ScreenOrientation.LANDSCAPE,
         nightMode = if (night) NightMode.NIGHT else NightMode.NOTNIGHT,
     )
 
@@ -251,6 +256,78 @@ class UiSnapshots {
     }
 
     @Composable
+    private fun Categories() {
+        DiscoverTopBar(mode = DiscoverMode.Categories, refreshing = false, onSelectMode = {}, onRefresh = {})
+        com.ryan.xyzcar.ui.screens.CategoryGrid(DemoData.categoryEntries()) {}
+    }
+
+    @Test fun categoryGridLight() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot { XyzCarTheme(ThemeMode.Light) { Landscape(Tab.Discover) { Categories() } } }
+    }
+
+    @Test fun categoryDetailDark() {
+        paparazzi.unsafeUpdateConfig(config(night = true))
+        val entry = DemoData.categoryEntries().last { it.dailyId != null }
+        shot {
+            XyzCarTheme(ThemeMode.Dark) {
+                Landscape(Tab.Discover) {
+                    com.ryan.xyzcar.ui.screens.CategoryDetailHeader(entry) {}
+                    com.ryan.xyzcar.ui.screens.CategorySectionHeader(com.ryan.xyzcar.data.CategoryItem.Header("12.28", "今天"))
+                    androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
+                        columns = androidx.compose.foundation.lazy.grid.GridCells.Adaptive(440.dp),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(20.dp),
+                    ) { items(6) { i -> RecommendCard(eps[i], i == 1, {}, {}) } }
+                }
+            }
+        }
+    }
+
+    /** 横图、竖图、方图、小图同宽左对齐，按原比例显示，不加灰边 */
+    /** 中英混排、小标题、链接、时间戳；上半是详情页，下半是播放页的大字号 */
+    @Test fun shownotesText() {
+        paparazzi.unsafeUpdateConfig(tall(1500))
+        val ep = sampleEpisode.copy(
+            shownotes = "<h3>本期内容</h3><p>这一期我们请来做大模型推理的朋友，聊聊 OpenAI 和 Anthropic 最近的进展，也聊聊为什么同一个 Transformer 能长出这么多不同的产品，以及普通人该怎么用好它们。</p>" +
+                "<p>Attention Is All You Need is still worth reading in 2026.</p><p>第二段只有中文，用来看段落之间和行与行之间的距离是不是一致。</p>" +
+                "<h3>延伸阅读</h3><p>论文 <a href=\"https://arxiv.org/abs/1706.03762\">arxiv.org/abs/1706.03762</a>，以及《深度学习入门》。</p>",
+        )
+        val view = @androidx.compose.runtime.Composable { glass: Boolean, level: Int ->
+            com.ryan.xyzcar.ui.screens.ShownotesView(
+                ep, emptyList(), androidx.compose.runtime.remember { androidx.compose.runtime.mutableLongStateOf(0L) }, 0L, false,
+                androidx.compose.ui.graphics.Color(0xFF18D3D3), darkGlass = glass,
+                onSeek = {}, onOpenPodcast = {}, onOpenEpisode = {}, sizeLevel = level,
+            )
+        }
+        shot { XyzCarTheme(ThemeMode.Light) { Column(Modifier.fillMaxSize().background(Xyz.bg)) {
+            Column(Modifier.padding(24.dp)) { view(false, 1) }
+            Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0xFF1C4A4E)).padding(24.dp)) { view(true, 2) }
+        } } }
+    }
+
+    @Test fun shownotesImages() {
+        paparazzi.unsafeUpdateConfig(tall(2600))
+        val sizes = mapOf("wide" to (1000 to 666), "tall" to (800 to 1010), "pano" to (1270 to 526), "emoji" to (96 to 96))
+        val cover: (String) -> androidx.compose.ui.graphics.ImageBitmap? = { url ->
+            sizes[url.substringAfterLast('/')]?.let { (w, h) ->
+                android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6FA08B.toInt()) }.asImageBitmap()
+            }
+        }
+        val ep = sampleEpisode.copy(shownotes = sizes.keys.joinToString("") { "<p>配图：$it</p><img src=\"https://img.example/$it\">" })
+        paparazzi.snapshot {
+            CompositionLocalProvider(com.ryan.xyzcar.ui.components.LocalCoverOverride provides cover) {
+                XyzCarTheme(ThemeMode.Light) {
+                    Column(Modifier.fillMaxSize().background(Xyz.bg).padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        com.ryan.xyzcar.ui.screens.ShownotesView(
+                            ep, emptyList(), androidx.compose.runtime.remember { androidx.compose.runtime.mutableLongStateOf(0L) }, 0L, false, Xyz.accent, false, {}, {}, {},
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun Updates() {
         SubscriptionsTopBar(
             view = SubsView.Feed,
@@ -268,7 +345,7 @@ class UiSnapshots {
             horizontalArrangement = Arrangement.spacedBy(28.dp),
         ) {
             val list = eps.take(8).mapIndexed { i, e -> if (i == 0) e.copy(progressSec = e.durationSec / 3) else e }
-            items(list.size) { i -> EpisodeRow(list[i], {}, {}, {}, playing = i == 1) }
+            items(list.size) { i -> EpisodeRow(list[i], {}, {}, {}, playing = i == 1, queued = i == 2) }
         }
     }
 
@@ -346,7 +423,6 @@ class UiSnapshots {
                 MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") {}
                 com.ryan.xyzcar.ui.screens.MeGroupTitle("应用与设备")
                 MenuRow(Icons.Filled.SystemUpdate, "检查更新", BuildConfigInfo.VERSION) {}
-                MenuRow(Icons.Filled.DirectionsCar, "车机信息") {}
             }
             Column(Modifier.weight(1f)) {
                 Text("外观", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(bottom = 14.dp))
@@ -355,6 +431,7 @@ class UiSnapshots {
                 }
                 Text("显示大小", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
                 TickSlider(2, com.ryan.xyzcar.data.SIZE_LABELS) {}
+                com.ryan.xyzcar.ui.screens.MotionSettings(true) {}
             }
         }
     }
@@ -398,11 +475,11 @@ class UiSnapshots {
                         onUpdate = {},
                         onSkip = {},
                     )
-                    MenuRow(Icons.Filled.DirectionsCar, "车机信息") {}
                     MenuRow(Icons.AutoMirrored.Filled.Logout, "退出登录") {}
                     InfoRow("版本", BuildConfigInfo.VERSION)
                     InfoRow("源码地址", "github.com/xiayu1996/xyzcar", link = true) {}
                     InfoRow("许可协议", "PolyForm 非商用 1.0.0")
+                    InfoRow("车机信息", "查看与导出报告", link = true) {}
                 }
                 Column(Modifier.weight(1f)) {
                     Text("外观", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(bottom = 14.dp))
@@ -411,6 +488,7 @@ class UiSnapshots {
                     }
                     Text("显示大小", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp))
                     TickSlider(2, com.ryan.xyzcar.data.SIZE_LABELS) {}
+                com.ryan.xyzcar.ui.screens.MotionSettings(true) {}
                     Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text, modifier = Modifier.padding(top = 36.dp, bottom = 12.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
                         com.ryan.xyzcar.ui.components.CarToggleCard("播完自动连播", "听完后自动接着播下一集或未听完的单集", true, {})
@@ -551,11 +629,16 @@ class UiSnapshots {
         } } }
     }
 
+    private val sampleExits = listOf(
+        com.ryan.xyzcar.data.ExitLog.Recent(1_766_890_920_000L, "内存不足，被系统关闭", "播放中 · 在后台"),
+        com.ryan.xyzcar.data.ExitLog.Recent(1_766_801_340_000L, "程序出错", "IllegalArgumentException @ DiscoverScreens.kt:460"),
+    )
+
     /** 比亚迪相关段落只在车上出现，截图里没有 */
     @Test fun diagnosticsFullPage() {
         paparazzi.unsafeUpdateConfig(tall(1300))
         shot { XyzCarTheme(ThemeMode.Light) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
-            Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}) }
+            Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}, exits = sampleExits) }
         } } }
     }
 
@@ -568,7 +651,7 @@ class UiSnapshots {
             ),
         )
         shot { XyzCarTheme(ThemeMode.Dark) { androidx.compose.material3.Surface(color = Xyz.bg, contentColor = Xyz.text) {
-            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}) }
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) { com.ryan.xyzcar.ui.screens.DiagnosticsScreen(onBack = {}, exits = sampleExits) }
         } } }
     }
 
@@ -649,9 +732,57 @@ class UiSnapshots {
         }
     }
 
+    @Composable
+    private fun Reading(pane: PlayerPane = PlayerPane.Transcript, size: Int = 1) = FullPlayer(
+        playing.copy(positionMs = 747_000), noop, queue = eps.take(4), pane = pane, focused = true,
+        transcript = TranscriptUi.Ready(DemoData.transcript()), transcriptSize = size,
+    )
+
+    @Test fun playerFocus() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot { XyzCarTheme(ThemeMode.Light) { Reading() } }
+    }
+
+    @Test fun playerFocusNotes() {
+        paparazzi.unsafeUpdateConfig(config(night = false))
+        shot { XyzCarTheme(ThemeMode.Light) { Reading(PlayerPane.Notes) } }
+    }
+
+    @Test fun playerFocusHalf() {
+        paparazzi.unsafeUpdateConfig(config(night = false, widthPx = 960))
+        shot { XyzCarTheme(ThemeMode.Light) { Reading() } }
+    }
+
+    @Test fun playerFocusNarrow() {
+        paparazzi.unsafeUpdateConfig(config(night = false, widthPx = 630))
+        shot { XyzCarTheme(ThemeMode.Light) { Reading() } }
+    }
+
     @Test fun playerNotes() {
         paparazzi.unsafeUpdateConfig(config(night = false))
         shot { XyzCarTheme(ThemeMode.Light) { FullPlayer(playing.copy(positionMs = 2_600_000), noop, queue = eps.take(4), pane = PlayerPane.Notes) } }
+    }
+
+    /** 整页错误 / 空态、页内横条、悬浮卡、轻提示的图标与文字比例一致 */
+    @Test fun notices() {
+        paparazzi.unsafeUpdateConfig(tall(1080))
+        shot {
+            XyzCarTheme(ThemeMode.Light) {
+                Column(
+                    Modifier.fillMaxSize().background(Xyz.bg).padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row {
+                        Box(Modifier.weight(1f)) { ErrorBox("网络连接失败，请稍后重试") {} }
+                        Box(Modifier.weight(1f)) { EmptyBox("暂无待播单集") }
+                    }
+                    ErrorBanner("完整详情加载失败", onRetry = {}, hint = "网络连接失败，请稍后重试")
+                    FloatingActionNotice("无法加载节目，请检查网络", "重试", {}, {}, isError = true)
+                    AppToast("已加入播放列表：Vol.48 示例节目")
+                }
+            }
+        }
     }
 
     @Test fun playerTimeline() {

@@ -60,6 +60,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
+import com.ryan.xyzcar.ui.components.ChipGroup
+import com.ryan.xyzcar.ui.components.cellMotion
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
@@ -127,19 +129,21 @@ internal fun SubscriptionsTopBar(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
             ) {
-                if (compact) {
-                    val arrowIcon = if (filterSheetOpen && view == SubsView.Feed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore
-                    Chip(filter.label, selected = view == SubsView.Feed, icon = arrowIcon) {
-                        if (view != SubsView.Feed) onSelectFilter(filter) else onToggleFilterSheet()
+                ChipGroup {
+                    if (compact) {
+                        val arrowIcon = if (filterSheetOpen && view == SubsView.Feed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore
+                        Chip(filter.label, selected = view == SubsView.Feed, icon = arrowIcon) {
+                            if (view != SubsView.Feed) onSelectFilter(filter) else onToggleFilterSheet()
+                        }
+                        Chip("节目", selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
+                    } else {
+                        SubsFeedFilter.entries.forEach { f ->
+                            Chip(f.label, selected = view == SubsView.Feed && filter == f) { onSelectFilter(f) }
+                        }
+                        Box(Modifier.width(1.dp).height(28.dp).background(x.border))
+                        val showsLabel = if (showsCountText != null) "节目 · $showsCountText" else "节目"
+                        Chip(showsLabel, selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
                     }
-                    Chip("节目", selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
-                } else {
-                    SubsFeedFilter.entries.forEach { f ->
-                        Chip(f.label, selected = view == SubsView.Feed && filter == f) { onSelectFilter(f) }
-                    }
-                    Box(Modifier.width(1.dp).height(28.dp).background(x.border))
-                    val showsLabel = if (showsCountText != null) "节目 · $showsCountText" else "节目"
-                    Chip(showsLabel, selected = view == SubsView.Shows, icon = Icons.Filled.Layers) { onSelectShows() }
                 }
                 Spacer(Modifier.weight(1f))
                 RoundIconButton(Icons.Filled.Refresh, "刷新", plain = true, enabled = !refreshing, onClick = onRefresh)
@@ -246,25 +250,11 @@ private fun SubscriptionsTodoEmptyBox(
     onShowAll: () -> Unit,
     onLoadMore: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    com.ryan.xyzcar.ui.components.StateBox(
+        if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
     ) {
-        Text(
-            if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
-            style = MaterialTheme.typography.titleMedium,
-            color = Xyz.sub,
-        )
-        Spacer(Modifier.height(Dims.gap))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            BigButton("查看全部", onClick = onShowAll)
-            if (!end) {
-                BigButton("加载更多", secondary = true, onClick = onLoadMore)
-            }
-        }
+        BigButton("查看全部", onClick = onShowAll)
+        if (!end) BigButton("加载更多", secondary = true, onClick = onLoadMore)
     }
 }
 
@@ -404,7 +394,7 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                                 items(shows.items, key = { it.pid }) { p ->
                                     Column(
                                         Modifier
-                                            .animateItem()
+                                            .then(cellMotion())
                                             .padding(bottom = 20.dp)
                                             .clip(RoundedCornerShape(Dims.radius))
                                             .pressable { vm.push(Route.PodcastDetail(p.pid)) }
@@ -484,11 +474,11 @@ fun SubscriptionsScreen(vm: AppViewModel) {
                                     ep,
                                     onOpen = { actions.open(ep) },
                                     onPlay = { actions.play(ep) },
-                                    onEnqueue = { actions.enqueue(ep) },
+                                    onEnqueue = { actions.toggleQueued(ep) },
                                     playing = playingEid == ep.eid,
                                     currentEid = currentEid,
                                     queued = ep.eid in queuedEids,
-                                    modifier = Modifier.animateItem(),
+                                    modifier = cellMotion(),
                                 )
                             }
                         }

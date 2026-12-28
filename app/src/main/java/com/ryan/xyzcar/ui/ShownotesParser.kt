@@ -10,6 +10,8 @@ object ShownotesParser {
         data class Image(val url: String) : ContentBlock
     }
 
+    private const val FOLD_MIN_CHARS = 120
+    private const val FOLD_PREVIEW_CHARS = 160
     private val regex = Regex("""(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])""")
     private val blockBreak = Regex("""<(?:br\s*/?|/p|/div|/li|/h[1-6])[^>]*>""", RegexOption.IGNORE_CASE)
     private val htmlTag = Regex("""<[^>]+>""")
@@ -50,6 +52,14 @@ object ShownotesParser {
         val tail = source.substring(cursor)
         if (plainText(tail).isNotEmpty()) blocks += ContentBlock.RichText(tail)
         return blocks
+    }
+
+    /** 简介折叠时的摘要；内容很短且没有图片时返回 null，不需要折叠 */
+    fun foldPreview(blocks: List<ContentBlock>): String? {
+        val text = blocks.filterIsInstance<ContentBlock.RichText>().joinToString(" ") { plainText(it.html).replace('\n', ' ') }.trim()
+        val images = blocks.count { it is ContentBlock.Image }
+        if (images == 0 && text.length <= FOLD_MIN_CHARS) return null
+        return text.take(FOLD_PREVIEW_CHARS).ifEmpty { "$images 张图片" }
     }
 
     fun timestamps(text: String): List<Stamp> = regex.findAll(text).mapNotNull { m ->

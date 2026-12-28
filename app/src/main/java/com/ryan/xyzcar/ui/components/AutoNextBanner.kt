@@ -281,19 +281,11 @@ fun AppToast(message: String, modifier: Modifier = Modifier) {
             .card(shape, floatingSurfaceColor(palette), floatingShadowColor(palette), floatingBorderColor(palette), elevation = 16.dp)
             .padding(start = 14.dp, end = 24.dp, top = 12.dp, bottom = 12.dp),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(badgeBg),
-        ) {
-            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))
-        }
+        NoticeBadge(icon, tint = iconTint, background = badgeBg)
         Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 headline,
-                style = MaterialTheme.typography.titleSmall.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                style = MaterialTheme.typography.titleSmall,
                 color = palette.text,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = if (detail != null) 1 else 2,
@@ -302,7 +294,7 @@ fun AppToast(message: String, modifier: Modifier = Modifier) {
             if (detail != null) {
                 Text(
                     detail,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 17.sp, lineHeight = 22.sp),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = palette.sub,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -324,12 +316,14 @@ fun FloatingActionNotice(
     onDismiss: () -> Unit,
     icon: ImageVector = Icons.Outlined.Info,
     isUndo: Boolean = false,
+    isError: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = floatingPalette()
     val shape = RoundedCornerShape(28.dp)
-    val badgeBg = if (isUndo) palette.accentFill else palette.fill
-    val badgeTint = if (isUndo) palette.accent else palette.accentText
+    val errTint = if (palette.dark) Color(0xFFFF8A80) else Color(0xFFD14343)
+    val badgeBg = when { isError -> errTint.copy(alpha = 0.14f); isUndo -> palette.accentFill; else -> palette.fill }
+    val badgeTint = when { isError -> errTint; isUndo -> palette.accent; else -> palette.accentText }
     val onAccent = if (palette.dark) Color(0xFF06212E) else Color.White
     // 颠簸行车防误触：撤销条点卡身同样执行撤销，仅右侧 × 关闭；同步提示条卡身不响应关闭
     val cardModifier = modifier
@@ -343,44 +337,14 @@ fun FloatingActionNotice(
         modifier = cardModifier,
     ) {
         if (actionLabel != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 96.dp, minHeight = Dims.touch)
-                    .clip(RoundedCornerShape(50))
-                    .background(palette.accent)
-                    .pressable(pressedScale = 0.94f, onClick = onAction)
-                    .padding(horizontal = 24.dp),
-            ) {
-                Text(
-                    actionLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = onAccent,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
+            NoticeAction(actionLabel, content = onAccent, container = palette.accent, onClick = onAction)
         }
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(badgeBg),
-        ) {
-            Icon(
-                if (isUndo) Icons.Filled.History else icon,
-                contentDescription = null,
-                tint = badgeTint,
-                modifier = Modifier.size(20.dp),
-            )
-        }
+        NoticeBadge(when { isError -> Icons.Outlined.ErrorOutline; isUndo -> Icons.Filled.History; else -> icon }, tint = badgeTint, background = badgeBg)
         Text(
             message,
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 20.sp, lineHeight = 26.sp),
+            style = MaterialTheme.typography.titleSmall,
             color = palette.text,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).padding(vertical = 8.dp),
         )
@@ -391,7 +355,7 @@ fun FloatingActionNotice(
                 .clip(CircleShape)
                 .pressable(pressedScale = 0.9f, onClick = onDismiss),
         ) {
-            Icon(Icons.Filled.Close, contentDescription = "关闭提示", tint = palette.sub, modifier = Modifier.size(20.dp))
+            Icon(Icons.Filled.Close, contentDescription = "关闭提示", tint = palette.sub, modifier = Modifier.size(24.dp))
         }
     }
 }

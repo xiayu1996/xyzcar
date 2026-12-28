@@ -14,7 +14,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ryan.xyzcar.App
+import com.ryan.xyzcar.CrashLog
 import com.ryan.xyzcar.data.AuthExpiryNotice
+import com.ryan.xyzcar.data.CategoryEntry
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.Page
 import com.ryan.xyzcar.data.Podcast
@@ -25,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
@@ -43,7 +46,7 @@ sealed class Route(val key: String) {
     data class PodcastDetail(val pid: String) : Route("pod:$pid")
     data class EpisodeDetail(val episode: Episode) : Route("ep:${episode.eid}")
     data class TopListRoute(val category: String, val title: String) : Route("top:$category")
-    data class CategoryDetail(val id: String, val name: String) : Route("cat:$id")
+    data class CategoryDetail(val entry: CategoryEntry) : Route("cat:${entry.key}")
     data object EditorPicks : Route("picks")
     data object History : Route("history")
     data object Queue : Route("queue")
@@ -314,9 +317,11 @@ class PagedHolder<T>(
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val app = App.instance
     val repo = app.repo
+    /** 比 viewModelScope 多一层兜底：漏接的错误只记日志，不闪退 */
+    val uiScope = viewModelScope + CrashLog.guard("ui")
     val player = PlayerConnection(application, onPlaybackInitiated = ::onPlaybackInitiated)
     val authController = AuthSessionController(
-        scope = viewModelScope,
+        scope = uiScope,
         createQr = { repo.api.createLoginQr() },
         pollQr = { id, commit -> repo.api.pollLoginQr(id, commit) },
         onConfirmed = ::onLoggedIn,
@@ -364,6 +369,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val accountId: String?,
         val demo: Boolean,
         val items: List<Episode>,
+        val clearedCount: Int = items.size,
     )
 
     internal class QueueUndoController(
@@ -385,7 +391,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val snapshot = readQueue()
             if (snapshot.isEmpty()) return false
             clearQueue()
-            pending = QueueClearUndo(++seq, accountId, demo, snapshot)
+            pending = QueueClearUndo(++seq, accountId, demo, snapshot, snapshot.size - readQueue().size)
             return true
         }
 
@@ -410,7 +416,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         isDemo = { repo.demo },
         isSwitching = { switching?.isActive == true },
         readQueue = { repo.queue },
-        clearQueue = { repo.clearQueue() },
+        clearQueue = { repo.clearQueue(player.currentEid.value) },
         restoreQueue = { repo.restoreQueue(it) },
     )
     val pendingUndoClear: QueueClearUndo? get() = queueUndo.pending
@@ -447,6 +453,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     var themeMode by mutableStateOf(com.ryan.xyzcar.ui.theme.ThemeMode.of(app.local.themeMode))
         private set
+    var richMotion by mutableStateOf(app.local.richMotion)
+        private set
+    fun updateRichMotion(on: Boolean) { richMotion = on; app.local.richMotion = on }
     fun updateTheme(m: com.ryan.xyzcar.ui.theme.ThemeMode) { themeMode = m; app.local.themeMode = m.key }
 
     var autoUpdate by mutableStateOf(app.local.autoUpdate)
@@ -465,7 +474,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun consumePendingAutoInstall() { pendingAutoInstall = null }
     private var updateJob: Job? = null
     private val fallbackCopier = FallbackInstallCopier(
-        scope = viewModelScope,
+        scope = uiScope,
         getState = { update },
         setState = { update = it },
         onMessage = { player.messages.value = it },
@@ -480,7 +489,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             fallbackCopier.invalidate()
             update = UpdateState.Checking
         }
-        updateJob = viewModelScope.launch {
+        updateJob = uiScope.launch {
             val r = runCatching { withContext(Dispatchers.IO) { app.updater.check(BuildConfig.VERSION_NAME) } }
             r.onSuccess { rel ->
                 app.local.lastUpdateCheck = System.currentTimeMillis()
@@ -525,7 +534,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (updateJob?.isActive == true) return
         fallbackCopier.invalidate()
-        updateJob = viewModelScope.launch { startDownload(rel, autoLaunch = autoLaunch, notifyReady = false) }
+        updateJob = uiScope.launch { startDownload(rel, autoLaunch = autoLaunch, notifyReady = false) }
     }
 
     private suspend fun startDownload(rel: Updater.Release, autoLaunch: Boolean, notifyReady: Boolean) {
@@ -613,6 +622,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         else com.ryan.xyzcar.ui.components.PlayerPane.Transcript,
     )
 
+    var playerFocused by mutableStateOf(app.local.playerFocused)
+        private set
+    fun updatePlayerFocused(on: Boolean) { playerFocused = on; app.local.playerFocused = on }
+
     var transcriptSize by mutableStateOf(app.local.transcriptSize)
         private set
     fun cycleTranscriptSize() {
@@ -636,6 +649,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val stack = mutableStateListOf<Route>(Route.Home(Tab.Subscriptions))
     val current: Route get() = stack.last()
+    /** 写进日志的当前页面，节目和单集只留 id 前 8 位 */
+    val pageTag: String get() = when {
+        !loggedIn -> "login"
+        playerExpanded -> "player:${playerPane.name}"
+        else -> stack.last().key.let { it.substringBefore(':') + it.substringAfter(':', "").take(8).let { id -> if (id.isEmpty()) "" else ":$id" } }
+    }
+
     val currentTab: Tab get() = (stack.first() as? Route.Home)?.tab ?: Tab.Subscriptions
     var navDir by mutableStateOf(NavDir.Forward)
         private set
@@ -663,10 +683,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun <T : Any> loadHolder(key: String, loader: suspend (Boolean) -> T): LoadHolder<T> =
-        holder(key) { LoadHolder(viewModelScope, ::onAuthExpired, loader) }
+        holder(key) { LoadHolder(uiScope, ::onAuthExpired, loader) }
 
     fun <T> pagedHolder(key: String, id: (T) -> String, loader: suspend (JsonElement?) -> Page<T>): PagedHolder<T> =
-        holder(key) { PagedHolder(viewModelScope, ::onAuthExpired, id, loader) }
+        holder(key) { PagedHolder(uiScope, ::onAuthExpired, id, loader) }
 
     fun selectTab(tab: Tab) {
         if (stack.size == 1 && currentTab == tab) return
@@ -695,7 +715,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** 等退场动画播完再丢：动画期间旧页面仍在重组，立即丢会闪骨架屏并多发一次请求 */
     private fun dropLater(keys: List<String>) {
         if (keys.isEmpty()) return
-        viewModelScope.launch {
+        uiScope.launch {
             kotlinx.coroutines.delay(1_000)
             keys.filter { k -> stack.none { it.key == k } }.forEach { dropRouteHolders(it) }
         }
@@ -714,7 +734,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         // 迁移来的账号缺 uid / 昵称：补取一次，账号列表才有名字，过期重扫也能并回原账号
-        if (loggedIn && repo.accounts().any { it.id == repo.accountId && it.uid.isEmpty() }) viewModelScope.launch {
+        if (loggedIn && repo.accounts().any { it.id == repo.accountId && it.uid.isEmpty() }) uiScope.launch {
             runCatching { repo.profile() }
             refreshAccounts()
         }
@@ -723,7 +743,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun changeAccount(id: String?, after: () -> Unit = {}) {
         if (switching?.isActive == true) return
         dismissUndoClear()
-        switching = viewModelScope.launch {
+        switching = uiScope.launch {
             val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()
             repo.switchAccount(id)
@@ -754,7 +774,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun openPodcast(pid: String) { playerExpanded = false; push(Route.PodcastDetail(pid)) }
 
     fun openEpisodeById(eid: String) {
-        viewModelScope.launch {
+        uiScope.launch {
             runCatching { repo.episode(eid) }
                 .onSuccess { playerExpanded = false; push(Route.EpisodeDetail(it)) }
                 .onFailure { player.messages.value = "打不开这一集：${errorText(it)}" }
@@ -787,7 +807,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         dismissUndoClear()
         val epoch = authController.currentResetEpoch()
         loginCompletionJob?.cancel()
-        loginCompletionJob = viewModelScope.launch {
+        loginCompletionJob = uiScope.launch {
             repo.demo = false
             runLoginCompletion(
                 authController = authController,
@@ -850,7 +870,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val id = repo.accountId ?: return
         if (switching?.isActive == true) return
         dismissUndoClear()
-        switching = viewModelScope.launch {
+        switching = uiScope.launch {
             val svc = com.ryan.xyzcar.player.PlaybackService.current
             if (svc != null) svc.detachAccount() else app.coordinator.onAccountChanging()
             runCatching { repo.flushPendingProgress() }

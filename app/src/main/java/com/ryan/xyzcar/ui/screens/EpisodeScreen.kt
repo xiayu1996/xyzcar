@@ -1,5 +1,7 @@
 package com.ryan.xyzcar.ui.screens
 
+import com.ryan.xyzcar.ui.components.flightEnd
+import com.ryan.xyzcar.ui.components.QueueToggleBigButton
 import com.ryan.xyzcar.ui.theme.Xyz
 import com.ryan.xyzcar.ui.theme.NumberStyle
 import com.ryan.xyzcar.ui.components.SeekBar
@@ -53,6 +55,7 @@ import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.components.BigButton
 import com.ryan.xyzcar.ui.components.Cover
+import com.ryan.xyzcar.ui.components.ErrorBanner
 import com.ryan.xyzcar.ui.components.ErrorBox
 import com.ryan.xyzcar.ui.components.ScreenHeader
 import com.ryan.xyzcar.ui.components.Swap
@@ -97,6 +100,8 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
         episodeProgress?.let { base.withLiveProgress(mapOf(base.eid to it)) } ?: base
     }
     val actions = EpisodeActions(vm)
+    val queue by vm.repo.queueFlow.collectAsState()
+    val queued = remember(queue, ep.eid) { queue.any { it.eid == ep.eid } }
     val hasShownotesText = ep.shownotes.isNotEmpty() || ep.description.isNotEmpty()
 
     Accented(ep.color) {
@@ -110,7 +115,7 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                         val coverRadius = (coverSize.value * 0.1f).coerceAtLeast(6f).dp
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.clip(RoundedCornerShape(coverRadius)).pressable(ep.pid.isNotEmpty(), pressedScale = 0.97f) { vm.push(Route.PodcastDetail(ep.pid)) }) {
-                                Cover(ep.coverUrl, coverSize, title = ep.podcastTitle, color = ep.color, radius = coverRadius)
+                                Cover(ep.coverUrl, coverSize, Modifier.flightEnd(ep.eid), title = ep.podcastTitle, color = ep.color, radius = coverRadius)
                             }
                             Spacer(Modifier.width(if (compact) 16.dp else 24.dp))
                             Column(Modifier.weight(1f)) {
@@ -137,7 +142,8 @@ fun EpisodeScreen(vm: AppViewModel, initial: Episode, onBack: (() -> Unit)?) {
                         currentEid = currentEid,
                         onPlay = { actions.play(ep) },
                         onPlayNext = { actions.playNext(ep) },
-                        onEnqueue = { actions.enqueue(ep) },
+                        onEnqueue = { actions.toggleQueued(ep) },
+                        queued = queued,
                         onOpenPodcast = { vm.push(Route.PodcastDetail(ep.pid)) },
                     )
                 }
@@ -167,13 +173,14 @@ internal fun EpisodeActionBar(
     onOpenPodcast: () -> Unit,
     currentEid: String? = null,
     onPlayNext: (() -> Unit)? = null,
+    queued: Boolean = false,
 ) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dims.gap), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BigButton(episodePlayButtonLabel(ep, playingEid), enabled = !ep.paid, onClick = onPlay)
         if (!ep.paid && onPlayNext != null) {
             BigButton("下一集播放", secondary = true, enabled = currentEid != ep.eid, onClick = onPlayNext)
         }
-        if (!ep.paid) BigButton("加入播放列表", secondary = true, onClick = onEnqueue)
+        if (!ep.paid) QueueToggleBigButton(queued, onEnqueue)
     }
 }
 
@@ -201,27 +208,7 @@ internal fun EpisodeShownotesSection(
                     enter = expandVertically(tween(240)) + fadeIn(tween(220)),
                     exit = shrinkVertically(tween(200)) + fadeOut(tween(160)),
                 ) {
-                    val prompt = if (lastError.isEmpty()) "完整详情加载失败" else "完整详情加载失败：$lastError"
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Xyz.card)
-                            .border(1.dp, Xyz.border, RoundedCornerShape(16.dp))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                    ) {
-                        Text(
-                            text = prompt,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.error,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        BigButton("重试", tinted = true, onClick = onRetry)
-                    }
+                    ErrorBanner("完整详情加载失败", onRetry, hint = lastError)
                 }
                 content()
             }

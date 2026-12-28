@@ -18,6 +18,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.layout.onPlaced
+import com.ryan.xyzcar.ui.LocalRichMotion
+import com.ryan.xyzcar.ui.components.FlyingCover
+import com.ryan.xyzcar.ui.components.LocalCoverFlight
+import com.ryan.xyzcar.ui.components.CoverFlight
 import com.ryan.xyzcar.data.Episode
 import com.ryan.xyzcar.data.isTodo
 import com.ryan.xyzcar.ui.AppViewModel
@@ -25,6 +35,11 @@ import com.ryan.xyzcar.ui.MotionEase
 import com.ryan.xyzcar.ui.NavDir
 import com.ryan.xyzcar.ui.Route
 import com.ryan.xyzcar.ui.Tab
+
+private val CarriedTransition: ContentTransform =
+    fadeIn(tween(220, delayMillis = 80)) togetherWith fadeOut(tween(160))
+
+private val PlainTransition: ContentTransform = fadeIn(tween(220)) togetherWith fadeOut(tween(160))
 
 private fun Density.transition(dir: NavDir): ContentTransform {
     val tab = dir == NavDir.TabUp || dir == NavDir.TabDown
@@ -47,10 +62,31 @@ private fun Density.transition(dir: NavDir): ContentTransform {
 @Composable
 fun ContentArea(vm: AppViewModel) {
     val density = LocalDensity.current
+    val rich = LocalRichMotion.current
+    val flight = remember { CoverFlight() }
+    val key = vm.current.key
+    SideEffect { flight.here = key; flight.rich = rich }
+    LaunchedEffect(key, flight.departures) { flight.arrive(key) }
+    CompositionLocalProvider(LocalCoverFlight provides flight) {
+        Box(Modifier.fillMaxSize().onPlaced { flight.root = it }) {
+            Routes(vm, density, rich, flight)
+            FlyingCover(flight)
+        }
+    }
+}
+
+@Composable
+private fun Routes(vm: AppViewModel, density: Density, rich: Boolean, flight: CoverFlight) {
     AnimatedContent(
         targetState = vm.current,
         contentKey = { it.key },
-        transitionSpec = { density.transition(vm.navDir) },
+        transitionSpec = {
+            when {
+                !rich -> PlainTransition
+                flight.carries(initialState.key, targetState.key) -> CarriedTransition
+                else -> density.transition(vm.navDir)
+            }
+        },
         label = "route",
         modifier = Modifier.fillMaxSize(),
     ) { route ->
@@ -66,7 +102,7 @@ fun ContentArea(vm: AppViewModel) {
                 is Route.PodcastDetail -> PodcastScreen(vm, route.pid, onBack)
                 is Route.EpisodeDetail -> EpisodeScreen(vm, route.episode, onBack)
                 is Route.TopListRoute -> TopListScreen(vm, route.category, route.title, onBack)
-                is Route.CategoryDetail -> CategoryDetailScreen(vm, route.id, route.name, onBack)
+                is Route.CategoryDetail -> CategoryDetailScreen(vm, route.entry, onBack)
                 is Route.EditorPicks -> EditorPicksScreen(vm, onBack)
                 is Route.History -> HistoryScreen(vm, onBack)
                 is Route.Queue -> QueueScreen(vm, onBack)
@@ -79,12 +115,14 @@ fun ContentArea(vm: AppViewModel) {
 class EpisodeActions(private val vm: AppViewModel) {
     fun open(ep: Episode) = vm.push(Route.EpisodeDetail(ep))
     fun play(ep: Episode) {
+        // 还在加载时按钮已是暂停，再点就是不听了
+        if (vm.player.loadingEid.value == ep.eid) return vm.player.togglePlay()
         // 列表点播始终保留 ExplicitEpisode 意图（哪怕与底栏同集），正在播则由协调器暂停，未播则查该集最新进度起播
         vm.player.play(ep)
     }
-    fun enqueue(ep: Episode) {
-        vm.enqueue(ep)
-        vm.player.messages.value = "已加入播放列表：${ep.title}"
+    /** 结果由按钮自己的变化表示，不再弹提示 */
+    fun toggleQueued(ep: Episode) {
+        if (vm.repo.queueFlow.value.any { it.eid == ep.eid }) vm.repo.removeFromQueue(ep.eid) else vm.enqueue(ep)
     }
     fun playNext(ep: Episode) {
         if (ep.paid) {
@@ -101,10 +139,9 @@ class EpisodeActions(private val vm: AppViewModel) {
         val markPlayed = ep.isTodo()
         vm.player.setEpisodePlayed(ep, markPlayed) { result ->
             vm.player.messages.value = when (result) {
-                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Synced ->
-                    if (markPlayed) "已标记为已听完" else "已标记为未听"
+                com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Synced,
                 com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.QueuedOffline ->
-                    if (markPlayed) "已标记为已听完（离线待同步）" else "已标记为未听（离线待同步）"
+                    if (markPlayed) "已标记为已听完" else "已标记为未听"
                 com.ryan.xyzcar.player.PlaybackCoordinator.ManualPlayedResult.Failed ->
                     "标记失败，无法获取单集信息"
             }

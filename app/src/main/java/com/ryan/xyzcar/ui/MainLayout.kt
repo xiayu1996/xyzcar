@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.ryan.xyzcar.ui.components.LocalLoadingEid
 import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.ui.components.PlayerPane
 import com.ryan.xyzcar.ui.components.TranscriptUi
@@ -105,8 +106,13 @@ fun MainLayout(vm: AppViewModel) {
     val discretePlayer = remember { derivedStateOf { player.value.copy(positionMs = 0L) } }
     val positionMsState = remember { derivedStateOf { player.value.positionMs } }
     val positionMsProvider = remember { { positionMsState.value } }
-    val queue by vm.repo.queueFlow.collectAsState()
+    val fullQueue by vm.repo.queueFlow.collectAsState()
+    val currentEid by vm.player.currentEid.collectAsState()
+    val queue = remember(fullQueue, currentEid) { fullQueue.filter { it.eid != currentEid } }
+    val queuePaneOpen = vm.playerExpanded && vm.playerPane == PlayerPane.Queue
+    LaunchedEffect(queuePaneOpen) { if (queuePaneOpen) com.ryan.xyzcar.App.instance.queueSync.refresh(com.ryan.xyzcar.data.QueueSync.OPEN_INTERVAL_MS) }
     val queueSize = queue.size
+    val loadingEid = vm.player.loadingEid.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val msg by vm.player.messages.collectAsState()
     val notice by vm.player.notice.collectAsState()
@@ -170,17 +176,18 @@ fun MainLayout(vm: AppViewModel) {
             toggleNotes = vm::toggleNotes,
             toggleTranscript = vm::toggleTranscript,
             selectPane = vm::selectPlayerPane,
+            setFocused = vm::updatePlayerFocused,
             cycleTranscriptSize = vm::cycleTranscriptSize,
             retryTranscript = vm::retryTranscript,
-            playQueueItem = { ep -> vm.player.playFromQueue(ep) { vm.repo.removeFromQueue(ep.eid) } },
-            moveQueueTop = { ep, idx -> vm.repo.moveInQueue(ep.eid, -idx) },
+            playQueueItem = vm.player::playFromQueue,
+            moveQueueTop = { ep, _ -> vm.repo.moveToTop(ep.eid, vm.player.currentEid.value) },
             removeQueueItem = { ep -> vm.repo.removeFromQueue(ep.eid) },
             clearQueue = vm::clearQueueWithUndo,
         )
     }
     // 旋转、分屏改宽度时内容区整体搬家，不丢状态、不重放转场
     // 根级 CarDisplayScale 已施加整屏归一化与外框倍率，这里叠加内容区相对比例
-    val content = remember { movableContentOf { ContentScale(vm.uiScale) { ContentArea(vm) } } }
+    val content = remember { movableContentOf { CompositionLocalProvider(LocalLoadingEid provides loadingEid) { ContentScale(vm.uiScale) { ContentArea(vm) } } } }
 
     val contentWithSnackbar = @Composable { m: Modifier ->
         Box(m) {
@@ -208,7 +215,7 @@ fun MainLayout(vm: AppViewModel) {
                 shownUndoClear?.let { cur ->
                     Box(Modifier.padding(bottom = 10.dp)) {
                         UndoClearPill(
-                            count = cur.items.size,
+                            count = cur.clearedCount,
                             onUndo = vm::undoClearQueue,
                             onDismiss = { vm.dismissUndoClear(cur.id) },
                         )
@@ -245,6 +252,8 @@ fun MainLayout(vm: AppViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Xyz.bg).safeDrawingPadding()) {
         val narrow = maxWidth < Dims.narrow
         val medium = maxWidth < 780.dp
+        // 窗口竖长时专注阅读的控制栏在底部，提示要让到它上面
+        val aboveDock = maxWidth < maxHeight && vm.playerPane != PlayerPane.Cover
         if (narrow) {
             Column(Modifier.fillMaxSize()) {
                 contentWithSnackbar(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
@@ -294,6 +303,7 @@ fun MainLayout(vm: AppViewModel) {
                     a = actions,
                     queue = queue,
                     pane = vm.playerPane,
+                    focused = vm.playerFocused,
                     transcript = transcript,
                     transcriptSize = vm.transcriptSize,
                     positionMs = positionMsState,
@@ -303,7 +313,7 @@ fun MainLayout(vm: AppViewModel) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(start = if (narrow) 96.dp else 120.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp)
+                        .padding(start = if (narrow) 96.dp else 148.dp, end = if (narrow) 16.dp else 32.dp, top = 16.dp)
                         .widthIn(max = 720.dp),
                 ) {
                     AutoNextBanner(
@@ -332,11 +342,11 @@ fun MainLayout(vm: AppViewModel) {
                     exit = slideOutVertically(tween(200, easing = PlayerEase)) { it / 2 } + fadeOut(tween(160)),
                     modifier = Modifier
                         .align(if (narrow) Alignment.BottomCenter else Alignment.BottomEnd)
-                        .padding(start = 24.dp, end = if (narrow) 24.dp else 44.dp, bottom = if (narrow) 24.dp else 40.dp),
+                        .padding(start = 24.dp, end = if (narrow) 24.dp else 44.dp, bottom = if (aboveDock) 116.dp else if (narrow) 24.dp else 40.dp),
                 ) {
                     shownUndoClear?.let { cur ->
                         UndoClearPill(
-                            count = cur.items.size,
+                            count = cur.clearedCount,
                             onUndo = vm::undoClearQueue,
                             onDismiss = { vm.dismissUndoClear(cur.id) },
                         )
@@ -347,7 +357,7 @@ fun MainLayout(vm: AppViewModel) {
                     snackbar,
                     Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                        .padding(start = 24.dp, end = 24.dp, bottom = if (aboveDock) 116.dp else 28.dp),
                 ) { data ->
                     AppToast(data.visuals.message)
                 }
@@ -376,6 +386,7 @@ internal fun SyncNoticePill(notice: SyncNotice, onAction: () -> Unit, onDismiss:
         actionLabel = notice.actionLabel,
         onAction = onAction,
         onDismiss = onDismiss,
+        isError = notice.action == SyncNotice.Action.RetryPlayback,
     )
 }
 

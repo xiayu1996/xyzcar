@@ -55,13 +55,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -84,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -167,13 +164,19 @@ fun Cover(url: String, size: Dp, modifier: Modifier = Modifier, title: String = 
             )
         }
         if (url.isNotEmpty()) {
-            val override = LocalCoverOverride.current?.invoke(url)
-            if (override != null) {
-                androidx.compose.foundation.Image(override, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            } else {
-                AsyncImage(model = url, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            }
+            CoverImage(url, Modifier.fillMaxSize())
         }
+    }
+}
+
+@Composable
+internal fun CoverImage(url: String, modifier: Modifier) {
+    if (url.isEmpty()) return
+    val override = LocalCoverOverride.current?.invoke(url)
+    if (override != null) {
+        androidx.compose.foundation.Image(override, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier)
+    } else {
+        AsyncImage(model = url, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier)
     }
 }
 
@@ -203,6 +206,7 @@ fun RoundIconButton(
     }
 }
 
+/** 点下立刻变成暂停，[loading] 时外圈转动，出声后消失 */
 @Composable
 fun PlayButton(
     playing: Boolean,
@@ -211,11 +215,12 @@ fun PlayButton(
     size: Dp = 68.dp,
     minTouch: Dp = Dims.touch,
     enabled: Boolean = true,
-    description: String = if (playing) "暂停" else "播放",
+    loading: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
-    val accent = cs.primary
-    val container = cs.primaryContainer
+    val active = playing || loading
+    val container by animateColorAsState(if (active) cs.primary else cs.primaryContainer, tween(180), label = "playBg")
+    val fg by animateColorAsState(if (active) cs.onPrimary else cs.primary, tween(180), label = "playFg")
     val p by animateFloatAsState(progress ?: 0f, tween(600), label = "ring")
     Box(
         contentAlignment = Alignment.Center,
@@ -223,22 +228,22 @@ fun PlayButton(
             .size(size.coerceAtLeast(minTouch))
             .clip(CircleShape)
             .alpha(if (enabled) 1f else 0.4f)
+            .semantics { contentDescription = if (active) "暂停" else "播放" }
             .pressable(enabled, pressedScale = 0.88f, onClick = onClick),
     ) {
-        Box(Modifier.size(size).clip(CircleShape).background(container))
-        if (progress != null && progress > 0f) {
-            Canvas(Modifier.size(size - 6.dp).rotate(-90f)) {
-                val w = 3.5.dp.toPx()
-                drawArc(accent.copy(alpha = 0.18f), 0f, 360f, false, style = Stroke(w))
-                drawArc(accent, 0f, 360f * p.coerceIn(0f, 1f), false, style = Stroke(w, cap = StrokeCap.Round))
+        Canvas(Modifier.size(size)) { drawCircle(container) }
+        androidx.compose.animation.Crossfade(loading, animationSpec = tween(180), label = "playRing") { busy ->
+            if (busy) {
+                LoadingArc(fg, 3.5.dp, Modifier.size(size - 6.dp))
+            } else if (progress != null && progress > 0f) {
+                Canvas(Modifier.size(size - 6.dp).rotate(-90f)) {
+                    val w = 3.5.dp.toPx()
+                    drawArc(fg.copy(alpha = 0.2f), 0f, 360f, false, style = Stroke(w))
+                    drawArc(fg, 0f, 360f * p.coerceIn(0f, 1f), false, style = Stroke(w, cap = StrokeCap.Round))
+                }
             }
         }
-        androidx.compose.animation.Crossfade(playing, animationSpec = tween(200), label = "playIcon") { isPlaying ->
-            Icon(
-                if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                contentDescription = description, tint = accent, modifier = Modifier.size(size * 0.48f),
-            )
-        }
+        MorphPlayPauseIcon(active, fg, Modifier.size(size * 0.36f))
     }
 }
 
@@ -369,14 +374,14 @@ private fun ToggleBadge(checked: Boolean, size: Dp = 28.dp) {
 @Composable
 fun Chip(text: String, selected: Boolean = false, icon: ImageVector? = null, onClick: () -> Unit) {
     val x = Xyz
-    val bg by animateColorAsState(if (selected) x.accentFill else x.fill, tween(250), label = "chipBg")
+    val grouped = LocalChipGroup.current != null
     val fg by animateColorAsState(if (selected) x.accentText else x.sub, tween(250), label = "chipFg")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .heightIn(min = Dims.touch)
             .clip(RoundedCornerShape(50))
-            .background(bg)
+            .chipFill(text, selected)
             .pressable(role = Role.RadioButton) { onClick() }
             .padding(horizontal = 26.dp),
     ) {
@@ -384,12 +389,12 @@ fun Chip(text: String, selected: Boolean = false, icon: ImageVector? = null, onC
             Icon(icon, null, tint = fg, modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(8.dp))
         }
-        Text(text, style = MaterialTheme.typography.labelLarge, color = fg, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+        Text(text, style = MaterialTheme.typography.labelLarge, color = fg, fontWeight = if (grouped) FontWeight.SemiBold else if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
-fun ScreenHeader(title: String, onBack: (() -> Unit)?, actions: @Composable RowScope.() -> Unit = {}) {
+fun ScreenHeader(title: String, onBack: (() -> Unit)?, titleColor: Color = Color.Unspecified, actions: @Composable RowScope.() -> Unit = {}) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -399,7 +404,7 @@ fun ScreenHeader(title: String, onBack: (() -> Unit)?, actions: @Composable RowS
         Text(
             title,
             style = if (onBack == null) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.headlineMedium,
-            color = Xyz.text,
+            color = titleColor.takeOrElse { Xyz.text },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -604,21 +609,23 @@ fun EpisodeRow(
             val iconBtnSize = if (compact) 56.dp else Dims.touch
             val gapAfterPlay = if (compact) 4.dp else 8.dp
             val gapAfterCover = if (compact) 8.dp else Dims.gap
-            val enqueueTint by animateColorAsState(if (queued) x.accent else x.sub, tween(220), label = "enqueueTint")
+            val loading by rememberLoading(ep.eid)
+            val flight = LocalCoverFlight.current
+            val spot = rememberCoverSpot()
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(Dims.radius))
-                    .pressable(pressedScale = 0.98f) { onOpen() }
+                    .pressable(pressedScale = 0.98f) { flight?.depart(ep, spot.at); onOpen() }
                     .alpha(if (ep.paid) 0.55f else 1f)
                     .padding(vertical = if (compact) 8.dp else 10.dp, horizontal = 4.dp),
             ) {
                 // 播放键放行首，靠驾驶位一侧；热区适当扩大以抵消默认 0.80 缩放
                 val ring = if (ep.durationSec > 0 && ep.progressSec > 0) ep.progressSec.toFloat() / ep.durationSec else null
-                PlayButton(playing = playing, progress = ring, onClick = onPlay, size = playSize, minTouch = touch, enabled = !ep.paid)
+                PlayButton(playing = playing, progress = ring, onClick = onPlay, size = playSize, minTouch = touch, enabled = !ep.paid, loading = loading)
                 Spacer(Modifier.width(gapAfterPlay))
-                Cover(ep.coverUrl, effectiveCover, title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
+                Cover(ep.coverUrl, effectiveCover, Modifier.flightStart(flight, ep.eid, spot), title = ep.podcastTitle.ifEmpty { ep.title }, color = ep.color)
                 Spacer(Modifier.width(gapAfterCover))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     val titleText = remember(ep.title, highlightWords, x.accentText) {
@@ -690,15 +697,7 @@ fun EpisodeRow(
                 }
                 if (onEnqueue != null && !ep.paid) {
                     Spacer(Modifier.width(if (compact) 2.dp else 4.dp))
-                    RoundIconButton(
-                        if (queued) Icons.AutoMirrored.Filled.PlaylistAddCheck else Icons.AutoMirrored.Filled.PlaylistAdd,
-                        if (queued) "已在播放列表" else "加入播放列表",
-                        size = iconBtnSize,
-                        minTouch = touch,
-                        plain = true,
-                        tint = enqueueTint,
-                        onClick = onEnqueue,
-                    )
+                    QueueToggleButton(queued, size = iconBtnSize, minTouch = touch, onClick = onEnqueue)
                 }
             }
         }
@@ -734,15 +733,6 @@ fun PodcastRow(p: Podcast, highlightWords: List<String> = emptyList(), onOpen: (
     }
 }
 
-@Composable
-fun ErrorBox(message: String, onRetry: () -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(32.dp)) {
-        Text(message, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
-        Spacer(Modifier.height(Dims.gap))
-        BigButton("重试", tinted = true, onClick = onRetry)
-    }
-}
-
 /** 缓存页手动刷新失败时的内联提示条：保留已有内容，提供 ≥64dp 大触控「重试」按钮，下次刷新成功自动消失 */
 @Composable
 fun RefreshErrorBanner(
@@ -751,8 +741,6 @@ fun RefreshErrorBanner(
     modifier: Modifier = Modifier,
     retrying: Boolean = false,
 ) {
-    val x = Xyz
-    val errColor = MaterialTheme.colorScheme.error
     var lastMessage by remember { mutableStateOf("") }
     if (!message.isNullOrBlank()) lastMessage = message
     AnimatedVisibility(
@@ -761,73 +749,7 @@ fun RefreshErrorBanner(
         exit = fadeOut(tween(160)) + shrinkVertically(tween(160)),
         modifier = modifier,
     ) {
-        val shape = RoundedCornerShape(18.dp)
-        val bg = errColor.copy(alpha = if (x.dark) 0.16f else 0.08f)
-        val border = errColor.copy(alpha = if (x.dark) 0.42f else 0.28f)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp)
-                .clip(shape)
-                .background(bg)
-                .border(1.dp, border, shape)
-                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-        ) {
-            Icon(
-                Icons.Outlined.ErrorOutline,
-                contentDescription = null,
-                tint = errColor,
-                modifier = Modifier.size(26.dp),
-            )
-            Text(
-                lastMessage,
-                style = MaterialTheme.typography.bodyMedium,
-                color = x.text,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .heightIn(min = 64.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(errColor.copy(alpha = if (x.dark) 0.24f else 0.14f))
-                    .pressable(enabled = !retrying) { onRetry() }
-                    .alpha(if (retrying) 0.45f else 1f)
-                    .padding(horizontal = 20.dp),
-            ) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, tint = errColor, modifier = Modifier.size(24.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("重试", style = MaterialTheme.typography.labelLarge, color = errColor, maxLines = 1)
-            }
-        }
-    }
-}
-
-@Composable
-fun ErrorBox(error: com.ryan.xyzcar.ui.UiError, onRetry: () -> Unit) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth().padding(32.dp),
-    ) {
-        Text(error.title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
-        if (error.hint.isNotBlank()) {
-            Text(error.hint, style = MaterialTheme.typography.bodyMedium, color = Xyz.sub)
-        }
-        Spacer(Modifier.height(Dims.gap - 6.dp))
-        BigButton("重试", tinted = true, onClick = onRetry)
-    }
-}
-
-@Composable
-fun EmptyBox(text: String) {
-    Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
-        Text(text, style = MaterialTheme.typography.titleMedium, color = Xyz.sub)
+        ErrorBanner(lastMessage, onRetry, Modifier.padding(bottom = 12.dp), retrying = retrying)
     }
 }
 
@@ -922,6 +844,7 @@ fun <T> AutoLoadGrid(
     horizontalGap: Dp = 28.dp,
     verticalGap: Dp = 0.dp,
     onRetry: (() -> Unit)? = null,
+    prefetchThreshold: Int = 4,
     content: LazyGridScope.() -> Unit,
 ) {
     AutoLoadTrigger(
@@ -929,7 +852,7 @@ fun <T> AutoLoadGrid(
         loading = h.loading,
         end = h.end,
         blocked = h.error != null,
-        prefetchThreshold = 4,
+        prefetchThreshold = prefetchThreshold,
         lastVisibleIndex = { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
         totalItemsCount = { state.layoutInfo.totalItemsCount },
         onLoadMore = h::loadMore,
@@ -945,7 +868,7 @@ fun <T> AutoLoadGrid(
         content()
         if (h.loading && h.loadedOnce) item(span = { GridItemSpan(maxLineSpan) }) { LoadingFooter() }
         if (h.error != null && h.items.isNotEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
+            item(span = { GridItemSpan(maxLineSpan) }) { ErrorBanner(h.error!!, onRetry = { retryPagedFooter(h, onRetry) }) }
         }
     }
 }
@@ -956,6 +879,7 @@ private fun <T> PagedPhaseSwap(
     empty: String,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit = { h.refresh() },
+    skeleton: @Composable () -> Unit = { SkeletonRows() },
     content: @Composable () -> Unit,
 ) {
     Swap(
@@ -963,7 +887,7 @@ private fun <T> PagedPhaseSwap(
         modifier,
     ) { phase ->
         when (phase) {
-            0 -> SkeletonRows()
+            0 -> skeleton()
             1 -> ErrorBox(h.error.orEmpty(), onRetry)
             2 -> EmptyBox(empty)
             else -> content()
@@ -982,7 +906,7 @@ fun <T> PagedBody(
     PagedPhaseSwap(h, empty, modifier, onRetry) {
         AutoLoadList(h.listState, h.loading, h.end, h::loadMore) {
             content()
-            if (h.error != null) item { ErrorBox(h.error!!) { retryPagedFooter(h, onRetry) } }
+            if (h.error != null) item { ErrorBanner(h.error!!, onRetry = { retryPagedFooter(h, onRetry) }) }
         }
     }
 }
@@ -996,14 +920,17 @@ fun <T> PagedGridBody(
     horizontalGap: Dp = 28.dp,
     verticalGap: Dp = 0.dp,
     onRetry: () -> Unit = { h.refresh() },
+    prefetchThreshold: Int = 4,
+    skeleton: @Composable () -> Unit = { SkeletonRows() },
     content: LazyGridScope.() -> Unit,
 ) {
-    PagedPhaseSwap(h, empty, modifier, onRetry) {
+    PagedPhaseSwap(h, empty, modifier, onRetry, skeleton) {
         AutoLoadGrid(
             h, h.gridState, minCell,
             horizontalGap = horizontalGap,
             verticalGap = verticalGap,
             onRetry = onRetry,
+            prefetchThreshold = prefetchThreshold,
             content = content,
         )
     }

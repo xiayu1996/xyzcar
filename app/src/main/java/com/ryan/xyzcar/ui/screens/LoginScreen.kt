@@ -170,7 +170,7 @@ fun LoginContent(
                     },
                 )
                 Text(
-                    "和手机端是同一个账号。登录后会自动续期，一般不需要再扫。",
+                    "登录后会自动续期，一般不需要再扫。",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = textAlign,

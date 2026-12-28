@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import com.ryan.xyzcar.ui.components.ChipGroup
+import com.ryan.xyzcar.ui.components.rowMotion
 import com.ryan.xyzcar.ui.Fmt
 import com.ryan.xyzcar.ui.theme.Accented
 import androidx.compose.foundation.layout.Column
@@ -135,8 +137,10 @@ internal fun PodcastFilterBar(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxWidth().padding(bottom = Dims.gap),
     ) {
-        Chip("最新", selected = order == "desc") { onSelectOrder("desc") }
-        Chip("最早", selected = order == "asc") { onSelectOrder("asc") }
+        ChipGroup {
+            Chip("最新", selected = order == "desc") { onSelectOrder("desc") }
+            Chip("最早", selected = order == "asc") { onSelectOrder("asc") }
+        }
         Chip(
             "只看未听",
             selected = unplayedOnly,
@@ -154,25 +158,11 @@ private fun PodcastUnplayedEmptyBox(
     onShowAll: () -> Unit,
     onLoadMore: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    com.ryan.xyzcar.ui.components.StateBox(
+        if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
     ) {
-        Text(
-            if (end) "暂无未听单集" else "已加载的 $loadedCount 集均已听完",
-            style = MaterialTheme.typography.titleMedium,
-            color = Xyz.sub,
-        )
-        Spacer(Modifier.height(Dims.gap))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(Dims.gap, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            BigButton("查看全部", onClick = onShowAll)
-            if (!end) {
-                BigButton("加载更多", secondary = true, onClick = onLoadMore)
-            }
-        }
+        BigButton("查看全部", onClick = onShowAll)
+        if (!end) BigButton("加载更多", secondary = true, onClick = onLoadMore)
     }
 }
 
@@ -275,7 +265,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                 )
             }
             item("list_state") {
-                Swap(listStatePhase, Modifier.animateItem()) { phase ->
+                Swap(listStatePhase, rowMotion()) { phase ->
                     when (phase) {
                         0 -> SkeletonRows()
                         1 -> ErrorBox(eps.error.orEmpty()) { eps.refresh() }
@@ -295,20 +285,20 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     e,
                     onOpen = { actions.open(e) },
                     onPlay = { actions.play(e) },
-                    onEnqueue = { actions.enqueue(e) },
+                    onEnqueue = { actions.toggleQueued(e) },
                     onTogglePlayed = { actions.togglePlayed(e) },
                     showPodcast = false,
                     playing = playingEid == e.eid,
                     currentEid = currentEid,
                     queued = e.eid in queuedEids,
-                    modifier = Modifier.animateItem(),
+                    modifier = rowMotion(),
                 )
             }
             if (showManualLoadMore) {
                 item("manual_load_more") {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp).animateItem(),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp).then(rowMotion()),
                     ) {
                         Text(
                             "已加载 ${epsSnapshot.size} 集",
@@ -320,7 +310,7 @@ fun PodcastScreen(vm: AppViewModel, pid: String, onBack: (() -> Unit)?) {
                     }
                 }
             }
-            if (eps.error != null && epsSnapshot.isNotEmpty()) item { ErrorBox(eps.error!!) { eps.retry() } }
+            if (eps.error != null && epsSnapshot.isNotEmpty()) item { com.ryan.xyzcar.ui.components.ErrorBanner(eps.error!!, onRetry = { eps.retry() }) }
         }
     }
     } }

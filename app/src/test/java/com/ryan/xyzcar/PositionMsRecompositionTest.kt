@@ -736,7 +736,7 @@ class PositionMsRecompositionTest {
         paparazzi.gif(view, "episode_inline_retry_banner", 0, 1400, 20)
 
         assertTrue("Truncated shownotes should remain visible: $textsDuringError", "截断简介预览" in textsDuringError)
-        assertTrue("Inline error message should be shown: $textsDuringError", "完整详情加载失败：网络超时" in textsDuringError)
+        assertTrue("Inline error message should be shown: $textsDuringError", "完整详情加载失败" in textsDuringError && "网络超时" in textsDuringError)
         assertTrue("Inline retry button should be shown: $textsDuringError", "重试" in textsDuringError)
         assertEquals("Clicking inline retry button should invoke onRetry", 1, retryCount)
         assertTrue("Truncated shownotes should stay visible after retry starts: $textsAfterClear", "截断简介预览" in textsAfterClear)

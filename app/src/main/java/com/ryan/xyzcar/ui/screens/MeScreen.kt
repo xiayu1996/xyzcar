@@ -7,6 +7,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.LinearProgressIndicator
+import com.ryan.xyzcar.ui.components.Chip
+import com.ryan.xyzcar.ui.components.ChipGroup
 import com.ryan.xyzcar.ui.UpdateState
 import com.ryan.xyzcar.ui.skippableRelease
 import androidx.compose.animation.animateColorAsState
@@ -46,7 +48,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
@@ -91,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ryan.xyzcar.BuildConfigInfo
+import com.ryan.xyzcar.data.ExitLog
 import com.ryan.xyzcar.data.SIZE_LABELS
 import com.ryan.xyzcar.ui.AppViewModel
 import com.ryan.xyzcar.ui.Route
@@ -165,26 +167,12 @@ private fun AccountColumn(vm: AppViewModel) {
         exit = shrinkVertically(tween(200)) + fadeOut(tween(160)),
     ) {
         if (profileError != null) {
-            val errColor = MaterialTheme.colorScheme.error
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 14.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(errColor.copy(alpha = if (x.dark) 0.16f else 0.08f))
-                    .border(1.dp, errColor.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(profileError.title, style = MaterialTheme.typography.titleSmall, color = errColor, fontWeight = FontWeight.SemiBold)
-                    if (profileError.hint.isNotBlank()) {
-                        Text(profileError.hint, style = MaterialTheme.typography.bodySmall, color = x.sub)
-                    }
-                }
-                com.ryan.xyzcar.ui.components.BigButton("重试", tinted = true) { profile.load(force = true) }
-            }
+            com.ryan.xyzcar.ui.components.ErrorBanner(
+                profileError.title,
+                onRetry = { profile.load(force = true) },
+                modifier = Modifier.padding(bottom = 14.dp),
+                hint = profileError.hint,
+            )
         }
     }
     AccountSwitcher(vm)
@@ -193,7 +181,6 @@ private fun AccountColumn(vm: AppViewModel) {
     MenuRow(Icons.AutoMirrored.Filled.QueueMusic, "播放列表") { vm.push(Route.Queue) }
     MeGroupTitle("应用与设备")
     UpdateRow(vm)
-    MenuRow(Icons.Filled.DirectionsCar, "车机信息") { vm.push(Route.Diagnostics) }
     // 退出登录要点两次，避免在车上误触
     var armed by remember { mutableStateOf(false) }
     LaunchedEffect(armed) { if (armed) { delay(3_000); armed = false } }
@@ -208,6 +195,7 @@ private fun AccountColumn(vm: AppViewModel) {
     InfoRow("版本", BuildConfigInfo.VERSION)
     InfoRow("源码地址", REPO_URL.removePrefix("https://"), link = true) { qrLinkUrl = REPO_URL }
     InfoRow("许可协议", LICENSE_NAME)
+    InfoRow("车机信息", "查看与导出报告", link = true) { vm.push(Route.Diagnostics) }
     Text(DISCLAIMER, style = MaterialTheme.typography.bodySmall, color = x.sub, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp))
     PhoneQrLinkDialog(
         url = qrLinkUrl,
@@ -675,10 +663,22 @@ private fun SettingsColumn(vm: AppViewModel) {
         style = MaterialTheme.typography.titleMedium, color = x.text,
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(16.dp)).background(x.fill).padding(20.dp),
     )
+    MotionSettings(vm.richMotion, vm::updateRichMotion)
     PlaybackSettings(vm)
     AutoUpdateSettings(vm.autoUpdate, vm::updateAutoUpdate)
     AdvancedCarSection()
     Spacer(Modifier.height(24.dp))
+}
+
+@Composable
+internal fun MotionSettings(rich: Boolean, onChange: (Boolean) -> Unit) {
+    val x = Xyz
+    Text("动画效果", style = MaterialTheme.typography.titleLarge, color = x.text, modifier = Modifier.padding(top = 36.dp, bottom = 6.dp))
+    Text("选择界面动画的多少，精简更省性能。", style = MaterialTheme.typography.bodyMedium, color = x.sub, modifier = Modifier.padding(bottom = 12.dp))
+    ChipGroup {
+        Chip("丰富", selected = rich) { onChange(true) }
+        Chip("精简", selected = !rich) { onChange(false) }
+    }
 }
 
 @Composable
@@ -894,11 +894,15 @@ internal fun TickSlider(value: Int, labels: List<String>, onChange: (Int) -> Uni
 private data class DiagItem(val label: String, val value: String, val blurDefault: Boolean = false)
 
 /**
- * 车机信息页：只展示对排查播客 App 有意义的信息；
+ * 车机信息页：给排查问题的人用，打开就是异常退出记录和导出按钮，再往下是设备参数；
  * 涉及设备与固件标识的行默认柔和模糊，直接点击文字即可平滑切换清晰 / 模糊。
  */
 @Composable
-fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.data.SIZE_DEFAULT) {
+fun DiagnosticsScreen(
+    onBack: (() -> Unit)?,
+    sizeLevel: Int = com.ryan.xyzcar.data.SIZE_DEFAULT,
+    exits: List<ExitLog.Recent>? = rememberRecentExits(),
+) {
     val x = Xyz
     val ctx = LocalContext.current
     val conf = LocalConfiguration.current
@@ -922,10 +926,12 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
         music?.let { add(DiagItem("小迪默认音乐", it, blurDefault = true)) }
     }
     var revealed by remember { mutableStateOf(emptySet<String>()) }
-    var toolsExpanded by remember { mutableStateOf(false) }
 
     ScreenHeader("车机信息", onBack)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        DiagRow("异常退出") { ExitList(exits) }
+        ExportBar()
+        Spacer(Modifier.height(16.dp))
         rows.forEach { item ->
             val shown = !item.blurDefault || item.label in revealed
             DiagRow(item.label) {
@@ -942,12 +948,36 @@ fun DiagnosticsScreen(onBack: (() -> Unit)?, sizeLevel: Int = com.ryan.xyzcar.da
                 }
             }
         }
-
-        Spacer(Modifier.height(12.dp))
-        CollapsibleSection("诊断报告", toolsExpanded, { toolsExpanded = !toolsExpanded }) {
-            ExportBar()
-        }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** 读到之前为 null */
+@Composable
+private fun rememberRecentExits(): List<ExitLog.Recent>? {
+    val ctx = LocalContext.current
+    val exits by androidx.compose.runtime.produceState<List<ExitLog.Recent>?>(null) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ExitLog.recent(ctx) }
+    }
+    return exits
+}
+
+/** 读取要一点时间：先占住一行，读到后淡入 */
+@Composable
+private fun ExitList(exits: List<ExitLog.Recent>?) {
+    val x = Xyz
+    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US) }
+    AnimatedContent(exits, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(120)) }, label = "exits") { list ->
+        if (list.isNullOrEmpty()) {
+            Text(if (list == null) "" else "无", style = MaterialTheme.typography.bodyLarge, color = x.text)
+        } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            list.forEach { e ->
+                Column {
+                    Text("${fmt.format(java.util.Date(e.time))}  ${e.label}", style = MaterialTheme.typography.bodyLarge, color = x.text)
+                    if (e.detail.isNotEmpty()) Text(e.detail, style = MaterialTheme.typography.bodyMedium, color = x.sub)
+                }
+            }
+        }
     }
 }
 
