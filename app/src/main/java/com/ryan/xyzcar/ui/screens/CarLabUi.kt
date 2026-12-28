@@ -56,7 +56,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.ryan.xyzcar.App
-import com.ryan.xyzcar.BuildConfigInfo
 import com.ryan.xyzcar.data.BydBridge
 import com.ryan.xyzcar.data.CarLab
 import com.ryan.xyzcar.data.DebugLog
@@ -303,7 +302,7 @@ internal fun CarLabMusicRoleCard(
     }
 }
 
-/** 扫码下载由车机临时开只读网页，不经第三方服务器；媒体中心安装包供离线分析音乐源名单 */
+/** 扫码下载由车机临时开只读网页，不经第三方服务器 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ExportBar() {
@@ -327,7 +326,7 @@ internal fun ExportBar() {
         busy = false
     }
     suspend fun report(): String = withContext(Dispatchers.IO) {
-        runCatching { CarLab.report(ctx, BuildConfigInfo.VERSION) }
+        runCatching { CarLab.report(ctx) }
             .getOrElse { "report_error=${it.javaClass.simpleName}\n" + DebugLog.compact(DebugLog.read()) }
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) {

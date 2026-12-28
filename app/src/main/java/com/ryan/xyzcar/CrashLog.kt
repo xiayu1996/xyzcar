@@ -2,6 +2,9 @@ package com.ryan.xyzcar
 
 import android.content.Context
 import com.ryan.xyzcar.data.DebugLog
+import com.ryan.xyzcar.data.RunState
+import com.ryan.xyzcar.data.StackText
+import kotlinx.coroutines.CoroutineExceptionHandler
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -10,7 +13,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 object CrashLog {
-    private const val DEFAULT_TIMEOUT_MS = 500L
+    /** 反正要退出了，宁可多等一会儿也要写完 */
+    private const val DEFAULT_TIMEOUT_MS = 2_000L
 
     @Volatile
     internal var timeoutMsForTest: Long = DEFAULT_TIMEOUT_MS
@@ -30,7 +34,8 @@ object CrashLog {
         val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val redactedThread = DebugLog.redact(t.name)
         val redactedStack = DebugLog.redact(e.stackTraceToString())
-        val report = "thread=$redactedThread\n$redactedStack"
+        val state = runCatching { RunState.summary() }.getOrDefault("?")
+        val report = "thread=$redactedThread\nstate=$state\n$redactedStack"
         runCatching {
             val file = File(dir, "crash-$ts.txt")
             val customWriter = writeFileForTest
@@ -45,12 +50,30 @@ object CrashLog {
                 "crash",
                 "uncaught",
                 "thread" to redactedThread,
-                "stack" to redactedStack.lines().take(12).joinToString(" | ") { it.trim() },
+                "what" to (StackText.headline(redactedStack) ?: e.javaClass.simpleName),
+                "file" to "crash-$ts.txt",
                 timeoutMs = remainingMs(deadlineNs),
             )
         }
         runCatching {
             dir.listFiles()?.sortedBy { it.name }?.dropLast(20)?.forEach { it.delete() }
+        }
+    }
+
+    /**
+     * 后台任务漏接的错误只记日志、不退出 App：车上正在播放，少同步一次远好过闪退。
+     * 内存耗尽这类 Error 照常崩溃，硬撑下去状态不可信。
+     */
+    fun guard(where: String): CoroutineExceptionHandler = CoroutineExceptionHandler { _, e ->
+        if (e is Exception) {
+            val stack = e.stackTraceToString()
+            DebugLog.kv(
+                "error", "unhandled", "where" to where, "what" to (StackText.headline(stack) ?: e.javaClass.simpleName),
+                "stack" to e.stackTrace.take(5).joinToString(" < ") { "${it.fileName}:${it.lineNumber}" },
+            )
+        } else {
+            val t = Thread.currentThread()
+            t.uncaughtExceptionHandler?.uncaughtException(t, e)
         }
     }
 

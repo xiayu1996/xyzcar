@@ -2,13 +2,9 @@ package com.ryan.xyzcar.data
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.IBinder
 import android.os.Parcel
-import android.provider.Settings
-import java.io.File
 
 /**
  * 思路来自 denza-lab 对 DiLink 5.1 固件的记录，代码自写。
@@ -22,17 +18,12 @@ object BydBridge {
     const val APPLE_MUSIC = "com.apple.android.music"
     private val PERSON_BEAN: Uri = Uri.parse("content://$VOICE_PKG/PersonBean")
     private val PKG = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
-    private val PKG_IN_TEXT = Regex("\\b(?:com|cn|tv|net|org|io)\\.[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
     private const val UNION_AM = "android.app.UnionActivityManager"
 
     private fun err(t: Throwable) = (t as? java.lang.reflect.InvocationTargetException)?.targetException?.let { "${it.javaClass.simpleName}:${it.message.orEmpty()}" }
         ?: "${t.javaClass.simpleName}:${t.message.orEmpty()}"
 
-    data class Transactions(val all: Map<String, Int>, val error: String?) {
-        val split: Map<String, Int> get() = all.filterKeys { SPLIT_NAME.containsMatchIn(it) }
-    }
-
-    private val SPLIT_NAME = Regex("(?i)split|multi|ivi|area|union|byd")
+    data class Transactions(val all: Map<String, Int>, val error: String?)
 
     fun transactions(): Transactions = runCatching {
         val stub = Class.forName("android.app.IActivityTaskManager\$Stub")
@@ -94,13 +85,6 @@ object BydBridge {
         else -> v.toString()
     }.replace('\n', ' ').take(800)
 
-    fun unionSignatures(): List<Pair<String, String>> = listOf(UNION_AM, "android.view.UnionWindowManager").map { name ->
-        val cls = runCatching { Class.forName(name) }.getOrNull()
-        "sig.${name.substringAfterLast('.')}" to (cls?.methods?.filter { it.declaringClass == cls }
-            ?.map { m -> m.name + "(" + m.parameterTypes.joinToString(",") { it.simpleName } + ")" + m.returnType.simpleName }
-            ?.distinct()?.sorted()?.joinToString(" ") ?: "absent")
-    }
-
     fun isSupportSplit(pkg: String, ctx: Context? = null): String {
         val names = transactions().all.keys.filter { Regex("(?i)^is\\w*support\\w*split").containsMatchIn(it) }
         if (names.size != 1) {
@@ -108,27 +92,6 @@ object BydBridge {
             return "unresolved(candidates=${names.size})"
         }
         return callWithPackage(names[0], pkg, replyInt = true).fold({ "${it ?: "not_called"}" }, { "error:" + err(it) })
-    }
-
-    /** 「选择分屏应用」列表大概率来自 getSplitScreenListByAreaId；Apple Music 在列表里、本应用不在，拿来对照 */
-    fun splitProbe(ctx: Context): List<Pair<String, String>> {
-        val tx = transactions()
-        val out = mutableListOf(
-            "split.meta" to splitMetaData(ctx),
-            "split.tx.count" to (tx.error ?: tx.all.size.toString()),
-            "split.tx.split" to tx.split.entries.joinToString(",") { "${it.key}#${it.value}" }.ifEmpty { "none" },
-            "split.isSupportSplit.self" to isSupportSplit(ctx.packageName, ctx),
-            "split.isSupportSplit.apple" to isSupportSplit(APPLE_MUSIC, ctx),
-        )
-        if (unionClass() == null) return out + ("split.union" to "absent") + splitSettings(ctx)
-        out += unionCallAll(ctx, "getScreenAreaInfoForMulti").map { "split.union.${it.first}" to it.second }
-        for (area in 0..5) out += unionCallAll(ctx, "getSplitScreenListByAreaId", area = area).map { "split.union.${it.first}[$area]" to it.second }
-        for (pkg in listOf(ctx.packageName, APPLE_MUSIC)) {
-            val who = if (pkg == ctx.packageName) "self" else "apple"
-            for (name in listOf("isCanSplit", "getAppAreaIdForMulti")) out += unionCallAll(ctx, name, pkg).map { "split.union.${it.first}.$who" to it.second }
-        }
-        out += unionCallAll(ctx, "getLockActivityForMulti").map { "split.union.${it.first}" to it.second }
-        return out + splitSettings(ctx)
     }
 
     fun addPersistentSplitApp(ctx: Context): String {
@@ -142,72 +105,12 @@ object BydBridge {
         return if (ok) "已请求（3 分屏可用；车机重启后需再打开本应用一次）" else "失败：$r"
     }
 
-    fun splitSettings(ctx: Context): List<Pair<String, String>> {
-        val r = ctx.contentResolver
-        fun sys(k: String) = runCatching { Settings.System.getString(r, k) ?: "null" }.getOrElse { "error:${it.javaClass.simpleName}" }
-        fun glob(k: String) = runCatching { Settings.Global.getString(r, k) ?: "null" }.getOrElse { "error:${it.javaClass.simpleName}" }
-        return listOf("byd_smart_multi_primary_activity", "byd_smart_multi_second_activity", "byd_smart_multi_primary_position", "byd_smart_multi_split_window_mode")
-            .map { "settings.system.$it" to sys(it) } +
-            listOf("force_resizable_activities", "enable_freeform_support").map { "settings.global.$it" to glob(it) }
-    }
-
-    fun splitMetaData(ctx: Context): String = runCatching {
-        val ai = ctx.packageManager.getApplicationInfoCompat(ctx.packageName, PackageManager.GET_META_DATA)
-        val meta = ai.metaData ?: return@runCatching "absent"
-        val key = "BYD_SUPPORT_SPLIT_ACTIVITY"
-        formatMetaDataValue(
-            containsKey = { meta.containsKey(key) },
-            getInt = { meta.getInt(key, it) },
-            getString = { meta.getString(key) },
-            getBoolean = { meta.getBoolean(key, it) },
-        )
-    }.getOrElse { "error:${it.javaClass.simpleName}" }
-
-    internal fun formatMetaDataValue(
-        containsKey: () -> Boolean,
-        getInt: (Int) -> Int,
-        getString: () -> String?,
-        getBoolean: (Boolean) -> Boolean,
-    ): String {
-        if (!containsKey()) return "absent"
-        val intVal = getInt(Int.MIN_VALUE)
-        if (intVal != Int.MIN_VALUE || getInt(Int.MAX_VALUE) == Int.MIN_VALUE) return "$intVal(Integer)"
-        getString()?.let { return "$it(String)" }
-        val boolVal = getBoolean(false)
-        if (boolVal || !getBoolean(true)) return "$boolVal(Boolean)"
-        return "absent"
-    }
-
     /** 小迪的默认应用设置，值是包名 */
     fun readSwitch(ctx: Context, key: String): String? = runCatching {
         ctx.contentResolver.query(PERSON_BEAN, arrayOf("VALUE"), "SETTING=?", arrayOf(key), null)?.use { c ->
             if (c.count == 1 && c.moveToFirst()) c.getString(0).orEmpty() else null
         }
     }.getOrNull()
-
-    /** 只照写包名、短数字、布尔；其他值只记长度和包名，因为个人设置里可能有地址、昵称 */
-    fun voiceProbe(ctx: Context): List<Pair<String, String>> {
-        val ver = runCatching { ctx.packageManager.getPackageInfoCompat(VOICE_PKG, 0).versionName ?: "?" }.getOrNull()
-            ?: return listOf("voice.version" to "absent")
-        val out = mutableListOf("voice.version" to ver)
-        out += "voice.provider" to (runCatching { ctx.packageManager.resolveContentProviderCompat(VOICE_PKG, 0) }.getOrNull()?.let { "exported=${it.exported}" } ?: "absent")
-        runCatching {
-            ctx.contentResolver.query(PERSON_BEAN, arrayOf("SETTING", "VALUE"), null, null, null)?.use { c ->
-                out += "voice.rows" to c.count.toString()
-                while (c.moveToNext()) {
-                    val k = c.getString(0) ?: continue
-                    val v = c.getString(1).orEmpty()
-                    out += "voice.row.$k" to when {
-                        PKG.matches(v) -> v
-                        v.length <= 5 && v.all { it.isDigit() || it == '-' } -> v
-                        v == "true" || v == "false" -> v
-                        else -> "len=${v.length}" + PKG_IN_TEXT.findAll(v).map { it.value }.distinct().joinToString(",").let { if (it.isEmpty()) "" else " pkgs=$it" }
-                    }
-                }
-            } ?: run { out += "voice.rows" to "null_cursor" }
-        }.onFailure { out += "voice.rows" to "error:" + err(it) }
-        return out
-    }
 
     data class MusicRoleResult(
         val confirmed: Boolean,
@@ -381,45 +284,5 @@ object BydBridge {
             message = "恢复失败（系统未接受写入）",
             logReason = "write_failed",
         )
-    }
-
-    /** localmusic 是海外固件的本地音乐，合作应用名单在它里面 */
-    val MEDIA_PKGS = listOf("com.byd.mediacenter", "com.byd.localmusic", VOICE_PKG)
-    private val MEDIA_ACTIONS = listOf(
-        "byd.intent.action.START_MEDIA", "byd.intent.action.SWITCH_MEDIA_MODE",
-        "byd.intent.action.HANDLE_MEDIA_KEY", "byd.intent.action.KILL_MEDIA_CENTER",
-    )
-
-    /** com.fce.* 是海外固件的助手包 */
-    fun mediaProbe(ctx: Context): List<Pair<String, String>> {
-        val pm = ctx.packageManager
-        val out = mutableListOf<Pair<String, String>>()
-        for (pkg in MEDIA_PKGS) {
-            val short = pkg.substringAfterLast('.')
-            val flags = PackageManager.GET_SERVICES or PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
-            val pi = runCatching { pm.getPackageInfoCompat(pkg, flags) }.getOrNull()
-            if (pi == null) { out += "media.$short" to "absent"; continue }
-            val ai = pi.applicationInfo
-            out += "media.$short.version" to "${pi.versionName}/${androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)}"
-            out += "media.$short.apk" to "${ai?.sourceDir} size=${ai?.sourceDir?.let { File(it).length() }} splits=${ai?.splitSourceDirs?.size ?: 0}"
-            out += "media.$short.services" to pi.services.orEmpty().filter { it.exported }.joinToString(",") { "${it.name.removePrefix(pkg)}(${it.permission ?: "open"})" }.ifEmpty { "none" }
-            out += "media.$short.receivers" to pi.receivers.orEmpty().filter { it.exported }.joinToString(",") { "${it.name.removePrefix(pkg)}(${it.permission ?: "open"})" }.ifEmpty { "none" }
-            out += "media.$short.providers" to pi.providers.orEmpty().filter { it.exported }.joinToString(",") { "${it.authority}(r=${it.readPermission ?: "open"})" }.ifEmpty { "none" }
-            val intents = AppProbe.readManifest(ctx, pkg)?.first?.joinToString(",") ?: "unreadable"
-            intents.chunked(500).forEachIndexed { i, part -> out += "media.$short.intents.$i" to part }
-        }
-        for (a in MEDIA_ACTIONS) {
-            out += "media.action.${a.substringAfterLast('.')}" to runCatching {
-                pm.queryIntentServicesCompat(Intent(a), 0).joinToString(",") { "${it.serviceInfo.packageName}/${it.serviceInfo.name}(${it.serviceInfo.permission ?: "open"})" }
-            }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
-        }
-        out += "media.browser_services" to runCatching {
-            pm.queryIntentServicesCompat(Intent("android.media.browse.MediaBrowserService"), 0).map { it.serviceInfo.packageName }.distinct().sorted().joinToString(",")
-        }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
-        out += "media.fce_helpers" to runCatching {
-            pm.queryIntentActivitiesCompat(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                .map { it.activityInfo.packageName }.filter { it.startsWith("com.fce.") }.distinct().joinToString(",")
-        }.getOrElse { "error:" + err(it) }.ifEmpty { "none" }
-        return out
     }
 }

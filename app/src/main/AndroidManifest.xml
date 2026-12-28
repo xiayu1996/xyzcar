@@ -12,39 +12,14 @@
     <!-- 应用内更新：下载新版本后调起系统安装（比亚迪车机不给第三方开这个权限，届时改由文件管理安装） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- 「车机信息」页对照其他应用（能分屏的 Apple Music 等）的配置：只读启动器里的应用 -->
+    <!-- 只用于读取小迪的默认音乐、显示对应的应用名，以及找到能安装更新包的文件管理 -->
     <queries>
-        <!-- 只读小迪的默认应用设置（默认音乐 / 导航），排查语音打不开本应用 -->
         <package android:name="com.byd.autovoice" />
-        <!-- 只读媒体中心（音乐源列表 / 底部卡片）对外开放了什么，排查本应用为什么进不了音乐源 -->
         <package android:name="com.byd.mediacenter" />
         <package android:name="com.byd.localmusic" />
         <intent>
-            <action android:name="android.media.browse.MediaBrowserService" />
-        </intent>
-        <intent>
-            <action android:name="byd.intent.action.START_MEDIA" />
-        </intent>
-        <intent>
-            <action android:name="byd.intent.action.SWITCH_MEDIA_MODE" />
-        </intent>
-        <intent>
-            <action android:name="byd.intent.action.HANDLE_MEDIA_KEY" />
-        </intent>
-        <intent>
-            <action android:name="byd.intent.action.KILL_MEDIA_CENTER" />
-        </intent>
-        <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="byd.intent.category.START_IVI_PRIMARY" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="byd.intent.category.START_IVI_SECOND" />
         </intent>
     </queries>
 
