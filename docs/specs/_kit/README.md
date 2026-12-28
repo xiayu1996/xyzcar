@@ -10,7 +10,7 @@
 | 导航与内容断点 | `Theme.kt`（`Dims`）& `MainLayout.kt` | 导航断点 `navLayout`：`narrow < 600dp`（底栏）、`medium < 780dp`（92dp 紧凑侧栏）、`wide ≥ 780dp`（112dp 标准侧栏）；内容双栏断点 `contentWide`：`contentLogicalW ≥ 960dp` |
 | 导航与播放条适配 | `MainLayout.kt` & `PlayerPanel.kt` | 侧栏单项动态高度 `72–104dp`（`<84dp` 隐藏文字）、图标 `30/34dp`；底栏 `68/76dp`；迷你播放条 `≥760dp` 才显 `-15/+30`、`<400dp` 紧缩热区 `58dp`、带播放列表按钮与角标；全屏播放页按 `landscape` / `520dp` / `460dp` 自适应防裁切 |
 | 5 档显示大小 | `data/LocalStore.kt` & `ui/DisplayScale.kt` | `CHROME_SCALES=[0.86, 0.93, 1.00, 1.10, 1.22]`、`SIZE_SCALES=[0.68, 0.74, 0.80, 0.94, 1.10]`（300ms 缩放过渡） |
-| 视口基准 | `DisplayScale.kt` & `UiSnapshots.kt` | 海豹 08 `1280×600`、3K 归一化基准 `1280×640`（`2880×1440 / 2.25`）、1/2 分屏 `640×600`、1/3 窄屏 `420×600`、超宽屏 `1440×640` |
+| 视口基准 | `DisplayScale.kt` & `UiSnapshots.kt` | 海豹 08 `1280×600`、3K 归一化基准 `1280×640`（`2880×1440 / 2.25`）、7:3 分屏 `896×600` / `384×600`、1/2 分屏 `640×600`、1/3 窄屏 `420×600`、超宽屏 `1440×640` |
 
 > `./scripts/check-code.sh` 会自动校验 `car-kit.js` 语法及 `CHROME_SCALES` / `SIZE_SCALES` 与 `LocalStore.kt` 是否一致。
 

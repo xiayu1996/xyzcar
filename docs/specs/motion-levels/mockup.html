@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>动画质量 · xyzcar 原型</title>
+<link rel="stylesheet" href="../_kit/car-kit.css" />
+<style>
+  .xyz-view-wrap { min-height:100%; } .xyz-animate-in { animation:none; }
+  /* 弹簧参数取自 Material 3 Expressive，JS 里换算成曲线后写入这些变量 */
+  .press { transition:transform var(--t-fast) var(--sp-fast); } .press.dn { transform:scale(.92); transition:transform 90ms cubic-bezier(.23,1,.32,1); }
+  .lean .press.dn { transform:scale(.97); }
+  .m-tabs { position:relative; display:inline-flex; gap:10px; }
+  .m-ind { position:absolute; top:0; left:0; height:90px; border-radius:999px; background:var(--accent-fill); transition:transform var(--t-def) var(--sp-def),width var(--t-def) var(--sp-def); } .lean .m-ind { transition:none; }
+  .m-tabs button { position:relative; min-width:92px; min-height:90px; padding:0 30px; border:0; border-radius:999px; background:none; color:var(--sub); font-weight:600; font-size:23px; font-family:inherit; cursor:pointer; }
+  .m-tabs button.on { color:var(--accent-text); }
+  .m-head { display:flex; align-items:center; gap:16px; margin-bottom:12px; min-height:90px; } .m-head .sp { flex:1; } .m-head h1 { margin:0; font-size:32px; }
+  .m-link { min-width:92px; min-height:90px; padding:0 26px; border:0; border-radius:20px; background:var(--fill); color:var(--text); font-weight:600; font-size:22px; font-family:inherit; cursor:pointer; }
+  .m-list { position:relative; display:grid; grid-template-columns:repeat(auto-fill,minmax(520px,1fr)); gap:6px 30px; } .tiny .m-list { grid-template-columns:minmax(0,1fr); } .one .m-list { grid-template-columns:minmax(0,1fr); }
+  .tiny .m-row { gap:8px; } .tiny .m-tabs button { padding:0 22px; } .tiny .m-cv { width:84px; height:84px; } .tiny .m-head { flex-wrap:wrap; gap:4px 12px; }
+  .m-row { display:flex; align-items:center; gap:18px; min-height:124px; padding:8px 6px; border-radius:20px; background:var(--bg); }
+  .m-row.up { z-index:3; box-shadow:0 14px 40px rgba(0,0,0,.18); }
+  .m-cv { flex:none; width:100px; height:100px; border-radius:16px; display:grid; place-items:center; color:#fff; font-size:36px; font-weight:800; cursor:pointer; }
+  .m-tx { flex:1; min-width:0; cursor:pointer; } .m-tx b { font-size:24px; line-height:33px; font-weight:650; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; } .m-tx span { display:block; margin-top:4px; font-size:20px; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* 加入播放列表：加号的横线滑进清单成为新的一行，竖线收起，右边画出对勾；底形从透明圆变成实色圆角块 */
+  .qb { flex:none; position:relative; width:90px; height:90px; padding:0; border:0; background:none; color:var(--sub); display:grid; place-items:center; cursor:pointer; }
+  .qb .bg { position:absolute; inset:9px; border-radius:50%; background:var(--accent-fill); opacity:0; transform:scale(.6); transition:transform var(--t-fast) var(--sp-fast),opacity var(--t-eff) ease-out,border-radius var(--t-def) var(--sp-def); }
+  .qb svg { position:relative; width:40px; height:40px; overflow:visible; transition:color var(--t-eff); }
+  .qb line,.qb path { transform-box:view-box; }
+  .qb .l1,.qb .l2,.qb .h { transition:transform var(--t-def) var(--sp-def); }
+  .qb .v { transform-origin:18px 16.5px; transition:transform calc(var(--s)*120ms) cubic-bezier(.23,1,.32,1) calc(var(--s)*120ms); }
+  .qb .h { transition-delay:calc(var(--s)*60ms); } .qb .ck { stroke-dasharray:13; stroke-dashoffset:13; opacity:0; transition:stroke-dashoffset calc(var(--s)*120ms) ease-out,opacity 1ms calc(var(--s)*120ms); }
+  .qb.in { color:var(--accent-text); } .qb.in .bg { opacity:1; transform:none; border-radius:34%; }
+  .qb.in .l1 { transform:translateY(-1px); } .qb.in .l2 { transform:translateY(-1px); }
+  .qb.in .v { transform:scaleY(0); transition-delay:0ms; } .qb.in .h { transform:translate(-11.5px,0); transition-delay:calc(var(--s)*50ms); }
+  .qb.in .ck { stroke-dashoffset:0; opacity:1; transition:stroke-dashoffset calc(var(--s)*220ms) cubic-bezier(.23,1,.32,1) calc(var(--s)*170ms),opacity 1ms calc(var(--s)*170ms); }
+  .lean .qb *,.lean .qb.in * { transition-duration:1ms !important; transition-delay:0ms !important; } .lean .qb svg { transition:none; }
+
+  /* 播放键：点下立刻变暂停，缓冲时外圈转动，出声后合成整圈 */
+  .pb { flex:none; position:relative; width:90px; height:90px; padding:0; border:0; background:none; display:grid; place-items:center; cursor:pointer; color:var(--accent-text); }
+  .pb .bg { position:absolute; inset:9px; border-radius:50%; background:var(--accent-fill); transition:background-color var(--t-eff); } .pb.on .bg { background:var(--accent); } .pb.on { color:var(--on-accent); }
+  .pb svg.i { position:relative; width:32px; height:32px; } .pb svg.i path { transition:d var(--t-def) var(--sp-eff); } .lean .pb svg.i path { transition:none; }
+  .pb svg.r { position:absolute; inset:2px; width:86px; height:86px; opacity:0; transition:opacity 180ms; } .pb.buf svg.r { opacity:1; animation:rot 900ms linear infinite; } @keyframes rot { to { transform:rotate(1turn) } }
+
+  .m-det { position:absolute; inset:0; padding:0 4px; visibility:hidden; } .m-det .body { display:flex; gap:34px; align-items:flex-start; } .tiny .m-det .body { flex-direction:column; gap:14px; }
+  .m-hero { flex:none; width:260px; height:260px; border-radius:28px; } .tiny .m-hero { width:150px; height:150px; }
+  .m-det h2 { margin:6px 0 10px; font-size:34px; line-height:45px; } .m-det p { margin:0 0 18px; font-size:22px; line-height:36px; color:var(--sub); }
+  .shared { position:absolute; z-index:70; left:0; top:0; pointer-events:none; display:grid; place-items:center; color:#fff; font-weight:800; transform-origin:0 0; }
+  .bigq { display:inline-flex; align-items:center; gap:2px; min-height:90px; padding:0 34px 0 14px; border:0; border-radius:22px; background:var(--fill); color:var(--text); font-weight:650; font-size:24px; font-family:inherit; cursor:pointer; } .bigq .qb { width:66px; height:72px; pointer-events:none; } .bigq .bg { display:none; }
+  .bigq .lb { display:grid; } .bigq .lb > * { grid-area:1/1; text-align:left; transition:opacity 180ms ease-out,filter 180ms ease-out; } .bigq .lb .b,.bigq.in .lb .a { opacity:0; filter:blur(3px); } .bigq.in .lb .b { opacity:1; filter:none; }
+  .roll { position:relative; display:inline-block; overflow:hidden; vertical-align:top; height:1.4em; line-height:1.4em; } .roll > span { display:block; }
+  .undo { position:absolute; left:50%; bottom:112px; z-index:55; display:flex; align-items:center; gap:20px; min-height:84px; padding:6px 8px 6px 28px; border-radius:26px; background:var(--card); color:var(--text); border:1px solid var(--border); box-shadow:0 12px 40px rgba(0,0,0,.18); font-size:22px; font-weight:600; white-space:nowrap; } .undo button { min-height:72px; padding:0 28px; border:0; border-radius:20px; background:var(--accent-fill); color:var(--accent-text); font:600 22px/1 var(--f,sans-serif); font-family:inherit; cursor:pointer; }
+  .sk { height:108px; margin:8px 6px; border-radius:20px; background:var(--fill); animation:xyz-shimmer 1.4s ease-in-out infinite; }
+  .st { display:flex; flex-direction:column; align-items:center; gap:16px; padding:70px 10px; font-size:24px; font-weight:600; grid-column:1/-1; } .st i { width:72px; height:72px; border-radius:50%; display:grid; place-items:center; font-style:normal; font-size:36px; color:var(--sub); background:var(--fill); } .st.err i { color:var(--error); background:color-mix(in srgb,var(--error) 12%,transparent); }
+  .setc { max-width:760px; padding:22px 24px; border-radius:22px; border:1px solid var(--border); background:var(--card); } .setc b { font-size:25px; } .setc p { margin:6px 0 16px; font-size:20px; color:var(--sub); }
+  .zoomc { display:flex; flex-wrap:wrap; gap:50px 90px; justify-content:center; align-items:center; padding-top:46px; } .zoomc figure { margin:0; text-align:center; color:var(--sub); font-size:21px; } .zoomc .z { width:270px; height:270px; display:grid; place-items:center; } .zoomc .z > button { transform:scale(3); } .zoomc .z > button.dn { transform:scale(2.76); } .tiny .zoomc .z { height:220px; } .tiny .zoomc .z > button { transform:scale(2.3); }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="../_kit/car-kit.js"></script>
+<script>
+(function () {
+  var K = XyzCarKit, esc = K.esc;
+  /** Compose spring(dampingRatio, stiffness) 换算成 CSS 曲线和时长 */
+  function spring(z, k) {
+    var w0 = Math.sqrt(k), T = (z < 1 ? 5.2 / (z * w0) : 7 / w0), p = [];
+    for (var i = 0; i <= 48; i++) { var t = i / 48 * T, x; if (z < 1) { var w = w0 * Math.sqrt(1 - z * z); x = 1 - Math.exp(-z * w0 * t) * (Math.cos(w * t) + z * w0 / w * Math.sin(w * t)); } else x = 1 - Math.exp(-w0 * t) * (1 + w0 * t); p.push(x.toFixed(4)); }
+    p[48] = 1; return { css: 'linear(' + p.join(',') + ')', ms: Math.round(T * 1000) };
+  }
+  var FAST = spring(.6, 800), DEF = spring(.8, 380), EFF = spring(1, 1600), slow = 1;
+  var C = ['#C96F4A', '#4A86C9', '#5AA469', '#B05CB8', '#C2A03E', '#5C6BC0', '#D0607A', '#3FA7A0'];
+  var T = ['凌晨三点的末班车：一个普通人的选择', '一封迟到二十年的信', '消失的灯塔看守人，后来怎么样了', '山里的那家面馆：听众来信合集', '外婆的缝纫机', '城市地图的错误｜一个特别长的标题，用来检查两行截断', '修钟表的人（上）', '海边小镇的谜案'];
+  var EP = T.map(function (t, i) { return { i: i, t: t, p: ['夜行故事集', '普通人档案', '慢速电台', '山海闲谈'][i % 4], c: C[i], m: 24 + i * 11 % 70 }; });
+  var FL = ['未听', '在听', '全部'], st = { f: 0, q: [6, 7, 5], play: null, buf: false, loaded: false, page: 'list', ep: null, last: '' };
+  var api, root, dev, bt, ut;
+  var lean = function () { return api.model.pageState === 'lean' || st.lean; };
+  var PLAY = 'M7 4 L14 8 L14 16 L7 20 Z M14 8 L21 12 L21 12 L14 16 Z', PAUSE = 'M5.5 4 L10 4 L10 20 L5.5 20 Z M14 4 L18.5 4 L18.5 20 L14 20 Z';
+  function qicon() { return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line class="l1" x1="3" y1="6" x2="17" y2="6"/><line class="l2" x1="3" y1="11.5" x2="14" y2="11.5"/><line class="v" x1="18" y1="13" x2="18" y2="20"/><line class="h" x1="14.5" y1="16.5" x2="21.5" y2="16.5"/><path class="ck" d="M14 17l2.8 2.8 5-5.6"/></svg>'; }
+  function inQ(i) { return st.q.indexOf(i) >= 0; }
+  function qbtn(i) { return '<button class="qb press' + (inQ(i) ? ' in' : '') + '" data-touch="queue" data-q="' + i + '" aria-label="加入播放列表"><span class="bg"></span>' + qicon() + '</button>'; }
+  function pbtn(i) { var on = st.play === i; return '<button class="pb press' + (on ? ' on' : '') + (on && st.buf ? ' buf' : '') + '" data-touch="play" data-play="' + i + '" aria-label="播放"><span class="bg"></span><svg class="i" viewBox="0 0 24 24" fill="currentColor"><path style="d:path(\'' + (on ? PAUSE : PLAY) + '\')"/></svg><svg class="r" viewBox="0 0 86 86" fill="none" stroke="var(--accent)" stroke-width="4" stroke-linecap="round"><circle cx="43" cy="43" r="40" pathLength="100" stroke-dasharray="26 100"/></svg></button>'; }
+  function cv(e) { return '<div class="m-cv" data-cv="' + e.i + '" data-row="' + e.i + '" style="background:' + e.c + '">' + e.t[0] + '</div>'; }
+  function items() { return st.f === 1 ? EP.slice(1, 5) : st.f === 0 ? EP.slice(0, 6) : EP; }
+  function tx(e) { return '<div class="m-tx" data-row="' + e.i + '"><b>' + esc(e.t) + '</b><span>' + e.p + ' · ' + e.m + ' 分钟</span></div>'; }
+  function row(e) { return '<div class="m-row" data-id="' + e.i + '">' + pbtn(e.i) + cv(e) + tx(e) + qbtn(e.i) + '</div>'; }
+  function qrow(i) { var e = EP[i]; return '<div class="m-row" data-id="' + i + '">' + pbtn(i) + cv(e) + tx(e) + '<button class="m-link press" data-touch="top" data-top="' + i + '">置顶</button><button class="m-link press" data-touch="remove" data-rm="' + i + '">移出</button></div>'; }
+  function qhtml() { return st.q.length ? st.q.map(qrow).join('') : '<div class="st"><i>–</i>暂无待播单集</div>'; }
+  function R(e) { var r = e.getBoundingClientRect(), d = dev.getBoundingClientRect(), s = d.width / api.metrics.logicalW; return { x: (r.left - d.left) / s, y: (r.top - d.top) / s, w: r.width / s, h: r.height / s }; }
+
+  /** 数字按增减方向滚动一格，不放大不弹跳 */
+  function count(n) {
+    var b = dev.querySelector('[data-role="mini-qbadge"]'), old = api.model.queueSize; api.model.queueSize = n; api.setPlaying(api.model.playing, { silent: true });
+    if (!b || old === n || !old || !n || lean()) return;
+    var d = n > old ? 1 : -1; b.innerHTML = '<span class="roll"><span>' + n + '</span><span style="position:absolute;inset:0">' + old + '</span></span>';
+    var s = b.firstChild.children, o = { duration: DEF.ms * slow, easing: DEF.css, fill: 'both' };
+    s[0].animate([{ transform: 'translateY(' + d * 100 + '%)' }, { transform: 'none' }], o); s[1].animate([{ transform: 'none' }, { transform: 'translateY(' + -d * 100 + '%)' }], o).onfinish = function () { if (b.contains(s[1])) b.textContent = api.model.queueSize; };
+  }
+  /** 清单位置变化：每一行从原位置滑到新位置，离开的行先淡出并让出位置 */
+  function reflow(box, html, lead) {
+    var from = {}; box.querySelectorAll('.m-row').forEach(function (e) { from[e.dataset.id] = R(e); }); box.innerHTML = html; if (lean()) return;
+    box.querySelectorAll('.m-row').forEach(function (e) {
+      var a = from[e.dataset.id], b = R(e); if (!a) { e.animate([{ opacity: 0 }, { opacity: 1 }], { duration: EFF.ms * slow }); return; }
+      if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) < 1) return; var k = dev.querySelector('.xyz-content-scaler') ? api.metrics.uiScale || 1 : 1, up = e.dataset.id === lead; e.classList.toggle('up', up);
+      e.animate([{ transform: 'translate(' + (a.x - b.x) / k + 'px,' + (a.y - b.y) / k + 'px)' }, { transform: 'none' }], { duration: DEF.ms * slow, easing: DEF.css }).onfinish = function () { e.classList.remove('up'); };
+    });
+  }
+  function toggleQ(i) {
+    var had = inQ(i); st.q = had ? st.q.filter(function (x) { return x !== i; }) : st.q.concat(i);
+    dev.querySelectorAll('[data-q="' + i + '"]').forEach(function (b) { b.classList.toggle('in', !had); var n = b.querySelector('.qb'); if (n) n.classList.toggle('in', !had); }); count(st.q.length);
+  }
+  function setPlay(i) {
+    clearTimeout(bt); st.play = st.play === i ? null : i; st.buf = st.play !== null;
+    if (st.play !== null) { var e = EP[i]; api.setNowPlaying({ title: e.t, podcast: e.p, badge: e.t[0], accent: e.c, accentDark: '#14181f', durationSec: e.m * 60, progressSec: 210 }); bt = setTimeout(function () { st.buf = false; sync(); }, 900); } else api.setPlaying(false);
+    sync();
+  }
+  function sync() { root.querySelectorAll('[data-play]').forEach(function (b) { var on = st.play === +b.dataset.play; b.classList.toggle('on', on); b.classList.toggle('buf', on && st.buf); b.querySelector('.i path').style.d = "path('" + (on ? PAUSE : PLAY) + "')"; }); }
+  function placeInd() { var i = root.querySelector('.m-ind'), on = root.querySelector('.m-tabs .on'); if (i && on) { i.style.width = on.offsetWidth + 'px'; i.style.transform = 'translateX(' + on.offsetLeft + 'px)'; } }
+  function load() {
+    st.loaded = false; var box = root.querySelector('.m-list'); box.innerHTML = Array(7).join('<div class="sk"></div>');
+    setTimeout(function () { if (!box.isConnected) return; st.loaded = true; var err = api.model.pageState === 'error'; box.innerHTML = err ? '<div class="st err"><i>!</i>网络连接失败，请稍后重试<button class="m-link press" data-touch="retry" data-retry>重试</button></div>' : items().map(row).join(''); box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180 * slow }); api.refreshTouchAudit(300); }, 700);
+  }
+
+  /** 列表与详情共用一张封面，进度 v 由弹簧推动；返回时从当前位置直接往回走 */
+  var sh = { v: 0, vel: 0, to: 0, raf: 0, a: null, b: null, n: null };
+  function openEp(i) {
+    if (st.ep !== i) { clearShare(); st.ep = i; var e = EP[i], d = root.querySelector('.m-det'); d.innerHTML = '<div class="m-head"><button class="m-link press" data-touch="back" data-back>← 返回</button></div><div class="body"><div class="m-hero"></div><div><h2>' + esc(e.t) + '</h2><p>' + e.p + ' · ' + e.m + ' 分钟</p><button class="bigq press' + (inQ(i) ? ' in' : '') + '" data-touch="queue" data-q="' + i + '"><span class="qb' + (inQ(i) ? ' in' : '') + '">' + qicon() + '</span><span class="lb"><span class="a">加入播放列表</span><span class="b">已在播放列表</span></span></button></div></div>'; root.scrollTop = root.scrollTop;
+      d.style.top = root.scrollTop / 1 + 'px'; sh.src = root.querySelector('.m-list [data-cv="' + i + '"]'); sh.n = document.createElement('div'); sh.n.className = 'shared'; sh.n.textContent = e.t[0]; sh.n.style.background = e.c; dev.appendChild(sh.n); }
+    drive(1);
+  }
+  function clearShare() { cancelAnimationFrame(sh.raf); if (sh.n) sh.n.remove(); if (sh.src) sh.src.style.visibility = ''; sh.n = sh.src = null; sh.v = sh.vel = 0; st.ep = null; }
+  function drive(to) {
+    sh.to = to; if (lean()) { sh.v = to; paint(); if (!to) clearShare(); return; }
+    var last = performance.now(); cancelAnimationFrame(sh.raf);
+    (function step(now) { var dt = Math.min(.032, Math.max(.001, (now - last) / 1000)) / slow; last = now; for (var j = 0; j < 4; j++) { var h = dt / 4; sh.vel += (-380 * (sh.v - to) - 2 * Math.sqrt(380) * sh.vel) * h; sh.v += sh.vel * h; } if (Math.abs(sh.v - to) < .002 && Math.abs(sh.vel) < .02) { sh.v = to; sh.vel = 0; paint(); if (!to) clearShare(); return; } paint(); sh.raf = requestAnimationFrame(step); })(last);
+  }
+  function paint() {
+    var d = root.querySelector('.m-det'), l = root.querySelector('.m-main'), v = sh.v; if (!sh.n || !d) return; d.style.visibility = v > .01 ? 'visible' : 'hidden'; d.style.opacity = Math.max(0, (v - .35) / .65); d.style.pointerEvents = sh.to ? 'auto' : 'none'; l.style.opacity = Math.max(0, 1 - v * 2.2); l.style.visibility = v > .98 ? 'hidden' : ''; l.style.pointerEvents = sh.to ? 'none' : '';
+    sh.src.style.visibility = 'hidden'; var a = R(sh.src), b = R(d.querySelector('.m-hero')), m = function (k) { return a[k] + (b[k] - a[k]) * v; }, w = m('w'); sh.n.style.cssText += ';width:' + w + 'px;height:' + w + 'px;border-radius:' + w * .13 + 'px;font-size:' + w * .36 + 'px;transform:translate(' + m('x') + 'px,' + m('y') + 'px)';
+  }
+  function clearQ() {
+    var old = st.q; st.q = []; reflow(root.querySelector('.m-list'), qhtml()); root.querySelector('[data-clear]').style.visibility = 'hidden'; count(0); clearTimeout(ut); var u = dev.querySelector('.undo'); if (u) u.remove();
+    u = document.createElement('div'); u.className = 'undo'; u.innerHTML = '已清空 ' + old.length + ' 集<button class="press" data-touch="undo">撤销</button>'; dev.appendChild(u);
+    var tr = function (y) { return 'translate(-50%,' + y + 'px)'; }; u.style.transform = tr(0); u.animate([{ opacity: 0, transform: tr(lean() ? 0 : 24) }, { opacity: 1, transform: tr(0) }], { duration: 240 * slow, easing: 'cubic-bezier(.23,1,.32,1)' });
+    var bye = function () { clearTimeout(ut); u.animate([{ opacity: 1 }, { opacity: 0, transform: tr(lean() ? 0 : 14) }], { duration: 160 * slow, fill: 'forwards' }).onfinish = function () { u.remove(); }; };
+    ut = setTimeout(bye, 6000); u.querySelector('button').onclick = function (e) { e.stopPropagation(); st.q = old; count(old.length); if (st.page === 'queue') { reflow(root.querySelector('.m-list'), qhtml()); root.querySelector('[data-clear]').style.visibility = ''; } bye(); };
+  }
+  function vars() { var s = dev.style, set = function (n, x) { s.setProperty('--sp-' + n, x.css); s.setProperty('--t-' + n, x.ms * slow + 'ms'); }; s.setProperty('--s', slow); set('fast', FAST); set('def', DEF); set('eff', EFF); dev.classList.toggle('lean', !!lean()); }
+  K.mount({
+    mountEl: '#app', title: '动画质量', activeTab: 'subscriptions', playing: false, queueSize: 3,
+    tabs: [
+      { key: 'subscriptions', label: '订阅', svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="9" width="18" height="12" rx="2"/><path d="M6 5.5h12M9 2.5h6"/></svg>' },
+      { key: 'queue', label: '播放列表', svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h15M4 12h15M4 18h9"/></svg>' },
+      { key: 'me', label: '我的', svg: '<svg class="xyz-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20.5c1-4 4-6 8-6s7 2 8 6"/></svg>' }],
+    states: [{ key: 'rich', label: '正常速度' }, { key: 'slow', label: '放慢 5 倍' }, { key: 'zoom', label: '按钮特写' }, { key: 'lean', label: '精简' }, { key: 'error', label: '加载失败' }],
+    renderContent: function (ctx) {
+      api = ctx; var s = ctx.model.pageState, tab = ctx.model.activeTab, tiny = ctx.metrics.contentLogicalW < 620 ? 'tiny ' : ''; st.page = tab === 'queue' ? 'queue' : tab === 'me' ? 'me' : s === 'zoom' ? 'zoom' : 'list';
+      if (st.page === 'me') return '<div class="' + tiny + '"><div class="setc"><b>动画效果</b><p>选择界面动画的多少，精简更省性能。</p><div class="m-tabs"><span class="m-ind"></span><button class="press ' + (lean() ? '' : 'on') + '" data-touch="rich" data-lv="0">丰富</button><button class="press ' + (lean() ? 'on' : '') + '" data-touch="lean" data-lv="1">精简</button></div></div></div>';
+      if (st.page === 'queue') return '<div class="one ' + tiny + '"><div class="m-head"><h1>播放列表</h1><span class="sp"></span><button class="m-link press" data-touch="clear" data-clear style="visibility:' + (st.q.length ? '' : 'hidden') + '">清空</button></div><div class="m-list">' + qhtml() + '</div></div>';
+      if (st.page === 'zoom') return '<div class="' + tiny + '"><div class="zoomc"><figure><div class="z">' + qbtn(0) + '</div>加入播放列表</figure><figure><div class="z">' + pbtn(0) + '</div>播放</figure></div></div>';
+      return '<div class="' + tiny + '" style="position:relative;min-height:440px"><div class="m-main"><div class="m-head"><div class="m-tabs"><span class="m-ind"></span>' + FL.map(function (n, i) { return '<button class="press ' + (st.f === i ? 'on' : '') + '" data-touch="filter" data-f="' + i + '">' + n + '</button>'; }).join('') + '</div></div><div class="m-list">' + (st.loaded ? items().map(row).join('') : '') + '</div></div><div class="m-det"></div></div>';
+    },
+    onMetricsChange: function (ctx) { ctx.rerender({ preserveScroll: true }); },
+    onPlaybackChange: function () { if (root && !api.model.playing && st.play !== null) { st.play = null; st.buf = false; sync(); } },
+    bindEvents: function (r, ctx) {
+      api = ctx; root = r; dev = r.closest('.xyz-device'); if (sh.n) clearShare(); st.ep = null; slow = ctx.model.pageState === 'slow' ? 5 : 1; if (ctx.model.pageState !== st.last && ctx.model.pageState !== 'lean') st.lean = false; vars(); placeInd();
+      if (st.page === 'list' && (!st.loaded || (st.last !== ctx.model.pageState && (st.last === 'error' || ctx.model.pageState === 'error')))) load(); st.last = ctx.model.pageState;
+      root.onclick = function (ev) {
+        var b = ev.target.closest('[data-play],[data-q],[data-f],[data-back],[data-retry],[data-lv],[data-row],[data-top],[data-rm],[data-clear]'); if (!b) return; var d = b.dataset;
+        if (d.play) setPlay(+d.play); else if (d.q) toggleQ(+d.q); else if ('back' in d) drive(0);
+        else if (d.f) { if (+d.f === st.f) return; st.f = +d.f; root.querySelectorAll('[data-f]').forEach(function (x) { x.classList.toggle('on', x === b); }); placeInd(); reflow(root.querySelector('.m-list'), items().map(row).join('')); }
+        else if ('retry' in d) { ctx.model.pageState = 'rich'; ctx.rerender({}); }
+        else if (d.top) { st.q = [+d.top].concat(st.q.filter(function (x) { return x !== +d.top; })); reflow(root.querySelector('.m-list'), qhtml(), d.top); }
+        else if (d.rm) { st.q = st.q.filter(function (x) { return x !== +d.rm; }); reflow(root.querySelector('.m-list'), qhtml()); count(st.q.length); if (!st.q.length) root.querySelector('[data-clear]').style.visibility = 'hidden'; }
+        else if ('clear' in d) clearQ();
+        else if (d.lv) { st.lean = d.lv === '1'; if (!st.lean && ctx.model.pageState === 'lean') { ctx.model.pageState = 'rich'; st.last = 'rich'; } root.querySelectorAll('[data-lv]').forEach(function (x) { x.classList.toggle('on', x === b); }); vars(); placeInd(); }
+        else if (d.row && st.page === 'list') openEp(+d.row);
+      };
+    }
+  });
+  document.addEventListener('pointerdown', function (e) { var p = e.target.closest('.press'); if (p) p.classList.add('dn'); });
+  ['pointerup', 'pointercancel', 'dragstart'].forEach(function (n) { document.addEventListener(n, function () { document.querySelectorAll('.dn').forEach(function (p) { p.classList.remove('dn'); }); }); });
+})();
+</script>
+</body>
+</html>

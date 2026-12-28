@@ -14,8 +14,10 @@
     { key: 'seal08', label: '海豹 08', w: 1280, h: 600, desc: '海豹 08 实车窗口 1280×600dp' },
     { key: 'screen3k', label: '3K 标准', w: 1280, h: 640, desc: '3K 2880×1440 / 2.25 = 1280×640dp（对齐 UiSnapshots）' },
     { key: 'compact', label: '紧凑横屏', w: 960, h: 600, desc: '960×600dp' },
+    { key: 'split7', label: '七分屏', w: 896, h: 600, desc: '7:3 分屏的大窗 896×600dp' },
     { key: 'split12', label: '1/2 分屏', w: 640, h: 600, desc: '640×600dp' },
     { key: 'split13', label: '1/3 窄屏', w: 420, h: 600, desc: '420×600dp（<600dp 切底栏）' },
+    { key: 'split3', label: '三分屏', w: 384, h: 600, desc: '7:3 分屏的小窗 384×600dp' },
     { key: 'portrait', label: '竖屏', w: 420, h: 760, desc: '420×760dp' },
     { key: 'ultrawide', label: '超宽屏', w: 1440, h: 640, desc: '带鱼屏扩展场景 1440×640dp' },
   ];

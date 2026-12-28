@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>播放页专注阅读 · xyzcar 原型</title>
+<link rel="stylesheet" href="../_kit/car-kit.css" />
+<style>
+  /* 播放页跟随外框缩放，不套内容区倍率 */
+  .xyz-content-host { margin:0 !important; } .xyz-content-scaler { transform:none !important; width:100% !important; height:100% !important; overflow:hidden !important; }
+  .xyz-view-wrap { height:100%; }
+  .pl { --a:#2BD4D0; position:relative; width:100%; height:100%; color:#fff; overflow:hidden; background:radial-gradient(circle at 20% 25%,rgba(43,212,208,.34),transparent 55%),radial-gradient(circle at 85% 55%,rgba(43,212,208,.16),transparent 50%),linear-gradient(160deg,#17474a,#122427); }
+  .pl > * { position:absolute; }
+  .pl button { font-family:inherit; color:inherit; border:0; background:none; padding:0; cursor:pointer; display:grid; place-items:center; }
+  .tap > * { transition:transform 150ms cubic-bezier(.2,.9,.3,1); } .tap:active > * { transform:scale(.9); }
+  .cv { border-radius:16px; background:linear-gradient(140deg,#5cf0ea,#13999a); display:grid; place-items:center; font-weight:800; color:#06383a; box-shadow:0 10px 28px rgba(0,0,0,.28); }
+  .tt { display:flex; flex-direction:column; justify-content:center; gap:4px; text-align:left !important; }
+  .tt b { font-weight:700; display:-webkit-box; -webkit-box-orient:vertical; overflow:hidden; }
+  .tt span { color:var(--a); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .seek { display:flex; flex-direction:column; justify-content:center; gap:12px; }
+  .seek .bar { height:8px; border-radius:9px; background:rgba(255,255,255,.2); } .seek .bar i { display:block; height:100%; border-radius:9px; background:var(--a); }
+  .seek .tm { display:flex; justify-content:space-between; font-size:21px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .pbtn svg.ring { position:absolute; inset:0; width:100%; height:100%; transform:rotate(-90deg); }
+  .pbtn .face { width:84%; height:84%; border-radius:50%; background:linear-gradient(#63e8e4,#17c9c6); color:#0b1718; display:grid; place-items:center; }
+  .acts { display:flex; gap:clamp(6px,2%,16px); justify-content:center; align-items:center; }
+  .act { width:max(84px,var(--t)); height:var(--t); border-radius:20px !important; background:rgba(255,255,255,.1) !important; font-size:20px; font-weight:700; }
+  .act.on { background:rgba(43,212,208,.26) !important; color:var(--a); outline:1px solid rgba(43,212,208,.5); }
+  .pane { border-radius:28px; background:rgba(0,0,0,.22); border:1px solid rgba(255,255,255,.12); overflow:hidden; }
+  .pane .sc { position:absolute; inset:0; overflow-y:auto; scrollbar-width:none; padding:14px; scroll-behavior:smooth;
+    -webkit-mask:linear-gradient(transparent,#000 34px,#000 calc(100% - 34px),transparent); mask:linear-gradient(transparent,#000 34px,#000 calc(100% - 34px),transparent); }
+  .ln { width:100%; min-height:var(--t); display:block !important; place-items:normal !important; text-align:left; padding:8px 12px !important; border-radius:18px; font-size:24px; line-height:35px; font-weight:500; }
+  /* 只有正在读的这句显示时间，上下各一句淡淡地显示，其余只留位置 */
+  .ln time { display:block; font-size:18px; line-height:24px; font-weight:700; font-variant-numeric:tabular-nums; opacity:0; transition:opacity 300ms; } .ln.near time { opacity:.36; } .ln.on time { opacity:1; color:var(--a); }
+  .ln span { color:transparent; -webkit-background-clip:text; background-clip:text; background-image:linear-gradient(90deg,#fff var(--f,0%),rgba(255,255,255,.6) var(--f,0%)); } .ln:not(.on) span { background-image:linear-gradient(rgba(255,255,255,.46),rgba(255,255,255,.46)); }
+  .fold { width:100%; min-height:var(--t); display:block !important; text-align:left; padding:6px 8px !important; } .fold b { font-size:22px; } .fold p { margin:4px 0 0; font-size:20px; line-height:28px; color:rgba(255,255,255,.62); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .fold.open p { -webkit-line-clamp:99; }
+  .row { width:100%; min-height:var(--t); display:flex !important; align-items:center; gap:14px; text-align:left; padding:10px 14px !important; margin-top:8px; border-radius:16px; background:rgba(255,255,255,.05) !important; font-size:21px; line-height:29px; }
+  .row time { font-size:18px; font-weight:700; opacity:.65; } .row.on { background:rgba(43,212,208,.18) !important; } .row.on time { color:var(--a); opacity:1; }
+  .row i { flex:none; width:56px; height:56px; border-radius:12px; } .row span { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .msg { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; font-size:23px; font-weight:600; text-align:center; padding:20px; }
+  .msg .rt { min-height:var(--t); padding:0 34px !important; border-radius:20px; background:rgba(43,212,208,.22) !important; color:var(--a); font-size:22px; font-weight:600; }
+  .spin { width:44px; height:44px; border-radius:50%; border:4px solid rgba(255,255,255,.2); border-top-color:var(--a); animation:sp 900ms linear infinite; } @keyframes sp { to { transform:rotate(1turn) } }
+  .pane { touch-action:pan-y; user-select:none; } .pane .in { position:absolute; top:0; bottom:0; left:0; } .pane .sc > * { max-width:920px; margin-left:auto !important; margin-right:auto !important; }
+  .dock { border-radius:28px; background:rgba(0,0,0,.22); border:1px solid rgba(255,255,255,.12); }
+  .grip { display:grid; place-items:center; pointer-events:none; } .grip i { width:5px; height:56px; border-radius:9px; background:rgba(255,255,255,.34); }
+  .clock { text-align:center; font-size:19px; font-weight:700; font-variant-numeric:tabular-nums; color:var(--a); line-height:26px; }
+  .pl .cv button { position:absolute; left:50%; top:50%; width:max(100%,var(--t)); height:max(100%,var(--t)); transform:translate(-50%,-50%); }
+  .focus .ln { font-size:27px; line-height:39px; } .focus .fold p,.focus .row { font-size:23px; line-height:33px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="../_kit/car-kit.js"></script>
+<script>
+(function () {
+  var esc = XyzCarKit.esc, fmt = XyzCarKit.formatTime, DUR = 4200;
+  var LINES = ['今天我们想聊一个大家可能都遇到过的问题。','先说说我自己最近的一个经历吧。','那天我开车在路上，突然想到一件事情。','其实很多时候我们并没有真正想清楚自己要什么。','对，我觉得这一点特别重要。','我们先把背景交代一下，方便第一次听的朋友。','这里有一句特别长的话，用来检查在三分屏这种很窄的窗口里，文字会不会被挤成一列，读起来是不是还舒服。','所以后来我换了一个思路。','结果反而比原来顺利很多。','你有没有类似的感受？','有，而且不止一次。','那我们接着往下讲。','下一段会说到具体怎么做。','先别急，我们一步一步来。'];
+  var CH = [[30,'开场与背景介绍'],[725,'核心话题展开'],[2320,'深度案例拆解，标题比较长的一章也只占两行'],[3490,'总结与延伸推荐']];
+  var QU = [['一封迟到二十年的信','#C96F4A'],['修钟表的人：听众来信合集','#5C6BC0'],['消失的灯塔看守人','#5AA469'],['城市地图的错误，后来怎么样了','#B05CB8'],['最后一间录像厅','#C2A03E']];
+  /** v 是整页唯一的动画量：0 大按钮，1 并排，2 专注。手指拖动和弹簧都只改它 */
+  var st = { pane: 'transcript', pos: 744, play: true, fold: false, load: 'ok', prefer: 1 };
+  var mv = { v: 1, to: 1, vel: 0, raf: 0 };
+  var api, el = {}, lastTap = 0;
+  var ICON = {
+    down: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
+    pause: '<svg width="46%" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="3" width="5" height="18" rx="2"/><rect x="14" y="3" width="5" height="18" rx="2"/></svg>',
+    play: '<svg width="50%" viewBox="0 0 24 24" fill="currentColor"><path d="M7 3.5v17L21 12z"/></svg>',
+    queue: '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h14M4 11h14M4 16h8"/><path d="M15 14l6 3.5-6 3.5z" fill="currentColor" stroke="none"/></svg>',
+    notes: '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.1"/></svg>',
+    transcript: '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 11h4M14 11h3M7 15h7"/></svg>' };
+  function skip(n, flip) { return '<svg width="60" height="60" viewBox="0 0 48 48" fill="none"><g' + (flip ? ' transform="translate(48 0) scale(-1 1)"' : '') + '><path d="M14 13a16 16 0 1 0 10-4" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><path d="M25 2v14l-9-7z" fill="currentColor"/></g><text x="24" y="30.5" font-size="14" font-weight="800" fill="currentColor" text-anchor="middle">' + n + '</text></svg>'; }
+  function line() { return Math.max(0, Math.min(LINES.length - 1, Math.floor((st.pos - 732) / 6))); }
+  function chap() { var k = 0; CH.forEach(function (c, i) { if (st.pos >= c[0]) k = i; }); return k; }
+
+  function paneHtml() {
+    if (st.pane === 'transcript' && st.load === 'loading') return '<div class="msg"><div class="spin"></div>正在加载文字稿…</div>';
+    if (st.pane === 'transcript' && st.load === 'error') return '<div class="msg">文字稿加载失败<button class="rt" data-touch="retry" data-do="retry">重试</button></div>';
+    if (st.pane === 'transcript') return '<div class="sc">' + LINES.map(function (t, i) { return '<button class="ln" data-touch="line" data-seek="' + (732 + i * 6) + '"><time>' + fmt(732 + i * 6) + '</time><span>' + t + '</span></button>'; }).join('') + '</div>';
+    if (st.pane === 'notes') return '<div class="sc"><button class="fold' + (st.fold ? ' open' : '') + '" data-touch="fold" data-do="fold"><b>节目简介 ' + (st.fold ? '▴' : '▾') + '</b><p>本期围绕车里的收听体验展开，聊聊大触控、多端进度同步与内容排版。后半段回答了几位听众的来信，也介绍了接下来几期的安排，欢迎在评论区告诉我们你最想听什么。</p></button>' + CH.map(function (c) { return '<button class="row" data-touch="chapter" data-seek="' + c[0] + '"><time>' + fmt(c[0]) + '</time><span>' + c[1] + '</span></button>'; }).join('') + '</div>';
+    return '<div class="sc">' + QU.map(function (q) { return '<button class="row" data-touch="queue" data-do="q"><i style="background:' + q[1] + '"></i><span>' + q[0] + '</span></button>'; }).join('') + '</div>';
+  }
+  function html() {
+    return '<div class="pl"><div class="dock" data-k="dock"></div>' +
+      '<button class="tap" data-k="close" data-touch="close" data-do="close" aria-label="收起"><span>' + ICON.down + '</span></button>' +
+      '<div class="tt" data-k="title"><b>如何在车里听懂一期很长的节目：主播和听众的对谈</b><span>慢速电台</span></div>' +
+      '<div class="seek" data-k="seek"><div class="bar"><i></i></div><div class="tm"><span class="t0"></span><span class="t1"></span></div></div>' +
+      '<div class="acts" data-k="acts"><button class="act" data-touch="speed" data-do="speed">1.25x</button>' + ['queue', 'notes', 'transcript'].map(function (p) { return '<button class="act" data-touch="' + p + '" data-pane="' + p + '">' + ICON[p] + '</button>'; }).join('') + '</div>' +
+      '<div class="pane" data-k="pane"><div class="in"></div></div><div class="grip" data-k="grip"><i></i></div>' +
+      '<div class="cv" data-k="cover"><span>声</span><button data-touch="cover" data-do="cover" aria-label="封面"></button></div><div class="clock" data-k="clock"></div>' +
+      '<button class="tap" data-k="back" data-touch="back15" data-do="b"><span style="display:grid">' + skip(15) + '</span></button>' +
+      '<button class="tap pbtn" data-k="play" data-touch="play" data-do="p"><svg class="ring" viewBox="0 0 100 100" fill="none" stroke-width="4"><circle cx="50" cy="50" r="47" stroke="rgba(255,255,255,.2)"/><circle class="rp" cx="50" cy="50" r="47" stroke="#9ff5f2" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100"/></svg><span class="face"></span></button>' +
+      '<button class="tap" data-k="fwd" data-touch="fwd30" data-do="f"><span style="display:grid">' + skip(30, true) + '</span></button></div>';
+  }
+
+  var PANE_MIN = 460; // 并排时右侧至少这么宽才读得舒服，不够就跳过并排
+  function dims() {
+    var m = api.metrics, W = m.logicalW, H = m.logicalH, pad = W < 500 ? 16 : 28, gap = 44, L = (W - pad * 2 - gap) * .475;
+    var t = Math.max(72, Math.ceil(72 / m.chromeScale));
+    return { W: W, H: H, pad: pad, gap: gap, L: L, t: t, sk: Math.max(80, t), split: W - pad * 2 - gap - L >= PANE_MIN && H >= 460, tall: W < H };
+  }
+  function stops() { return dims().split ? [0, 1, 2] : [0, 2]; }
+  /** 每种排布里各元素的 [x, y, 宽, 高, 透明度] */
+  function rects(stop) {
+    var d = dims(), W = d.W, H = d.H, pad = d.pad, t = d.t, sk = d.sk, L = d.L, R = {}, x = pad, cx;
+    R.close = [x, 14, t, t, 1];
+    if (stop < 2 && d.split) {
+      cx = x + L / 2; var open = stop === 1, ph = Math.min(118, H * .2), ty = Math.max(94, H * .17), rx = x + L + d.gap, rw = W - pad - rx, big = Math.min(H * .62, 420, rw);
+      R.title = [x + (open ? 118 : 0), ty, L - (open ? 118 : 0), 104, 1]; R.seek = [x, Math.max(ty + 106, H * .42), L, 72, 1];
+      R.cover = open ? [x, ty + 2, 100, 100, 1] : [rx + (rw - big) / 2, (H - big) / 2, big, big, 1];
+      R.play = [cx - ph / 2, H * .585, ph, ph, 1]; R.back = [cx - ph / 2 - 44 - sk, H * .585 + ph / 2 - sk / 2, sk, sk, 1]; R.fwd = [cx + ph / 2 + 44, H * .585 + ph / 2 - sk / 2, sk, sk, 1];
+      R.acts = [x, H - t - 16, L, t, 1]; R.pane = open ? [rx, 18, rw, H - 36, 1] : [W + 20, 18, rw, H - 36, 0];
+      R.dock = [x, 18, L, H - 36, 0]; R.clock = [cx - 60, ty + 104, 120, 26, 0]; R.grip = [R.pane[0] - 24, H / 2 - 40, 24, 80, open ? 1 : 0];
+    } else if (stop < 2) {
+      var c = W < 500 ? 84 : 104, p = Math.min(124, H * .21), cy = Math.max(t + 12, H * .155), g = Math.min(130, (W - pad * 2 - p) / 2 - 4);
+      R.close = [pad - 8, 8, t, t, 1]; R.cover = [pad, cy, c, c, 1]; R.title = [pad + c + 18, cy - 4, W - pad * 2 - c - 18, c + 8, 1]; R.seek = [pad, Math.max(cy + c + 4, H * .39), W - pad * 2, 72, 1];
+      R.play = [W / 2 - p / 2, H * .555, p, p, 1]; R.back = [W / 2 - p / 2 - g / 2 - sk / 2, H * .555 + p / 2 - sk / 2, sk, sk, 1]; R.fwd = [W / 2 + p / 2 + g / 2 - sk / 2, H * .555 + p / 2 - sk / 2, sk, sk, 1];
+      R.acts = [pad, H - t - 20, W - pad * 2, t, 1]; R.pane = [W + 20, 16, W - 60, H - 32, 0]; R.dock = d.tall ? [pad, H, W - pad * 2, 90, 0] : [-130, 16, 120, H - 32, 0]; R.clock = [pad, cy + c, c, 26, 0]; R.grip = [W, H / 2 - 40, 24, 80, 0];
+    } else if (d.tall) {
+      // 窗口竖长：控制收到底部一条，文字占满整行
+      var dh = t + 20, dy = H - dh - 12, sz = t + 8, bw = W - 24, slot = bw / 4, mid = dy + dh / 2, cs = Math.min(64, t - 8);
+      R.dock = [12, dy, bw, dh, 1]; R.close = [8, 6, t, t, 1]; R.title = [t + 16, 6, W - t - 32, t, 1];
+      R.cover = [12 + slot * .5 - cs / 2, mid - cs / 2, cs, cs, 1]; R.back = [12 + slot * 1.5 - t / 2, mid - t / 2, t, t, 1]; R.play = [12 + slot * 2.5 - sz / 2, mid - sz / 2, sz, sz, 1]; R.fwd = [12 + slot * 3.5 - t / 2, mid - t / 2, t, t, 1];
+      R.pane = [12, t + 14, W - 24, dy - t - 24, 1]; R.seek = [pad, dy - 72, W - pad * 2, 72, 0]; R.acts = [pad, H, W - pad * 2, t, 0]; R.clock = [12, dy - 26, slot, 26, 0]; R.grip = [2, t + 14 + (dy - t - 24) / 2 - 40, 10, 80, 1];
+    } else {
+      // 窗口横长：控制收成左侧一栏，和文字卡片等高同圆角
+      var rw2 = Math.max(t + 28, 112), h = H - 32, x0 = 16, c0 = x0 + rw2 / 2, cv = Math.max(76, Math.min(80, rw2 - 28)), z = Math.max(t, 92), used = t + cv + 26 + t * 2 + z, room = h - used - 20, clock = room > 0, g2 = Math.max(0, Math.min(20, (clock ? room : room + 26) / 5));
+      var yc = 16 + 6 + t, top = yc + cv + (clock ? 32 : 6), ctl = t * 2 + z + g2 * 2, yb = top + (16 + h - top - ctl) / 2;
+      R.dock = [x0, 16, rw2, h, 1]; R.close = [c0 - t / 2, 22, t, t, 1]; R.cover = [c0 - cv / 2, yc, cv, cv, 1]; R.clock = [x0, yc + cv + 6, rw2, 26, clock ? 1 : 0];
+      R.back = [c0 - t / 2, yb, t, t, 1]; R.play = [c0 - z / 2, yb + t + g2, z, z, 1]; R.fwd = [c0 - t / 2, yb + t + z + g2 * 2, t, t, 1];
+      R.pane = [x0 + rw2 + 22, 16, W - x0 * 2 - rw2 - 22, h, 1]; R.title = [x0 + rw2 + 22, 22, 300, 80, 0]; R.seek = [x0, H * .42, 300, 72, 0]; R.acts = [x0, H - t - 16, 300, t, 0]; R.grip = [x0 + rw2, H / 2 - 40, 22, 80, 1];
+    }
+    return R;
+  }
+  function draw() {
+    if (!el.root) return;
+    el.root.style.setProperty('--t', dims().t + 'px');
+    var s = stops(), v = mv.v, a = s[0], b = s[s.length - 1];
+    for (var i = 0; i < s.length - 1; i++) if (v >= s[i] && v <= s[i + 1]) { a = s[i]; b = s[i + 1]; }
+    var A = rects(a), B = rects(b), k = (v - a) / (b - a);
+    Object.keys(el.k).forEach(function (n) {
+      var e = el.k[n], p = A[n], q = B[n], mix = function (j) { return p[j] + (q[j] - p[j]) * k; };
+      // 只在一边出现的元素在前半程就淡完，不和移动中的按钮叠在一起
+      var kk = Math.max(0, Math.min(1, k)), o = p[4] === q[4] ? p[4] : p[4] > q[4] ? Math.max(0, 1 - kk * 2.4) : Math.max(0, (kk - .55) / .45);
+      if (n === 'pane' || n === 'grip') o = p[4] === q[4] ? p[4] : p[4] ? 1 - kk : Math.min(1, kk * 2);
+      var h = mix(3), w = mix(2); e.style.cssText = 'left:0;top:0;transform:translate(' + mix(0) + 'px,' + mix(1) + 'px);width:' + w + 'px;height:' + h + 'px;opacity:' + o + (o < .05 ? ';visibility:hidden;pointer-events:none' : '');
+      if (n === 'cover') { e.style.fontSize = w * .42 + 'px'; e.style.borderRadius = Math.max(14, Math.min(28, w * .12 + 6)) + 'px'; }
+    });
+    // 内容只在过半时换一次排版，用极短的模糊遮住换行，不逐帧重排
+    var near = k < .5 ? a : b, box = rects(near === 0 ? (s[1]) : near).pane, inn = el.k.pane.firstChild, focus = near === 2 || (near === 0 && s[1] === 2);
+    if (inn._w !== box[2] || inn._f !== focus) {
+      var first = inn._w == null; inn._w = box[2]; inn._f = focus; inn.style.width = box[2] + 'px'; el.root.classList.toggle('focus', focus && box[2] > 600); el.root.classList.toggle('slim', box[2] < 460); tick(true);
+      if (!first) inn.animate([{ opacity: .25, filter: 'blur(5px)' }, { opacity: 1, filter: 'blur(0)' }], { duration: 220, easing: 'cubic-bezier(.23,1,.32,1)' });
+    }
+    el.k.title.children[0].style.cssText = (function (one) { return '-webkit-line-clamp:' + (one ? 1 : 2) + ';font-size:' + (one ? 21 : dims().W < 500 ? 23 : 27) + 'px;line-height:' + (one ? 28 : dims().W < 500 ? 30 : 36) + 'px'; })(near === 2);
+    el.k.title.children[1].style.fontSize = near === 2 ? '18px' : '21px';
+  }
+  /** 有速度就接着手指的速度走；点按触发时不回弹 */
+  function go(to, flick) {
+    mv.to = to; var z = flick ? .82 : 1, k = 300, last = performance.now(); cancelAnimationFrame(mv.raf);
+    if (to && dims().split) st.prefer = to; // 被迫专注的小窗口不改用户的习惯
+    el.root.querySelectorAll('[data-pane]').forEach(function (b) { b.classList.toggle('on', to > 0 && b.dataset.pane === st.pane); });
+    (function step(now) {
+      var dt = Math.min(.032, Math.max(.001, (now - last) / 1000)); last = now;
+      for (var i = 0; i < 4; i++) { var h = dt / 4; mv.vel += (-k * (mv.v - to) - 2 * z * Math.sqrt(k) * mv.vel) * h; mv.v += mv.vel * h; }
+      var s = stops(); mv.v = Math.max(s[0], Math.min(s[s.length - 1], mv.v));
+      if (Math.abs(mv.v - to) < .0015 && Math.abs(mv.vel) < .02) { mv.v = to; mv.vel = 0; draw(); api.refreshTouchAudit(60); return; }
+      draw(); mv.raf = requestAnimationFrame(step);
+    })(last);
+  }
+  function openStop() { var s = stops(); return s.indexOf(st.prefer) > 0 ? st.prefer : s[1]; }
+  function fillPane() { el.k.pane.firstChild.innerHTML = paneHtml(); tick(true); }
+  /** 横向拖文字区：往左更专注，往右让出控制区。只认横向，不影响上下滚动 */
+  function bindDrag(host) {
+    var g = null;
+    host.addEventListener('pointerdown', function (e) { if (e.button) return; g = { x: e.clientX, y: e.clientY, on: false, id: e.pointerId, v0: mv.v, lx: e.clientX, lt: performance.now(), vel: 0 }; });
+    window.addEventListener('pointermove', function (e) {
+      if (!g || e.pointerId !== g.id) return; var dx = e.clientX - g.x, dy = e.clientY - g.y;
+      if (!g.on) { if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return; if (Math.abs(dy) > Math.abs(dx) || (mv.v < .02 && dx > 0)) { g = null; return; } g.on = true; g.x = e.clientX; g.v0 = mv.v; cancelAnimationFrame(mv.raf); }
+      dx = e.clientX - g.x; var sc = el.root.getBoundingClientRect().width / api.metrics.logicalW, d = dims(), s = stops(), span = (d.split ? d.L : d.W) * sc * .9, unit = d.split ? 1 : 2;
+      var now = performance.now(); g.vel = -(e.clientX - g.lx) / span * unit / Math.max(.008, (now - g.lt) / 1000); g.lx = e.clientX; g.lt = now;
+      mv.v = Math.max(s[0], Math.min(s[s.length - 1], g.v0 - dx / span * unit)); draw();
+    });
+    function end(e) {
+      if (!g || e.pointerId !== g.id) return; var was = g.on, vel = performance.now() - g.lt > 50 ? 0 : g.vel; g = null; if (!was) return;
+      dragged = performance.now(); var s = stops(), aim = e.type === 'pointercancel' ? mv.v : mv.v + vel * .18, best = s.reduce(function (p, c) { return Math.abs(c - aim) < Math.abs(p - aim) ? c : p; });
+      mv.vel = Math.max(-12, Math.min(12, vel)); go(best, true);
+    }
+    window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
+  }
+  var dragged = 0;
+  function tick(jump) {
+    if (!el.root || !el.root.isConnected) return;
+    var p = st.pos / DUR * 100;
+    el.root.querySelector('.bar i').style.width = p + '%'; el.root.querySelector('.rp').setAttribute('stroke-dasharray', p + ' 100');
+    el.root.querySelector('.t0').textContent = fmt(st.pos); el.root.querySelector('.t1').textContent = '-' + fmt(DUR - st.pos);
+    el.root.querySelector('.face').innerHTML = st.play ? ICON.pause : ICON.play;
+    el.k.clock.textContent = fmt(st.pos); el.k.title.children[1].textContent = mv.v > 1.5 ? fmt(st.pos) + ' / ' + fmt(DUR) : '慢速电台';
+    var sc = el.k.pane.querySelector('.sc'); if (!sc) return;
+    var cur = st.pane === 'transcript' ? line() : st.pane === 'notes' ? chap() : -1;
+    sc.querySelectorAll('.ln,.row').forEach(function (e, i) { e.classList.toggle('on', i === cur); e.classList.toggle('near', Math.abs(i - cur) === 1); if (i === cur) e.style.setProperty('--f', Math.min(100, (st.pos - 732 - i * 6) / 5 * 100) + '%'); });
+    var on = sc.querySelector('.ln.on'); if (on && (jump || Date.now() - lastTap > 5000)) sc.scrollTo({ top: on.offsetTop - sc.clientHeight * .28, behavior: jump ? 'auto' : 'smooth' });
+  }
+  function setPane(p) {
+    if (p === st.pane && mv.to > 0) return go(0);
+    var swap = p !== st.pane; st.pane = p; if (swap || !el.k.pane.firstChild.innerHTML) { fillPane(); if (mv.v > .5) el.k.pane.firstChild.animate([{ opacity: 0, filter: 'blur(4px)' }, { opacity: 1, filter: 'blur(0)' }], { duration: 200, easing: 'ease-out' }); }
+    go(mv.to > 0 ? mv.to : openStop());
+  }
+
+  XyzCarKit.mount({
+    mountEl: '#app', title: '播放页专注阅读', viewport: 'seal08', chrome: false,
+    states: [{ key: 'transcript', label: '文字稿' }, { key: 'notes', label: '简介与章节' }, { key: 'queue', label: '播放列表' }, { key: 'loading', label: '加载中' }, { key: 'error', label: '报错' }],
+    renderContent: function (ctx) {
+      api = ctx; var s = ctx.model.pageState;
+      st.load = s === 'loading' || s === 'error' ? s : 'ok'; st.pane = st.load === 'ok' ? s : 'transcript'; mv.v = mv.to = openStop(); mv.vel = 0;
+      return html();
+    },
+    onMetricsChange: function () { cancelAnimationFrame(mv.raf); mv.vel = 0; if (mv.to) mv.to = openStop(); mv.v = mv.to; draw(); tick(true); api.refreshTouchAudit(400); },
+    bindEvents: function (root, ctx) {
+      api = ctx; el.root = root.querySelector('.pl'); el.k = {};
+      el.root.querySelectorAll('[data-k]').forEach(function (e) { el.k[e.dataset.k] = e; });
+      fillPane(); draw(); go(mv.to); tick(true); if (!root._drag) { root._drag = 1; bindDrag(root); }
+      root.onpointerdown = function (e) { if (e.target.closest('.sc')) lastTap = Date.now(); };
+      root.onwheel = function () { lastTap = Date.now(); };
+      root.onclick = function (ev) {
+        if (performance.now() - dragged < 120) return; var b = ev.target.closest('button'); if (!b) return; var d = b.dataset;
+        if (d.pane) return setPane(d.pane);
+        if (d.seek) { st.pos = +d.seek; st.play = true; lastTap = 0; return tick(); }
+        if (d.do === 'cover') { var s = stops(); return go(mv.to > 0 ? s[s.indexOf(mv.to) - 1] : openStop()); }
+        if (d.do === 'b') st.pos = Math.max(0, st.pos - 15); if (d.do === 'f') st.pos = Math.min(DUR, st.pos + 30); if (d.do === 'p') st.play = !st.play;
+        if (d.do === 'fold') { st.fold = !st.fold; fillPane(); } if (d.do === 'retry') { st.load = 'ok'; fillPane(); }
+        if (d.do === 'close') ctx.toast('收起播放页'); if (d.do === 'q') ctx.toast('播放这一集');
+        tick();
+      };
+    }
+  });
+  setInterval(function () { if (st.play && st.pos < DUR) { st.pos++; tick(); } }, 1000);
+})();
+</script>
+</body>
+</html>
