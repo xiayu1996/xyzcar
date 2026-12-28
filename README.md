@@ -4,7 +4,7 @@
 
 # 小宇宙车机版
 
-适用于比亚迪 DiLink 车机的非官方小宇宙 FM 客户端，优先适配海豹 08 EV。
+适用于比亚迪 DiLink 车机的非官方小宇宙 FM 客户端。
 
 [![Release](https://img.shields.io/github/v/release/xiayu1996/xyzcar?include_prereleases)](https://github.com/xiayu1996/xyzcar/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20NC%201.0.0-blue)](LICENSE)
