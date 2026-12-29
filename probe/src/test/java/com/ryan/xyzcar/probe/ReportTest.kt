@@ -1,0 +1,103 @@
+package com.ryan.xyzcar.probe
+
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.DecodeHintType
+import com.google.zxing.common.BitMatrix
+import com.google.zxing.qrcode.decoder.Decoder
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.zip.Inflater
+
+class ReportTest {
+    private val alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+    private fun unpack(payload: String): String {
+        val s = payload.removePrefix(Codec.PREFIX)
+        val bytes = s.chunked(3).flatMap { c ->
+            val v = c.foldIndexed(0) { i, acc, ch -> acc + alphabet.indexOf(ch) * listOf(1, 45, 2025)[i] }
+            if (c.length == 3) listOf((v shr 8).toByte(), v.toByte()) else listOf(v.toByte())
+        }.toByteArray()
+        val inf = Inflater(true).apply { setInput(bytes) }
+        val buf = ByteArray(8192)
+        return String(buf, 0, inf.inflate(buf))
+    }
+
+    private fun decode(m: BitMatrix): String =
+        Decoder().decode(m, mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE))).text
+
+    @Test fun base45MatchesRfcVectors() {
+        assertEquals("BB8", Codec.base45("AB".toByteArray()))
+        assertEquals("%69 VD92EX0", Codec.base45("Hello!!".toByteArray()))
+        assertEquals("QED8WEX0", Codec.base45("ietf!".toByteArray()))
+    }
+
+    @Test fun qrRoundTripsToTheSameText() {
+        val r = Report()
+        r.put("os", "14/34"); r.put("model", "Di150"); r.put("note", "播放 条")
+        val code = r.encode()
+        assertEquals("os=14/34\nmodel=Di150\nnote=播放_条\n", code.text)
+        assertEquals(code.text, unpack(decode(code.matrix)))
+    }
+
+    @Test fun oversizedReportDropsLeastImportantFirstAndSaysSo() {
+        val r = Report()
+        r.put("keep", "yes", 0)
+        val rnd = java.util.Random(1)
+        repeat(80) { i -> r.put("k$i", (1..40).map { alphabet[10 + rnd.nextInt(26)].lowercaseChar() }.joinToString(""), 1 + i % 3) }
+        val code = r.encode()
+        assertTrue(code.text.startsWith("keep=yes\n"))
+        assertTrue(code.matrix.width <= Report.MAX_MODULES)
+        assertTrue(code.text.toByteArray().size <= Report.MAX_BYTES)
+        val left = Regex("(?m)^k\\d").findAll(code.text).count()
+        assertTrue(code.text.endsWith("dropped=${80 - left}\n"))
+        assertTrue("优先级 3 的应先丢完", left == 0 || "k2=" !in code.text)
+        assertTrue(r.encode(Report.MIN_MODULES).matrix.width <= Report.MIN_MODULES)
+    }
+
+    @Test fun qrIsOnlyShownWhenModulesAreBigEnough() {
+        assertEquals(101, Report.modulesFor(654))
+        assertEquals(101, Report.modulesFor(2000))
+        assertEquals(89, Report.modulesFor(582))
+        assertNull(Report.modulesFor(400))
+    }
+
+    @Test fun redactsIdentifiersButKeepsVersions() {
+        assertEquals("fw_<num>", Redact.clean("fw_13800138000"))
+        assertEquals("<id>", Redact.clean("LGXCE4CC1S0123456"))
+        assertEquals("<mac>", Redact.clean("a4:5e:60:c1:22:0f"))
+        assertEquals("ip=<ip>", Redact.clean("ip=192.168.1.20"))
+        assertEquals("Di150_V1.3.0_20261216", Redact.clean("Di150_V1.3.0_20261216"))
+        assertEquals("searchMusic.com.byd.autovoice", Redact.clean("searchMusic.com.byd.autovoice"))
+        val r = Report().apply { put("a", "sn 123456789012") }
+        assertEquals("sn_<num>", r["a"])
+    }
+
+    @Test fun brandFallsBackToSystemApps() {
+        assertEquals(Brand.BYD, Brand.detect(listOf("BYD", "Di150")) { false })
+        assertEquals(Brand.LYNKCO, Brand.detect(listOf("ECARX", "Lynk & Co 05")) { false })
+        assertEquals(Brand.BYD, Brand.detect(listOf("qti")) { it == Known.BYD_VOICE })
+        assertEquals(Brand.ZEEKR, Brand.detect(listOf("qti")) { it == "com.zeekr.mediacenter" })
+        assertEquals(Brand.OTHER, Brand.detect(listOf("Allwinner")) { false })
+        assertNotNull(Known.MUSIC[Known.COSMOS])
+    }
+
+    @Test fun nameFinderMatchesWholeNamesAcrossReads() {
+        val names = mapOf("com.netease.cloudmusic" to "wy", "com.netease.cloudmusic.iot" to "wy_car", Known.COSMOS to "cosmos")
+        fun find(s: String, chunk: Int = 7): List<String> {
+            val src = s.toByteArray().inputStream()
+            val slow = object : java.io.InputStream() {
+                override fun read() = src.read()
+                override fun read(b: ByteArray, off: Int, len: Int) = src.read(b, off, minOf(len, chunk))
+            }
+            return NameFinder(names).apply { feed(slow) }.found()
+        }
+        assertEquals(listOf("wy_car"), find("xx\u0000com.netease.cloudmusic.iot\u0000yy"))
+        assertEquals(listOf("wy", "cosmos"), find("com.netease.cloudmusic\u0000 ... app.podcast.cosmos"))
+        assertEquals(emptyList<String>(), find("app.podcast.cosmosx com.netease.cloudmusi"))
+        val far = "a".repeat(600_000) + "\u0000app.podcast.cosmos\u0000" + "b".repeat(300_000)
+        assertEquals(listOf("cosmos"), find(far, 100_000))
+    }
+}

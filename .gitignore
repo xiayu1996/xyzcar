@@ -6,6 +6,7 @@ local.properties
 signing/
 .logincheck/
 app/src/test/snapshots/
+probe/src/test/snapshots/
 app/src/test/resources/covers/
 .DS_Store
 .kotlin/

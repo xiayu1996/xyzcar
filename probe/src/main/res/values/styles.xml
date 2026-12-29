@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="window">#FFFFFF</color>
+    <color name="icon_bg">#E8F5FC</color>
+    <style name="Theme.Probe" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+        <item name="android:colorAccent">#2E9BCF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@color/window</item>
+        <item name="android:navigationBarColor">#000000</item>
+    </style>
+</resources>

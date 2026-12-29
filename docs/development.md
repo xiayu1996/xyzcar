@@ -90,6 +90,19 @@ git tag v<版本> && git push origin v<版本>
 
 仓库 Secrets：`SIGNING_KEYSTORE_BASE64`、`SIGNING_STORE_PASSWORD`、`SIGNING_KEY_ALIAS`、`SIGNING_KEY_PASSWORD`、`GITEE_TOKEN`（Gitee 私人令牌，`projects` 权限）。
 
+## 适配检测工具（`:probe`）
+
+独立的小应用「XYZCar 适配检测」，在车上检查语音、方向盘、分屏和播放条能不能用。不登录、不联网，结果拍照带走。规格见 `docs/specs/car-probe/spec.md`。
+
+```bash
+./gradlew :probe:assembleRelease                        # 正式包，上限 300 KB
+./gradlew :probe:testDebugUnitTest -PpureUnitTests      # 单元测试
+./gradlew :probe:recordPaparazziDebug                   # 界面截图，存 probe/src/test/snapshots/（不进仓库）
+./scripts/probe-decode.sh 照片.jpg                      # 从结果照片还原完整报告（macOS）
+```
+
+单独发版：改 `probe/build.gradle.kts` 的 `versionName` 和 `versionCode`，在 `probe/CHANGELOG.md` 写好 `## v<版本>`，推送 `probe-v<版本>` 标签触发 `probe-release.yml`。GitHub 上标为预发布，不影响正式版「检查更新」；国内下载在单独的 Gitee 仓库 `xyzcar-probe`，需先建好。`GITEE_TOKEN` 要能写这个仓库。
+
 ## 提交规范
 
 见 `.claude/rules/git-commit.md`。clone 后执行一次 `git config core.hooksPath .githooks`。
