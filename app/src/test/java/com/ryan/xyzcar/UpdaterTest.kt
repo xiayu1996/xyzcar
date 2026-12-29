@@ -262,6 +262,13 @@ class UpdaterTest {
         assertEquals(listOf("v0.1.4"), validList.map { it.tag })
     }
 
+    /** 适配检测和正式版共用 GitHub 仓库，它的发行版不能被当成正式版更新 */
+    @Test fun probeReleasesAreIgnored() {
+        assertNull(Updater.parseLatest("""{"tag_name":"probe-v9.9.9","body":"x"}"""))
+        val list = Updater.parseReleases("""[{"tag_name":"probe-v9.9.9","prerelease":false,"body":"x"},{"tag_name":"v0.1.9","body":"ok"}]""")
+        assertEquals(listOf("v0.1.9"), list.map { it.tag })
+    }
+
     @Test fun checkRejectsBackslashTraversalTagFromProof() {
         val traversalTag = "v999.0.0\\..\\..\\..\\..\\..\\..\\..\\TEST_OWNER\\TEST_REPO\\releases\\download\\v1\\marker"
         val escaped = traversalTag.replace("\\", "\\\\")

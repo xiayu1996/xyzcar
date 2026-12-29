@@ -69,6 +69,6 @@ sys.exit(1 if bad else 0)
 PY
 
 # 4. 改动或删除了源码、配置、模板、规格原型或截图时运行统一卫生检查
-if printf '%s\n' "$staged_all" | grep -Eq '^(app/src/main/|\.github/|docs/screenshots/|docs/testlab/|docs/specs/|\.claude/(settings\.json|rules/))'; then
+if printf '%s\n' "$staged_all" | grep -Eq '^(app/src/main/|probe/|scripts/|\.github/|docs/screenshots/|docs/testlab/|docs/specs/|\.claude/(settings\.json|rules/))'; then
   ./scripts/check-code.sh
 fi

@@ -19,9 +19,14 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Code hygiene & docs check
         run: ./scripts/check-code.sh
+
+      - name: Show which apps have unreleased changes
+        run: ./scripts/release.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-java@v5
         with:

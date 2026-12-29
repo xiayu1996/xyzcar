@@ -11,7 +11,7 @@
 ```
 
 - `type`：`feat` `fix` `refactor` `perf` `docs` `test` `build` `ci` `chore` `style` `revert`
-- `scope`：模块，小写 kebab-case，如 `auth` `player` `discover` `recommend` `subs` `search` `me` `theme` `api` `release`
+- `scope`：模块，小写 kebab-case，如 `auth` `player` `discover` `recommend` `subs` `search` `me` `theme` `api` `probe` `release`
 - `subject`：祈使句，首字母小写，无句号，header ≤ 72 字符
 - `body`：可选，72 列换行，写原因
 
