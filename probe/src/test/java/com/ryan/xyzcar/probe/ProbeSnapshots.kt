@@ -41,6 +41,7 @@ class ProbeSnapshots {
     )
 
     @Test fun home() = shot("home", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true))))
+    @Test fun homeUpdate() = shot("homeUpdate", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true), act("更新到 0.1.2"))))
     @Test fun checking() = shot("checking", Page.Center("正在检测", status = "正在查找系统的音乐名单", progress = 0.62f, actions = listOf(act("停止", quiet = true))))
     @Test fun result() = shot("result", sample("收到指令", "收到 2 种", "显示其他音乐", "声音中断"))
     @Test fun resultDark() = shot("resultDark", sample(), night = true)

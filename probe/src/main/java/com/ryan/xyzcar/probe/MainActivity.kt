@@ -21,6 +21,8 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         attach()
         if (Probe.rows.isEmpty()) home() else result()
+        // 只在首页提示，不打断检测和拍照
+        Update.start(applicationContext) { if (atHome && !isDestroyed) home() }
     }
 
     private fun attach() {
@@ -29,11 +31,16 @@ class MainActivity : Activity() {
         setContentView(view)
     }
 
-    private fun home() = view.show(
-        Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(Action("开始检测", primary = true, run = ::start))),
-    )
+    private var atHome = false
+
+    private fun home(status: String = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。") {
+        atHome = true
+        val update = Update.ready?.let { r -> Action("更新到 ${r.version}") { Update.install(this, r)?.let(::home) } }
+        view.show(Page.Center("XYZCar 适配检测", status = status, actions = listOfNotNull(Action("开始检测", primary = true, run = ::start), update)))
+    }
 
     private fun start() {
+        atHome = false
         check?.cancelled = true
         fun page(label: String, p: Float) = Page.Center("正在检测", status = label, progress = p, actions = listOf(Action("停止", quiet = true) { check?.cancelled = true; check = null; home() }))
         val c = AutoCheck(applicationContext) { label, p -> main.post { if (check?.cancelled == false && running == null) view.show(page(label, p)) } }

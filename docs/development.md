@@ -63,16 +63,35 @@ XYZ_PROBE=<文件> ./scripts/login-check.sh probe  # 只读：按列表探测接
 
 ## 发布
 
+一个仓库两个产物，各有版本号、更新日志和标签，谁有更新发谁：
+
+| | 正式版 | 适配检测 |
+| --- | --- | --- |
+| 目录 | `app/` | `probe/` |
+| 标签 | `v<版本>` | `probe-v<版本>` |
+| 更新日志 | `CHANGELOG.md` | `probe/CHANGELOG.md` |
+| 工作流 | `release.yml` | `probe-release.yml` |
+| GitHub | 最新版 | 预发布，不会成为最新版，不影响正式版「检查更新」 |
+| Gitee | `xyzcar` | `xyzcar-probe` |
+
+```bash
+./scripts/release.sh                 # 只看状态：谁有更新、谁还没升版本号
+./scripts/release.sh --push          # 检查通过后，给有更新的产物打标签并推送
+./scripts/release.sh probe --push    # 只发其中一个
+```
+
+只有会进安装包的改动才算更新，测试和文档不算。要先合并到 `main` 才能发。CI 每次运行都会在摘要里列出同样的状态。
+
 ### 发版前检查清单
 
-发版前可直接运行一键门禁脚本 `./scripts/release-check.sh v<版本号>`（推送 `v*` 标签时 `.githooks/pre-push` 也会自动执行）：
+发版前可直接运行一键门禁脚本 `./scripts/release-check.sh v<版本号>` 或 `probe-v<版本号>`（推送这两种标签时 `.githooks/pre-push` 也会自动执行）：
 
 1. **版本与日志**：`versionName` 与标签一致、`versionCode` 严格递增、`CHANGELOG.md` 已归档对应 `## v<版本号>` 中文段落（无残留 `Unreleased`）。
 2. **文档同步**：确认 `README.md`、`docs/PRD.md`、`docs/development.md`、`docs/cloud-test.md`、`docs/screenshots/index.html`、`task.md` 已与当前功能同步。
 3. **自动体检与测试**：`./scripts/check-code.sh`（隐私/密钥/本机路径、YAML/JSON、截图对账、圆角裁剪、日志脱敏、术语一致）、全量纯单测（`-PpureUnitTests`）、Android Lint（`NewApi = error`）、`compileReleaseKotlin` 及本地 `verifyPaparazziDebug`。
 4. **日常提交与 CI**：`.githooks/pre-commit` 在每次提交前自动拦截敏感文件/隐私泄漏、`task.md` 篡改旧记录与基础卫生问题；推送 `main` 或发起 PR 时 `.github/workflows/ci.yml` 自动跑全量单测、Lint 与 Release 编译。
 
-### 发布流程
+### 正式版发布流程
 
 推送 `v<versionName>` 标签触发 `.github/workflows/release.yml`：
 
@@ -84,15 +103,11 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 
 补发某个已有 tag 到 Gitee：Actions → release → Run workflow，填 tag。
 
-```bash
-git tag v<版本> && git push origin v<版本>
-```
-
 仓库 Secrets：`SIGNING_KEYSTORE_BASE64`、`SIGNING_STORE_PASSWORD`、`SIGNING_KEY_ALIAS`、`SIGNING_KEY_PASSWORD`、`GITEE_TOKEN`（Gitee 私人令牌，`projects` 权限）。
 
 ## 适配检测工具（`:probe`）
 
-独立的小应用「XYZCar 适配检测」，在车上检查语音、方向盘、分屏和播放条能不能用。不登录、不联网，结果拍照带走。规格见 `docs/specs/car-probe/spec.md`。
+独立的小应用「XYZCar 适配检测」，在车上检查语音、方向盘、分屏和播放条能不能用。不登录，只在检查和下载更新时联网，结果拍照带走。规格见 `docs/specs/car-probe/spec.md`。
 
 ```bash
 ./gradlew :probe:assembleRelease                        # 正式包，上限 300 KB
@@ -101,7 +116,7 @@ git tag v<版本> && git push origin v<版本>
 ./scripts/probe-decode.sh 照片.jpg                      # 从结果照片还原完整报告（macOS）
 ```
 
-单独发版：改 `probe/build.gradle.kts` 的 `versionName` 和 `versionCode`，在 `probe/CHANGELOG.md` 写好 `## v<版本>`，推送 `probe-v<版本>` 标签触发 `probe-release.yml`。GitHub 上标为预发布，不影响正式版「检查更新」；国内下载在单独的 Gitee 仓库 `xyzcar-probe`，需先建好。`GITEE_TOKEN` 要能写这个仓库。
+打开时自动检查更新：先读 Gitee 的 `xyzcar-probe` 仓库，连不上再从 GitHub 发行版里挑 `probe-v*`；`.sha256` 一致才提示安装。
 
 ## 提交规范
 
