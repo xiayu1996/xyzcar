@@ -62,10 +62,10 @@ jobs:
       - name: Code hygiene & unit tests & lint
         run: |
           ./scripts/check-code.sh
-          ./gradlew --no-daemon testDebugUnitTest -PpureUnitTests lintDebug
+          ./gradlew --no-daemon :app:testDebugUnitTest -PpureUnitTests :app:lintDebug
 
       - name: Build release APK
-        run: ./gradlew --no-daemon assembleRelease
+        run: ./gradlew --no-daemon :app:assembleRelease
 
       - name: Verify signature
         run: |
@@ -89,7 +89,7 @@ jobs:
             found { print }
           ' CHANGELOG.md | sed -e '/./,$!d' > notes.md || true
           if [ ! -s notes.md ]; then
-            prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+            prev=$(git describe --tags --match 'v*' --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
             git log --no-merges --pretty='%s' "${prev:+$prev..}$GITHUB_REF_NAME" \
               | grep -E '^(feat|fix|perf)(\(|!|:)' | sed 's/^/- /' > notes.md || true
           fi

@@ -1,0 +1,147 @@
+# 适配检测工具（:probe）单独发版。标签 probe-v<版本>，GitHub 标为预发布，
+# 不会成为 latest，不影响正式版「检查更新」；Gitee 放在单独的仓库
+name: probe-release
+
+on:
+  push:
+    tags: ["probe-v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已发布的 probe-v* 标签，只同步到 Gitee"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: probe-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check tag matches versionName
+        run: |
+          tag="${GITHUB_REF_NAME#probe-v}"
+          ver=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' probe/build.gradle.kts)
+          [ "$tag" = "$ver" ] || { echo "::error::tag probe-v$tag != versionName $ver"; exit 1; }
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::missing secret for $v"; exit 1; }
+          done
+          mkdir -p signing
+          echo "$KEYSTORE_BASE64" | base64 -d > signing/release.jks
+          {
+            echo "storeFile=signing/release.jks"
+            echo "storePassword=$STORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > signing/signing.properties
+
+      - name: Test, lint & build
+        run: |
+          ./scripts/check-code.sh
+          ./gradlew --no-daemon -PpureUnitTests :probe:testDebugUnitTest :probe:lintDebug :probe:assembleRelease
+
+      - name: Verify signature and size
+        run: |
+          apk=probe/build/outputs/apk/release/probe-release.apk
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$bt/apksigner" verify --print-certs "$apk" | tee /dev/stderr \
+            | grep -qi 4a9cd6451ec8d5bbe217f9bbd70d97c67652010347ac9befa3996a85a957befa \
+            || { echo "::error::unexpected signing certificate"; exit 1; }
+          size=$(stat -c %s "$apk")
+          [ "$size" -le 307200 ] || { echo "::error::APK is $size bytes, limit is 300 KB"; exit 1; }
+          cp "$apk" "xyzcar-probe-$VERSION.apk"
+          sha256sum "xyzcar-probe-$VERSION.apk" > "xyzcar-probe-$VERSION.apk.sha256"
+          rm -rf signing
+
+      - name: Publish GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="$VERSION" '
+            $0 == "## v" v { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' probe/CHANGELOG.md | sed -e '/./,$!d' > notes.md
+          [ -s notes.md ] || { echo "::error::probe/CHANGELOG.md has no notes for v$VERSION"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" "xyzcar-probe-$VERSION.apk" "xyzcar-probe-$VERSION.apk.sha256" \
+            --title "适配检测 v$VERSION" --notes-file notes.md --verify-tag --prerelease --latest=false
+
+  gitee:
+    needs: release
+    if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GITEE_REPO: xiayuryan/xyzcar-probe
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: src
+
+      # 只推 probe/README.md，不含源码
+      - name: Sync README and tag to Gitee
+        env:
+          GIT_AUTHOR_NAME: xyzcar-ci
+          GIT_AUTHOR_EMAIL: ci@xyzcar.invalid
+          GIT_AUTHOR_DATE: "2026-12-29T00:00:00+08:00"
+          GIT_COMMITTER_NAME: xyzcar-ci
+          GIT_COMMITTER_EMAIL: ci@xyzcar.invalid
+          GIT_COMMITTER_DATE: "2026-12-29T00:00:00+08:00"
+        run: |
+          [ -n "$GITEE_TOKEN" ] || { echo "::error::missing secret GITEE_TOKEN"; exit 1; }
+          case "$TAG" in probe-v*) ;; *) echo "::error::$TAG is not a probe tag"; exit 1 ;; esac
+          remote="https://${GITEE_REPO%%/*}:${GITEE_TOKEN}@gitee.com/${GITEE_REPO}.git"
+          git init -q -b main mirror && cd mirror
+          cp ../src/probe/README.md README.md
+          git add README.md && git commit -q -m "docs: probe release mirror readme"
+          git push -q --force "$remote" main:main
+          git ls-remote --exit-code --tags "$remote" "refs/tags/$TAG" >/dev/null || git push -q "$remote" "HEAD:refs/tags/$TAG"
+
+      - name: Publish Gitee release
+        run: |
+          mkdir out
+          gh release download "$TAG" --pattern 'xyzcar-probe-*' --dir out
+          (cd out && sha256sum -c *.sha256)
+          api="https://gitee.com/api/v5/repos/$GITEE_REPO/releases"
+          id=$(curl -s "$api/tags/$TAG?access_token=$GITEE_TOKEN" | jq -r '.id // empty' || true)
+          if [ -z "$id" ]; then
+            body=$(gh release view "$TAG" --json body -q .body)
+            id=$(curl -sf -X POST "$api" --form-string "access_token=$GITEE_TOKEN" \
+              --form-string "tag_name=$TAG" --form-string "name=$TAG" \
+              --form-string "body=${body:-$TAG}" --form-string "target_commitish=main" | jq -r .id)
+          fi
+          [ -n "$id" ] && [ "$id" != null ] || { echo "::error::create Gitee release failed"; exit 1; }
+          have=$(curl -sf "$api/$id/attach_files?access_token=$GITEE_TOKEN" | jq -r '.[].name')
+          for f in out/*; do
+            n=$(basename "$f")
+            grep -qxF "$n" <<<"$have" && { echo "skip $n"; continue; }
+            curl -sf -X POST "$api/$id/attach_files" --form-string "access_token=$GITEE_TOKEN" -F "file=@$f" | jq -r .name
+          done

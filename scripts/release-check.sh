@@ -74,12 +74,12 @@ fi
 
 # 5. 全量纯单测 + Android Lint（NewApi=error）+ Release Kotlin 编译
 info "运行全量纯单元测试 + Android Lint + Release 编译..."
-./gradlew --no-daemon testDebugUnitTest -PpureUnitTests lintDebug compileReleaseKotlin
+./gradlew --no-daemon :app:testDebugUnitTest -PpureUnitTests :app:lintDebug :app:compileReleaseKotlin
 
 # 6. 本地具备快照数据时，校验截图未过期（含最新版本号）
 if [ "${RELEASE_SKIP_PAPARAZZI:-0}" != "1" ] && [ -f app/src/debug/assets/demo_snapshot.json ]; then
   info "校验本地 Paparazzi 截图与当前 UI / 版本号一致..."
-  ./gradlew --no-daemon verifyPaparazziDebug --tests "com.ryan.xyzcar.UiSnapshots"
+  ./gradlew --no-daemon :app:verifyPaparazziDebug --tests "com.ryan.xyzcar.UiSnapshots"
 fi
 
 info "全部发版前检查通过！"
