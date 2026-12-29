@@ -48,8 +48,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
@@ -666,7 +664,6 @@ private fun SettingsColumn(vm: AppViewModel) {
     MotionSettings(vm.richMotion, vm::updateRichMotion)
     PlaybackSettings(vm)
     AutoUpdateSettings(vm.autoUpdate, vm::updateAutoUpdate)
-    AdvancedCarSection()
     Spacer(Modifier.height(24.dp))
 }
 
@@ -702,41 +699,6 @@ private fun RadioDot(selected: Boolean, size: Dp = 28.dp) {
     ) {
         val dot by animateDpAsState(if (selected) 14.dp else 0.dp, spring(Spring.DampingRatioMediumBouncy), label = "radioDot")
         Box(Modifier.size(dot).clip(CircleShape).background(x.accent))
-    }
-}
-
-@Composable
-private fun CollapsibleSection(
-    title: String,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    contentTopPadding: Dp = 0.dp,
-    content: @Composable () -> Unit,
-) {
-    val x = Xyz
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = Dims.touch)
-            .clip(RoundedCornerShape(16.dp))
-            .pressable(pressedScale = 0.985f) { onToggle() }
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.titleMedium, color = x.sub, modifier = Modifier.weight(1f))
-        Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "收起" else "展开", tint = x.sub, modifier = Modifier.size(30.dp))
-    }
-    AnimatedVisibility(expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column(if (contentTopPadding > 0.dp) Modifier.padding(top = contentTopPadding) else Modifier) { content() }
-    }
-}
-
-@Composable
-private fun AdvancedCarSection() {
-    var expanded by remember { mutableStateOf(false) }
-    Spacer(Modifier.height(28.dp))
-    CollapsibleSection("实验功能", expanded, { expanded = !expanded }, contentTopPadding = 4.dp) {
-        CarLabSection()
     }
 }
 
@@ -907,13 +869,6 @@ fun DiagnosticsScreen(
     val ctx = LocalContext.current
     val conf = LocalConfiguration.current
     val disp = remember(conf) { com.ryan.xyzcar.ui.readDisplayInfo(ctx) }
-    val music by androidx.compose.runtime.produceState<String?>(null) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            com.ryan.xyzcar.data.BydBridge.readSwitch(ctx, com.ryan.xyzcar.data.BydBridge.MUSIC_SWITCH)?.let { pkg ->
-                com.ryan.xyzcar.data.BydBridge.resolveAppLabel(ctx, pkg)
-            }
-        }
-    }
     val idx = sizeLevel.coerceIn(0, SIZE_LABELS.lastIndex)
     val rows = buildList {
         add(DiagItem("应用版本", BuildConfigInfo.VERSION))
@@ -923,7 +878,6 @@ fun DiagnosticsScreen(
         add(DiagItem("当前窗口", "${conf.screenWidthDp} × ${conf.screenHeightDp} dp" + if (ctx.findActivity()?.isInMultiWindowMode == true) " · 分屏" else ""))
         add(DiagItem("设备型号", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifEmpty { "未知" }, blurDefault = true))
         add(DiagItem("系统版本", android.os.Build.DISPLAY.ifEmpty { "未知" }, blurDefault = true))
-        music?.let { add(DiagItem("小迪默认音乐", it, blurDefault = true)) }
     }
     var revealed by remember { mutableStateOf(emptySet<String>()) }
 

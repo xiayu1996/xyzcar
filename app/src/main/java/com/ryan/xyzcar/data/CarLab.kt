@@ -20,10 +20,7 @@ object CarLab {
         DebugLog.kv("start", "process", "app" to BuildConfigInfo.VERSION, "pid" to android.os.Process.myPid())
         // 3 分屏常驻列表重启就丢，所以每次进程启动都加一次
         BydBridge.addPersistentSplitApp(ctx)
-        if (store.labMusicRole && BydBridge.readSwitch(ctx, BydBridge.MUSIC_SWITCH).let { it != null && it != ctx.packageName }) {
-            val res = BydBridge.takeMusicRole(ctx, store)
-            DebugLog.kv("voice", "music_switch_reset_by_system", "reapply" to res.logReason, "confirmed" to res.confirmed, "pkg" to res.currentPkg)
-        }
+        BydBridge.undoMusicRole(ctx, store)
     }
 
     private fun device(ctx: Context): String = buildString {
@@ -43,7 +40,7 @@ object CarLab {
             "ram ${m.availMem shr 20}/${m.totalMem shr 20}MB free, heap limit ${am.memoryClass}MB" +
                 if (Build.VERSION.SDK_INT >= 30) ", low_memory reported ${ActivityManager.isLowMemoryKillReportSupported()}" else ""
         }
-        row("car") { "split ${BydBridge.isSupportSplit(ctx.packageName, ctx)}, default music ${BydBridge.readSwitch(ctx, BydBridge.MUSIC_SWITCH)}, can install ${Updater.canInstall(ctx)}" }
+        row("car") { "split ${BydBridge.isSupportSplit(ctx.packageName, ctx)}, can install ${Updater.canInstall(ctx)}" }
         row("now") { RunState.summary() }
     }
 

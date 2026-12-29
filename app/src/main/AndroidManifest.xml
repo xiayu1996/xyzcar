@@ -12,11 +12,9 @@
     <!-- 应用内更新：下载新版本后调起系统安装（比亚迪车机不给第三方开这个权限，届时改由文件管理安装） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- 只用于读取小迪的默认音乐、显示对应的应用名，以及找到能安装更新包的文件管理 -->
+    <!-- 只用于还原旧版改过的小迪默认音乐，以及找到能安装更新包的文件管理 -->
     <queries>
         <package android:name="com.byd.autovoice" />
-        <package android:name="com.byd.mediacenter" />
-        <package android:name="com.byd.localmusic" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

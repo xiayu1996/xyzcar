@@ -495,17 +495,6 @@ class UiSnapshots {
                         com.ryan.xyzcar.ui.components.CarToggleCard("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false, {})
                     }
                     com.ryan.xyzcar.ui.screens.AutoUpdateSettings(true) {}
-                    Spacer(Modifier.height(28.dp))
-                    Text("实验功能", style = MaterialTheme.typography.titleMedium, color = Xyz.sub, modifier = Modifier.padding(bottom = 12.dp))
-                    com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
-                        state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
-                            loading = false,
-                            currentPkg = "com.byd.mediacenter",
-                            currentLabel = "媒体中心",
-                            isSelf = false,
-                        ),
-                        onAction = {},
-                    )
                 }
             }
         } } }
@@ -524,29 +513,6 @@ class UiSnapshots {
                 Text("播放", style = MaterialTheme.typography.titleLarge, color = Xyz.text)
                 com.ryan.xyzcar.ui.components.CarToggleCard("播完自动连播", "听完后自动接着播下一集或未听完的单集", true, {})
                 com.ryan.xyzcar.ui.components.CarToggleCard("连播近期新更新", "没有未听完单集时，自动播最近 3 天订阅的新单集", false, {})
-                Spacer(Modifier.height(8.dp))
-                Text("实验功能", style = MaterialTheme.typography.titleLarge, color = Xyz.text)
-                com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
-                    state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
-                        loading = false,
-                        currentPkg = "com.ryan.xyzcar",
-                        currentLabel = "小宇宙车机版",
-                        isSelf = true,
-                        feedback = "已设为小宇宙车机版（原来是 媒体中心）",
-                    ),
-                    onAction = {},
-                )
-                com.ryan.xyzcar.ui.screens.CarLabMusicRoleCard(
-                    state = com.ryan.xyzcar.ui.screens.CarLabMusicRoleState(
-                        loading = false,
-                        currentPkg = "com.byd.mediacenter",
-                        currentLabel = "媒体中心",
-                        isSelf = false,
-                        feedback = "设置失败（系统未接受写入）",
-                        isError = true,
-                    ),
-                    onAction = {},
-                )
             }
         } } }
     }

@@ -378,15 +378,14 @@ class LocalStore internal constructor(
         get() = prefs.getBoolean("auto_update", true)
         set(v) = prefs.edit().putBoolean("auto_update", v).apply()
 
-    /** 小迪默认音乐设为本应用 */
+    /** 旧版曾把小迪默认音乐设为本应用，只用于升级后还原 */
     var labMusicRole: Boolean
         get() = prefs.getBoolean("lab_music_role", false)
         set(v) = prefs.edit().putBoolean("lab_music_role", v).apply()
 
-    /** 设为本应用之前小迪的默认音乐包名，关闭时恢复 */
-    var musicOriginal: String
+    /** 旧版改动之前小迪的默认音乐包名 */
+    val musicOriginal: String
         get() = prefs.getString("music_original", "") ?: ""
-        set(v) = prefs.edit().putString("music_original", v).apply()
 
     /** 已写进日志的最近一次退出时间 */
     var lastExitSeen: Long
