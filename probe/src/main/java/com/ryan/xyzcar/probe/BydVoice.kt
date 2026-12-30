@@ -8,7 +8,9 @@ import android.content.IntentFilter
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
 import org.json.JSONArray
 import org.json.JSONException
@@ -66,7 +68,7 @@ class BydVoice(private val ctx: Context) {
     fun registerOldWay() {
         if (closed || receiver != null) return
         val r = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) = onBroadcast(i)
+            override fun onReceive(c: Context, i: Intent) = onBroadcast(c.applicationContext, i, fixed = false)
         }
         val filter = IntentFilter().apply { BROADCASTS.forEach(::addAction) }
         if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
@@ -80,24 +82,6 @@ class BydVoice(private val ctx: Context) {
                 .putExtra("EXTRA_SERVICE_NAME", ToneService::class.java.name),
         )
         Probe.report.put("voice.old", "sent", 1)
-    }
-
-    private fun onBroadcast(i: Intent) {
-        val action = i.action.orEmpty()
-        val extras = i.extras ?: Bundle.EMPTY
-        if (action == OLD_RESULT) {
-            Probe.report.put("voice.old", "result:" + extras.keySet().joinToString(",") { k -> "$k:${text(extras, k)}" }, 0)
-            return
-        }
-        val short = action.removePrefix("com.byd.action.AUTOVOICE_").removePrefix("cn.kuwo.kwmusicauto.action.")
-        val method = extras.keySet().firstOrNull { it.endsWith("_METHOD") }?.let { text(extras, it) }
-        val named = extras.keySet().any { SAMPLE in text(extras, it) }
-        Probe.report.put("voice.in.$short", (method ?: "-") + ":" + extras.keySet().joinToString("+"), 0)
-        val query = action.endsWith("_QUERY")
-        if (method != null) {
-            ctx.sendBroadcast(Intent(COMMON_RESULT).setPackage(pkg).putExtra("mediaApp", ctx.packageName).putExtra("result", answer(method)))
-        }
-        Probe.emit(Event("broadcast", method ?: short, pkg, named, query))
     }
 
     private val listener = object : Binder() {
@@ -125,27 +109,13 @@ class BydVoice(private val ctx: Context) {
         // 只记参数名，不记说了什么
         val keys = try { JSONObject(arg).keys().asSequence().joinToString("+") } catch (_: JSONException) { if (arg.isEmpty()) "-" else "text" }
         Probe.report.put((if (query) "voice.ask." else "voice.cmd.") + method.take(40), "code$code:$keys", if (query) 2 else 0)
-        Probe.emit(Event("voice", method, pkg, SAMPLE in arg, query))
+        if (!query) act(method)
+        Probe.emit(Event("voice", method, pkg, named(arg), query))
         val cb = callback ?: return
         Thread {
             val r = call(cb, 1, CALLBACK) { it.writeString(ctx.packageName); it.writeString(answer(method)) }
             if (r != "ok") Probe.report.put("voice.reply", r, 1)
         }.start()
-    }
-
-    private fun answer(method: String): String {
-        val msg: Any = when (method) {
-            "getSupportMediaTypes" -> JSONArray().put(MEDIA_TYPE_MUSIC)
-            "getSupportMediaSource" -> JSONArray().put(12)
-            "getSupportPatterns" -> JSONArray().put("CYCLE")
-            "getCurPattern" -> "CYCLE"
-            "getPlayStatus" -> JSONObject().put("playStatus", 0)
-            "getPlayState" -> JSONObject().put("playStatus", 0).put("mediaType", MEDIA_TYPE_MUSIC).put("mediaSource", 12)
-            "getPlayTime" -> JSONObject().put("time", 0)
-            "getPlayContent" -> JSONObject().put("name", ToneService.TITLE).put("artist", ToneService.ARTIST).put("album", "")
-            else -> ""
-        }
-        return JSONObject().put("action", method).put("code", 0).put("msg", msg).toString()
     }
 
     private fun call(binder: IBinder, code: Int, token: String = SERVICE, write: (Parcel) -> Unit): String {
@@ -166,10 +136,64 @@ class BydVoice(private val ctx: Context) {
     }
 
     companion object {
-        /** 请用户说的节目名，只用来判断指令里有没有带上它 */
+        /** 请用户说的节目名和歌手，只用来判断指令里有没有带上；语音识别可能写成同音字，所以只比对后半截 */
         const val SAMPLE = "日谈公园"
+        const val SINGER = "周杰伦"
+        fun named(s: String) = SAMPLE.takeLast(2) in s || SINGER in s
+
+        private var last = ""
+        private var lastAt = 0L
+
+        /** 固定入口和运行时登记的接收器可能各收到一份，只处理一次 */
+        fun onBroadcast(ctx: Context, i: Intent, fixed: Boolean) {
+            val action = i.action.orEmpty()
+            val extras = i.extras ?: Bundle.EMPTY
+            if (action == OLD_RESULT) {
+                Probe.report.put("voice.old", "result:" + keys(extras).joinToString(",") { k -> "$k:${text(extras, k)}" }, 0)
+                return
+            }
+            val short = action.removePrefix("com.byd.action.AUTOVOICE_").removePrefix("cn.kuwo.kwmusicauto.action.")
+            val method = keys(extras).firstOrNull { it.endsWith("_METHOD") }?.let { text(extras, it) }
+            synchronized(this) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (last == "$short/$method" && now - lastAt < 500) return
+                last = "$short/$method"
+                lastAt = now
+            }
+            val query = action.endsWith("_QUERY") || action == REGISTER
+            Probe.report.put("voice.in.$short", (if (fixed) "fixed:" else "live:") + (method ?: "-") + ":" + keys(extras).joinToString("+"), 0)
+            if (method != null) {
+                if (!query) act(method)
+                val pkg = systemProperty("persist.sys.autovoice.pkgName").ifEmpty { Known.BYD_VOICE }
+                ctx.sendBroadcast(Intent(COMMON_RESULT).setPackage(pkg).putExtra("mediaApp", ctx.packageName).putExtra("result", answer(method)))
+            }
+            Probe.emit(Event("broadcast", method ?: short, null, keys(extras).any { named(text(extras, it)) }, query))
+        }
+
+        /** 像真播放器一样照做，小迪才会继续按正常流程走 */
+        private fun act(method: String) {
+            val on = when (method) { "play", "searchMusic", "playRecommend" -> true; "pause" -> false; else -> return }
+            Handler(Looper.getMainLooper()).post { ToneService.current?.setPlaying(on) }
+        }
+
+        private fun answer(method: String): String {
+            val status = if (ToneService.current?.playing == true) 1 else 2
+            val msg: Any = when (method) {
+                "getSupportMediaTypes" -> JSONArray().put(MEDIA_TYPE_MUSIC)
+                "getSupportMediaSource" -> JSONArray().put(12)
+                "getSupportPatterns" -> JSONArray().put("CYCLE")
+                "getCurPattern" -> "CYCLE"
+                "getPlayStatus" -> JSONObject().put("playStatus", status)
+                "getPlayState" -> JSONObject().put("playStatus", status).put("mediaType", MEDIA_TYPE_MUSIC).put("mediaSource", 12)
+                "getPlayTime" -> JSONObject().put("time", 0)
+                "getPlayContent" -> JSONObject().put("name", ToneService.TITLE).put("artist", ToneService.ARTIST).put("album", "")
+                else -> ""
+            }
+            return JSONObject().put("action", method).put("code", 0).put("msg", msg).toString()
+        }
+
         private const val MEDIA_TYPE_MUSIC = 1001
-        private const val REGISTER = "com.byd.action.AUTOVOICE_MEDIA_REGISTER"
+        const val REGISTER = "com.byd.action.AUTOVOICE_MEDIA_REGISTER"
         private const val OLD_RESULT = "com.byd.action.FUNCTION_UPDATE_RESULT"
         private const val COMMON_RESULT = "com.byd.action.AUTOVOICE_COMMON_RESULT"
         private const val SERVICE = "com.bydsdk.autovoice.IBydMediaAIDL"
@@ -182,7 +206,10 @@ class BydVoice(private val ctx: Context) {
             listOf("PLAY_MUSIC", "SEARCH_MUSIC").map { "cn.kuwo.kwmusicauto.action.$it" }
 
         @Suppress("DEPRECATION")
-        private fun text(b: Bundle, k: String): String = b.get(k)?.toString().orEmpty()
+        private fun text(b: Bundle, k: String): String = try { b.get(k)?.toString().orEmpty() } catch (_: RuntimeException) { "" }
+
+        /** 对方可能塞自家的数据类，本工具读不出来时会抛异常，不能因此崩溃 */
+        fun keys(b: Bundle?): Set<String> = try { b?.keySet().orEmpty() } catch (_: RuntimeException) { setOf("unreadable") }
 
         @SuppressLint("PrivateApi")
         private fun systemProperty(name: String): String = try {

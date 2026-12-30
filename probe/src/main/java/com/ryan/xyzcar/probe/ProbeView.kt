@@ -42,7 +42,7 @@ sealed interface Page {
         val title: String,
         val subtitle: String,
         val rows: List<Row>,
-        val tests: List<Pair<String, Action>>,
+        val tests: List<Pair<Outcome?, Action>>,
         val report: Report,
     ) : Page
 }
@@ -135,13 +135,16 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
         col.addView(label(p.title, if (narrow) 32 else 42, text, bold = true).apply { gravity = Gravity.CENTER }, top(px(16)))
         p.progress?.let { col.addView(ProgressLine(context, fill, accent).also { v -> bar = v; v.to(it) }, LinearLayout.LayoutParams(px(if (narrow) 320 else 560), px(10)).apply { topMargin = gap }) }
         p.status?.let { col.addView(label(it, 24, sub).also { v -> status = v; v.gravity = Gravity.CENTER; v.maxWidth = px(860) }, top(px(16))) }
-        val buttons = LinearLayout(context).apply { orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        p.actions.forEachIndexed { i, a ->
-            val lp = LinearLayout.LayoutParams(if (narrow) px(320) else LayoutParams.WRAP_CONTENT, px(80))
-            if (i > 0) { if (narrow) lp.topMargin = px(12) else lp.leftMargin = px(16) }
-            buttons.addView(button(a), lp)
+        // 超过三个就排成两列，一眼能选
+        val many = p.actions.size > 3
+        val rows = p.actions.chunked(if (narrow) 1 else if (many) 2 else 3)
+        rows.forEachIndexed { r, cells ->
+            val row = LinearLayout(context).apply { gravity = Gravity.CENTER }
+            cells.forEachIndexed { i, a ->
+                row.addView(button(a), LinearLayout.LayoutParams(if (narrow || many) px(320) else LayoutParams.WRAP_CONTENT, px(if (many) 76 else 80)).apply { if (i > 0) leftMargin = px(16) })
+            }
+            col.addView(row, top(px(if (r == 0) 28 else 12)))
         }
-        col.addView(buttons, top(px(28)))
         return ScrollView(context).apply { isFillViewport = true; addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
     }
 
@@ -150,7 +153,8 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
         val roomy = w >= px(1100)
         val pad = px(if (!wide) 16 else if (roomy) 32 else 20)
         val gap = px(if (roomy) 32 else 20)
-        val side = if (wide) minOf(px(if (roomy) 468 else 400), h - pad * 2 - px(48)) else minOf(px(468), w - pad * 2, h - pad * 2 - px(48))
+        val below = px(100) // 二维码下面的文字或翻页按钮
+        val side = if (wide) minOf(px(if (roomy) 468 else 400), h - pad * 2 - below) else minOf(px(468), w - pad * 2, h - pad * 2 - below)
         val code = codeCard(p.report, side)
 
         val left = column()
@@ -161,8 +165,11 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
             addView(label(p.subtitle, 19, sub).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { if (roomy) { leftMargin = px(14); bottomMargin = px(3) } })
         })
         val twoCols = roomy || (!wide && w >= px(560))
-        val rowH = if (wide && !roomy) 32 else 46
-        left.addView(grid(p.rows.map { fact(it, if (rowH == 32) 18 else 20) }, if (twoCols) 2 else 1, px(rowH), px(28), 0), top(px(10), LayoutParams.MATCH_PARENT))
+        val lines = (p.rows.size + if (twoCols) 1 else 0) / if (twoCols) 2 else 1
+        // 横屏时把行高压到刚好一屏放完，不让下面的测试按钮被切掉
+        val used = pad * 2 + px(if (roomy) 44 else 76) + px(10) + px(12) + px(76) * 2 + px(12)
+        val rowH = if (wide) ((h - used) / lines).coerceIn(px(26), px(if (roomy) 46 else 34)) else px(46)
+        left.addView(grid(p.rows.map { fact(it, if (rowH < px(36)) 18 else 20) }, if (twoCols) 2 else 1, rowH, px(28), 0), top(px(10), LayoutParams.MATCH_PARENT))
         if (wide) left.addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
         left.addView(grid(p.tests.map { (value, a) -> test(value, a, showValue = roomy || w < px(420)) }, if (w < px(420)) 1 else 2, px(76), px(12), px(12)), top(px(12), LayoutParams.MATCH_PARENT))
 
@@ -192,29 +199,46 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
             col.addView(label("切到全屏再拍照", 22, text, bold = true))
             return col
         }
-        col.addView(CodeView(context, report.encode(modules).matrix, px(20).toFloat(), border), LinearLayout.LayoutParams(side, side))
-        col.addView(label("拍下整个屏幕即可", 22, text, bold = true), top(px(12)))
+        val pages = report.pages(modules)
+        val code = CodeView(context, pages[0].matrix, px(20).toFloat(), border)
+        col.addView(code, LinearLayout.LayoutParams(side, side))
+        if (pages.size == 1) {
+            col.addView(label("拍下整个屏幕即可", 22, text, bold = true), top(px(12)))
+            return col
+        }
+        var at = 0
+        fun hint() = "共 ${pages.size} 张，这是第 ${at + 1} 张。拍完换下一张"
+        val next = label(hint(), 20, text, bold = true).apply { gravity = Gravity.CENTER }
+        press(next, card, 20, run = {
+            at = (at + 1) % pages.size
+            next.text = hint()
+            code.animate().alpha(0f).setDuration(120).withEndAction {
+                code.show(pages[at].matrix)
+                code.animate().alpha(1f).setDuration(160).start()
+            }.start()
+        })
+        col.addView(next, LinearLayout.LayoutParams(side, px(76)).apply { topMargin = px(12) })
         return col
     }
+
+    private fun color(m: Mark) = when (m) { Mark.OK -> good; Mark.NO -> bad; Mark.UNKNOWN -> sub }
 
     private fun fact(r: Row, size: Int): View = LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL
         background = BottomLine(line, scale)
-        val color = when (r.mark) { Mark.OK -> good; Mark.NO -> bad; Mark.UNKNOWN -> sub }
-        addView(MarkView(context, r.mark, color), LinearLayout.LayoutParams(px(24), px(24)))
+        addView(MarkView(context, r.mark, color(r.mark)), LinearLayout.LayoutParams(px(24), px(24)))
         addView(label(r.name, size, sub).apply { maxLines = 1 }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = px(10) })
         addView(label(r.value, size, text, bold = true).apply { maxLines = 1 })
         contentDescription = "${r.name}，${r.value}"
     }
 
-    private fun test(value: String, a: Action, showValue: Boolean): View = LinearLayout(context).apply {
+    private fun test(o: Outcome?, a: Action, showValue: Boolean): View = LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(px(20), 0, px(20), 0)
         addView(label(a.label, 22, text, bold = true).apply { maxLines = 1 }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        // 位置不够时，做完的测试用勾表示
-        if (showValue) addView(label(value.ifEmpty { "去测试" }, 18, sub).apply { maxLines = 1 })
-        else if (value.isNotEmpty()) addView(MarkView(context, Mark.OK, good), LinearLayout.LayoutParams(px(24), px(24)))
-        contentDescription = "${a.label}，${value.ifEmpty { "去测试" }}"
+        if (showValue) addView(label(o?.text ?: "去测试", 18, sub).apply { maxLines = 1 })
+        if (o != null) addView(MarkView(context, o.mark, color(o.mark)), LinearLayout.LayoutParams(px(24), px(24)).apply { leftMargin = px(8) })
+        contentDescription = "${a.label}，${o?.text ?: "去测试"}"
         press(this, card, 20, a.run)
     }
 
@@ -296,9 +320,10 @@ private class MarkView(c: Context, private val mark: Mark, color: Int) : View(c)
 }
 
 /** 二维码始终白底黑码，每格取整像素，不做缩放，保证拍照能认 */
-private class CodeView(c: Context, private val m: BitMatrix, private val radius: Float, private val border: Int) : View(c) {
+private class CodeView(c: Context, private var m: BitMatrix, private val radius: Float, private val border: Int) : View(c) {
     private val paint = Paint()
     init { contentDescription = "检测报告二维码" }
+    fun show(next: BitMatrix) { m = next; invalidate() }
     override fun onDraw(c: Canvas) {
         paint.isAntiAlias = true
         paint.style = Paint.Style.FILL

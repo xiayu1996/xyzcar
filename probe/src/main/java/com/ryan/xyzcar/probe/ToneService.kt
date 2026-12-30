@@ -7,11 +7,13 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaDescription
 import android.media.MediaMetadata
 import android.media.browse.MediaBrowser
 import android.media.session.MediaSession
@@ -56,18 +58,25 @@ class ToneService : MediaBrowserService() {
 
     fun setPlaying(on: Boolean) {
         val playing = if (on) {
-            if (tone == null) tone = if (requestFocus(this)) Tone().also { it.start() } else null
+            if (tone == null) {
+                val focused = requestFocus(this)
+                if (!focused) Probe.note("focus:refused")
+                tone = if (focused) Tone().also { it.start() } else null
+            }
             tone != null
         } else {
-            tone?.stop()
+            tone?.let { played += it.frames; it.stop() }
             tone = null
             false
         }
         session.setPlaybackState(state(playing))
     }
 
-    /** 已经送出的声音帧数，停着时为 null */
-    val progress: Int? get() = tone?.frames
+    val playing: Boolean get() = tone != null
+
+    /** 累计放出的声音帧数，暂停后再放也接着加 */
+    private var played = 0L
+    val progress: Long get() = played + (tone?.frames ?: 0)
 
     private fun source(): String? = if (Build.VERSION.SDK_INT >= 28) try { session.currentControllerInfo.packageName } catch (_: IllegalStateException) { null } else null
 
@@ -79,7 +88,7 @@ class ToneService : MediaBrowserService() {
     private val callback = object : MediaSession.Callback() {
         override fun onMediaButtonEvent(i: Intent): Boolean {
             @Suppress("DEPRECATION") val key = i.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-            if (key?.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) Probe.report.put("key.${key.keyCode}", source() ?: "?", 1)
+            if (key?.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) Probe.note("key:${key.keyCode}")
             return super.onMediaButtonEvent(i)
         }
         override fun onPlay() { setPlaying(true); got("play") }
@@ -92,7 +101,7 @@ class ToneService : MediaBrowserService() {
         override fun onSeekTo(pos: Long) = got("seek")
         override fun onPlayFromSearch(query: String?, extras: Bundle?) {
             Probe.report.put("voice.session", "playFromSearch", 0)
-            Probe.emit(Event("voice", "playFromSearch", source(), BydVoice.SAMPLE in query.orEmpty()))
+            Probe.emit(Event("voice", "playFromSearch", source(), BydVoice.named(query.orEmpty())))
         }
     }
 
@@ -108,7 +117,10 @@ class ToneService : MediaBrowserService() {
     }
 
     override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot {
-        if (clientPackageName != packageName) Probe.report.put("browse", clientPackageName, 1)
+        if (clientPackageName != packageName) {
+            Probe.report.put("browse", clientPackageName, 1)
+            Probe.note("browse:$clientPackageName")
+        }
         return BrowserRoot("root", null)
     }
 
@@ -146,10 +158,15 @@ class ToneService : MediaBrowserService() {
             setSessionActivity(PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
             setMetadata(
                 MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, TITLE).putString(MediaMetadata.METADATA_KEY_ARTIST, ARTIST)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, 600_000).build(),
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, ARTIST).putString(MediaMetadata.METADATA_KEY_MEDIA_ID, "probe-1")
+                    .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover()).putLong(MediaMetadata.METADATA_KEY_DURATION, 600_000).build(),
             )
+            setQueue(listOf(1L, 2L).map { MediaSession.QueueItem(MediaDescription.Builder().setMediaId("probe-$it").setTitle(TITLE).setSubtitle(ARTIST).build(), it) })
             setPlaybackState(state(false))
         }
+
+        /** 有的播放条没有封面就不显示 */
+        private fun cover(): Bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF17719F.toInt()) }
 
         private fun state(playing: Boolean): PlaybackState = PlaybackState.Builder()
             .setActions(
@@ -161,6 +178,8 @@ class ToneService : MediaBrowserService() {
 
         private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
         private val onFocus = AudioManager.OnAudioFocusChangeListener { change ->
+            // loss 说明有别的应用开始放了，short / duck 多半是语音助手或导航在说话
+            Probe.note("focus:" + when (change) { 1 -> "gain"; -1 -> "loss"; -2 -> "short"; -3 -> "duck"; else -> change.toString() })
             if (change == AudioManager.AUDIOFOCUS_LOSS) current?.setPlaying(false)
         }
         private val focus by lazy { if (Build.VERSION.SDK_INT >= 26) AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attributes).setOnAudioFocusChangeListener(onFocus).build() else null }
@@ -187,7 +206,8 @@ class ToneService : MediaBrowserService() {
             } catch (e: RuntimeException) {
                 AutoCheck.describe(e)
             }
-            val focused = requestFocus(ctx)
+            // 语音助手或导航正在说话时会暂时抢不到，等一下再试一次
+            val focused = requestFocus(ctx) || run { SystemClock.sleep(2000); requestFocus(ctx) }
             val tone = Tone(silent = true)
             return try {
                 val ok = tone.start()

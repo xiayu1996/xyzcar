@@ -2,10 +2,14 @@ package com.ryan.xyzcar.probe
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 
 enum class Mark { OK, NO, UNKNOWN }
 
 data class Row(val mark: Mark, val name: String, val value: String)
+
+/** 动手测试的结论；勾表示能用，不是「做过了」 */
+data class Outcome(val mark: Mark, val text: String)
 
 enum class HandsOn(val label: String, val key: String) {
     VOICE("语音点播", "voice"),
@@ -22,17 +26,40 @@ object Probe {
     val report = Report()
     @Volatile var brand = Brand.OTHER
     @Volatile var rows: List<Row> = emptyList()
-    val outcomes = java.util.concurrent.ConcurrentHashMap<HandsOn, String>()
+    val outcomes = java.util.concurrent.ConcurrentHashMap<HandsOn, Outcome>()
 
     /** 只在主线程回调 */
     var listener: ((Event) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
 
+    private var key: String? = null
+    private var trace: Trace? = null
+
+    /** 开始记录一段过程，写进报告的 [name] 项；null 表示停止记录 */
+    @Synchronized
+    fun scene(name: String?) {
+        key = name
+        trace = name?.let { Trace { SystemClock.elapsedRealtime() } }
+        name?.let { report.put(it, trace, 0, Report.MAX_TRACE) }
+    }
+
+    @Synchronized
+    fun note(what: String) {
+        val t = trace ?: return
+        t.add(what)
+        key?.let { report.put(it, t, 0, Report.MAX_TRACE) }
+    }
+
+    @Synchronized
+    fun noted(prefix: String): Boolean = trace?.has(prefix) == true
+
     fun emit(e: Event) {
+        note((if (e.query) "ask" else e.channel) + ":" + e.action + (if (e.named) "(named)" else "") + e.from?.takeIf { e.channel == "media" }?.let { "<$it" }.orEmpty())
         main.post { listener?.invoke(e) }
     }
 
     fun reset() {
+        scene(null)
         report.clear()
         rows = emptyList()
         outcomes.clear()

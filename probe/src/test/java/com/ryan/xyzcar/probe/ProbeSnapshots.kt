@@ -30,30 +30,33 @@ class ProbeSnapshots {
         repeat(lines) { put("demo.key$it", "value${it * 7919}:SecurityException", 1 + it % 3) }
     }
 
-    private fun sample(vararg done: String) = Page.Result(
+    private fun sample(vararg done: Outcome, lines: Int = 34) = Page.Result(
         "比亚迪 Demo150", "Android 14 · 1920×1080",
         listOf(
             Row(Mark.OK, "媒体控制", "正常"), Row(Mark.OK, "声音播放", "正常"), Row(Mark.UNKNOWN, "音乐应用", "2 个"),
-            Row(Mark.OK, "语音助手", "已找到"), Row(Mark.NO, "语音登记", "被拒绝"), Row(Mark.OK, "分屏", "支持"),
-            Row(Mark.UNKNOWN, "音乐名单", "3 处命中"), Row(Mark.OK, "名单含小宇宙", "有"), Row(Mark.UNKNOWN, "读不到", "3 个应用"),
+            Row(Mark.NO, "应用内语音识别", "没有"), Row(Mark.OK, "语音助手", "已找到"), Row(Mark.NO, "语音登记", "被拒绝"), Row(Mark.OK, "媒体中心", "已连接"), Row(Mark.OK, "分屏", "支持"),
+            Row(Mark.UNKNOWN, "音乐名单", "3 处，2 个读不到"), Row(Mark.OK, "名单含小宇宙", "有"),
         ),
-        HandsOn.entries.mapIndexed { i, t -> done.getOrElse(i) { "" } to act(t.label) }, report(),
+        HandsOn.entries.mapIndexed { i, t -> done.getOrNull(i) to act(t.label) }, report(lines),
     )
 
     @Test fun home() = shot("home", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true))))
     @Test fun homeUpdate() = shot("homeUpdate", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true), act("更新到 0.1.2"))))
     @Test fun checking() = shot("checking", Page.Center("正在检测", status = "正在查找系统的音乐名单", progress = 0.62f, actions = listOf(act("停止", quiet = true))))
-    @Test fun result() = shot("result", sample("收到指令", "收到 2 种", "显示其他音乐", "声音中断"))
+    @Test fun result() = shot("result", sample(Outcome(Mark.OK, "收到 3/5 句"), Outcome(Mark.OK, "收到 3 种"), Outcome(Mark.UNKNOWN, "只能控制"), Outcome(Mark.NO, "声音中断"), lines = 120))
     @Test fun resultDark() = shot("resultDark", sample(), night = true)
-    @Test fun resultSplit7() = shot("resultSplit7", sample("收到指令"), w = 1344)
+    @Test fun resultSplit7() = shot("resultSplit7", sample(Outcome(Mark.OK, "收到 3/5 句"), Outcome(Mark.NO, "没反应"), lines = 90), w = 1344, h = 840)
     @Test fun resultHalf() = shot("resultHalf", sample(), w = 960)
-    @Test fun resultSplit3() = shot("resultSplit3", sample("收到指令"), w = 576)
+    @Test fun resultSplit3() = shot("resultSplit3", sample(Outcome(Mark.OK, "收到 3/5 句"), lines = 90), w = 576)
     @Test fun resultPortrait() = shot("resultPortrait", sample(), w = 1080, h = 1770)
     @Test fun result3k() = shot("result3k", sample(), w = 2880, h = 1200, scale = 2f)
-    @Test fun voice() = shot("voice", Page.Center("“播放${BydVoice.SAMPLE}”", "测试期间会登记为音乐应用。唤醒语音助手后说", "还没有收到，剩余 24 秒", waiting = true, actions = listOf(act("跳过", quiet = true))))
-    @Test fun heard() = shot("heard", Page.Center("收到语音指令", status = "searchMusic，带节目名", done = true, actions = listOf(act("完成", true), act("再试一次"))))
+    @Test fun voice() = shot("voice", say())
+    @Test fun voiceSplit7() = shot("voiceSplit7", say(), w = 1344, h = 840)
+    @Test fun voiceSplit3() = shot("voiceSplit3", say(), w = 576)
+    @Test fun next() = shot("next", Page.Center("接下来测方向盘", status = "语音点播：没收到", actions = listOf(act("开始", true), act("看结果"))))
     @Test fun barSplit3() = shot("barSplit3", bar(), w = 576)
     @Test fun barFull() = shot("bar", bar())
 
-    private fun bar(): Page = Page.Center("地图下面的播放条显示了什么？", status = "测试声音播放中。打开地图三分屏，点一下暂停和下一首，再回来选。", actions = listOf(act("测试声音"), act("其他音乐"), act("没有变化")))
+    private fun say(): Page = Page.Center("“用适配检测播放${BydVoice.SAMPLE}”", "第 4 句，共 5 句。唤醒语音助手后说", "说完等几秒，再选发生了什么", waiting = true, actions = listOf(act("照做了"), act("别的应用播放了"), act("说做不到"), act("没有动静"), act("跳过", quiet = true)))
+    private fun bar(): Page = Page.Center("打开地图三分屏，点播放条的“暂停”和“下一首”", "只点屏幕，不要按方向盘", "已收到：暂停、下一首", waiting = true, actions = listOf(act("试完了", true), act("没有播放条"), act("跳过", quiet = true)))
 }

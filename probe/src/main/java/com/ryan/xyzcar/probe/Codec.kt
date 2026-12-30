@@ -4,6 +4,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.WriterException
 import com.google.zxing.common.BitMatrix
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.google.zxing.qrcode.decoder.Version
 import com.google.zxing.qrcode.encoder.Encoder
 import java.io.ByteArrayOutputStream
 import java.util.zip.Deflater
@@ -33,6 +34,13 @@ object Codec {
             val v = bytes[i].toInt() and 0xFF
             append(ALPHABET[v % 45]).append(ALPHABET[v / 45])
         }
+    }
+
+    /** 边长不超过 [modules] 格的二维码能放多少个字符 */
+    fun capacity(modules: Int): Int {
+        val v = Version.getVersionForNumber(((modules - 17) / 4).coerceIn(1, 40))
+        val bits = (v.totalCodewords - v.getECBlocksForLevel(ErrorCorrectionLevel.M).totalECCodewords) * 8 - 4 - (if (v.versionNumber < 10) 9 else if (v.versionNumber < 27) 11 else 13)
+        return bits / 11 * 2 + if (bits % 11 >= 6) 1 else 0
     }
 
     /** 不含白边；内容超出二维码容量时返回 null */

@@ -113,10 +113,22 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 ./gradlew :probe:assembleRelease                        # 正式包，上限 300 KB
 ./gradlew :probe:testDebugUnitTest -PpureUnitTests      # 单元测试
 ./gradlew :probe:recordPaparazziDebug                   # 界面截图，存 probe/src/test/snapshots/（不进仓库）
-./scripts/probe-decode.sh 照片.jpg                      # 从结果照片还原完整报告（macOS）
+./scripts/probe-decode.sh 照片1.jpg [照片2.jpg]         # 从结果照片还原完整报告（macOS），分页的一起传
 ```
 
 打开时自动检查更新：先读 Gitee 的 `xyzcar-probe` 仓库，连不上再从 GitHub 发行版里挑 `probe-v*`；`.sha256` 一致才提示安装。
+
+报告里的过程记录（`v1.play`、`bar`、`wheel` 等）写成 `事件@秒`，用 `|` 分隔：
+
+| 事件 | 意思 |
+| --- | --- |
+| `voice:` / `broadcast:` / `intent:` | 语音助手发来的指令，`(named)` 表示带了节目名 |
+| `ask:` | 语音助手只是来询问状态 |
+| `media:` / `key:` / `ui:` | 播放控制 / 媒体按键 / 直接发给界面的按键 |
+| `focus:` | 音频焦点；`loss` 表示别的应用开始播放，`short`、`duck` 多半是语音助手或导航在说话 |
+| `src:` / `title:` / `mc:` | 媒体中心认为谁在放 / 是不是本工具的标题 / 播放状态 |
+
+`v1.*.saw` 是用户看到的结果：`ok` 照做了，`other` 别的应用播放了，`refused` 说做不到，`silent` 没有动静。重测时前缀是 `v2.`。
 
 ## 提交规范
 

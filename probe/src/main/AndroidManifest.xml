@@ -9,6 +9,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 播放通知；没有它有的播放条不显示 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 国内系统另设的「读取应用列表」权限，没有它查不到系统应用 -->
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
     <!-- 查找系统应用里的音乐名单；只看比亚迪系统应用和固定的几个音乐应用，不记录其他应用 -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -41,6 +45,11 @@
                 <category android:name="byd.intent.category.START_IVI_PRIMARY" />
                 <category android:name="byd.intent.category.START_IVI_SECOND" />
             </intent-filter>
+            <!-- 安卓标准的「搜索并播放」，看语音助手用不用 -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- 和正常播放器一样对系统开放，媒体中心和语音助手才能找到它；不提供任何内容 -->
@@ -53,6 +62,19 @@
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- 语音助手的固定入口，只记录收到的指令名 -->
+        <receiver
+            android:name=".VoiceReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="com.byd.action.AUTOVOICE_MEDIA_REGISTER" />
+                <action android:name="com.byd.action.AUTOVOICE_COMMON_CONTROL" />
+                <action android:name="com.byd.action.AUTOVOICE_COMMON_OPERATION" />
+                <action android:name="com.byd.action.AUTOVOICE_COMMON_QUERY" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name=".ApkProvider"

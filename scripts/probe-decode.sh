@@ -42,6 +42,6 @@ fi
 rc=0
 for f in "$@"; do
   [ $# -eq 1 ] || echo "== $f"
-  if s=$("$bin" "$f"); then printf '%s\n' "$s" | unpack || rc=1; else echo "没有认出二维码：$f（靠近一点、避开反光再拍）" >&2; rc=1; fi
+  if s=$("$bin" "$f"); then printf '%s\n' "$s" | unpack || rc=1; else echo "没有认出二维码：${f}（靠近一点、避开反光再拍）" >&2; rc=1; fi
 done
 exit $rc

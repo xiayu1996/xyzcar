@@ -37,24 +37,68 @@ class ReportTest {
     @Test fun qrRoundTripsToTheSameText() {
         val r = Report()
         r.put("os", "14/34"); r.put("model", "Di150"); r.put("note", "播放 条")
-        val code = r.encode()
+        val code = r.pages().single()
         assertEquals("os=14/34\nmodel=Di150\nnote=播放_条\n", code.text)
         assertEquals(code.text, unpack(decode(code.matrix)))
     }
 
-    @Test fun oversizedReportDropsLeastImportantFirstAndSaysSo() {
-        val r = Report()
-        r.put("keep", "yes", 0)
+    private fun big(n: Int) = Report().apply {
+        put("low", "last", 3)
+        put("keep", "yes", 0)
         val rnd = java.util.Random(1)
-        repeat(80) { i -> r.put("k$i", (1..40).map { alphabet[10 + rnd.nextInt(26)].lowercaseChar() }.joinToString(""), 1 + i % 3) }
-        val code = r.encode()
-        assertTrue(code.text.startsWith("keep=yes\n"))
-        assertTrue(code.matrix.width <= Report.MAX_MODULES)
-        assertTrue(code.text.toByteArray().size <= Report.MAX_BYTES)
-        val left = Regex("(?m)^k\\d").findAll(code.text).count()
-        assertTrue(code.text.endsWith("dropped=${80 - left}\n"))
-        assertTrue("优先级 3 的应先丢完", left == 0 || "k2=" !in code.text)
-        assertTrue(r.encode(Report.MIN_MODULES).matrix.width <= Report.MIN_MODULES)
+        repeat(n) { i -> put("k$i", (1..40).map { alphabet[10 + rnd.nextInt(26)].lowercaseChar() }.joinToString(""), 1 + i % 3) }
+    }
+
+    @Test fun bigReportIsSplitWithNothingLost() {
+        val pages = big(60).pages()
+        assertTrue(pages.size in 2..Report.MAX_PAGES)
+        val all = pages.joinToString("") { p ->
+            assertTrue(p.matrix.width <= Report.MAX_MODULES)
+            assertEquals(p.text, unpack(decode(p.matrix)))
+            p.text
+        }
+        assertTrue(pages[0].text.contains("page=1/${pages.size}\nkeep=yes\n"))
+        assertEquals(1, Regex("(?m)^run=(.*)$").findAll(all).map { it.value }.distinct().count())
+        assertEquals(60, Regex("(?m)^k\\d").findAll(all).count())
+        assertTrue("low=last" in all && "dropped" !in all)
+    }
+
+    @Test fun oversizedReportDropsLeastImportantFirstAndSaysSo() {
+        val pages = big(200).pages(Report.MIN_MODULES)
+        assertEquals(Report.MAX_PAGES, pages.size)
+        val all = pages.joinToString("") { it.text }
+        assertTrue(pages.all { it.matrix.width <= Report.MIN_MODULES })
+        assertTrue("keep=yes" in all && "low=last" !in all)
+        val left = Regex("(?m)^(k\\d|keep|low)").findAll(all).count()
+        assertTrue("dropped=${202 - left}\n" in pages.last().text)
+    }
+
+    @Test fun capacityMatchesTheEncoder() {
+        for (m in listOf(69, 89, 101)) {
+            val c = Codec.capacity(m)
+            assertEquals(m, Codec.matrix("A".repeat(c))!!.width)
+            assertTrue(Codec.matrix("A".repeat(c + 1))!!.width > m)
+        }
+    }
+
+    @Test fun traceMergesRepeatsAndCapsLength() {
+        var t = 1000L
+        val trace = Trace(limit = 2) { t }
+        assertEquals("none", trace.toString())
+        t = 2250; trace.add("next"); trace.add("next")
+        t = 4000; trace.add("focus:loss"); trace.add("x")
+        assertEquals("next@1.2x2|focus:loss@3.0|+1", trace.toString())
+        assertTrue(trace.has("focus"))
+    }
+
+    @Test fun audioNamesKeepsOnlyWholeAudioPackages() {
+        val a = AudioNames()
+        a.feed("\u0013com.luna.music.car\u0000com.byd.mediacenter\u0000com.demo.mapapp\u0000Lcom/x/Music;\u0000com.demo.musicPlayer\u0000cn.kuwo.kwmusiccar\u0000com.demo.fm")
+        assertEquals(setOf("com.luna.music.car", "cn.kuwo.kwmusiccar"), a.found)
+    }
+
+    @Test fun settingsKeepOnlyPackageNames() {
+        assertEquals(listOf("com.a.music", "com.b.radio.car"), BydSettings.packages("""[{"name":"张三","p":"com.a.music"},{"p":"com.b.radio.car","v":"1.2.3"},"com.a.music"]"""))
     }
 
     @Test fun qrIsOnlyShownWhenModulesAreBigEnough() {

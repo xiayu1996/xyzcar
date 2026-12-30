@@ -1,9 +1,11 @@
 package com.ryan.xyzcar.probe
 
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -35,6 +37,7 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
             when (brand) {
                 Brand.BYD -> {
                     add(Step("正在检查语音", "voice", 12, "语音登记", ::bydVoice))
+                    add(Step("正在连接媒体中心", "mc", 8, "媒体中心", ::bydMedia))
                     add(Step("正在检查分屏", "split", 10, "分屏", ::bydSplit))
                     add(Step("正在查找系统的音乐名单", "scan", 65, "音乐名单", ::scan))
                 }
@@ -104,6 +107,22 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
             null
         }
         report.put("installer", installer, 3)
+        report.put("applist", listPermission(ctx), 1)
+        val am = ctx.getSystemService(AudioManager::class.java)
+        report.put("audio", "mode:${am.mode},busy:${am.isMusicActive},rate:${am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)},out:" +
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.distinct().joinToString("+"), 2)
+        val mem = ActivityManager.MemoryInfo().also { ctx.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
+        report.put("mem", "${mem.totalMem shr 20}MB,low:${ctx.getSystemService(ActivityManager::class.java).isLowRamDevice}", 3)
+    }
+
+    /** 小迪走不通时，正式版可以改用应用内的语音搜索，前提是车机带语音识别 */
+    private fun speech(): Row {
+        val pm = ctx.packageManager
+        val engines = pm.queryIntentServices(Intent("android.speech.RecognitionService"), 0).map { it.serviceInfo.packageName }.distinct()
+        val screens = pm.queryIntentActivities(Intent("android.speech.action.RECOGNIZE_SPEECH"), 0).map { it.activityInfo.packageName }.distinct()
+        report.put("asr", "svc:${engines.joinToString("+").ifEmpty { "none" }},ui:${screens.joinToString("+").ifEmpty { "none" }},mic:${pm.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)}", 0)
+        val any = engines.isNotEmpty() || screens.isNotEmpty()
+        return Row(if (any) Mark.OK else Mark.NO, "应用内语音识别", if (any) "有" else "没有")
     }
 
     private fun media(): List<Row> {
@@ -121,7 +140,9 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
         val found = Known.MUSIC.filterKeys { version(it) != null }
         report.put("apps", found.values.joinToString(",").ifEmpty { "none" }, 1)
         report.put("xyzcar", version(Known.XYZCAR) ?: "none", 1)
-        return listOf(Row(Mark.UNKNOWN, "音乐应用", "${found.size} 个"))
+        val handlers = ctx.packageManager.queryIntentActivities(Intent("android.media.action.MEDIA_PLAY_FROM_SEARCH"), 0).map { it.activityInfo.packageName }.distinct() - ctx.packageName
+        report.put("playsearch", handlers.joinToString("+").ifEmpty { "none" }, 2)
+        return listOf(Row(Mark.UNKNOWN, "音乐应用", "${found.size} 个"), speech())
     }
 
     private fun bydVoice(): List<Row> {
@@ -132,11 +153,17 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
             report.put("ver.${p.substringAfterLast('.')}", version(p) ?: "none", 2)
         }
         val helper = Row(if (ver != null) Mark.OK else Mark.NO, "语音助手", if (ver != null) "已找到" else "没找到")
+        // 和本工具声明了同样入口的应用，就是小迪认识的音乐应用
+        val peers = ctx.packageManager.queryBroadcastReceivers(Intent(BydVoice.REGISTER), 0).map { it.activityInfo.packageName }.distinct()
+        report.put("voice.peers", peers.joinToString("+") { if (it == ctx.packageName) "self" else it }.ifEmpty { "none" }, 0)
+        listOf(voice.pkg, "com.byd.mediacenter", "com.byd.mediacontroller").forEach { p -> report.put("exp.${p.substringAfterLast('.')}", BydSettings.exported(ctx, p), 2, 300) }
+        BydSettings.record(ctx, "pb")
         val res = voice.register(waitMs = 6000)
         report.put("voice.svc", res.service, 0)
         report.put("voice.reg", res.detail, 0)
         SystemClock.sleep(800) // 登记后系统会回传接口，稍等再注销
         report.put("voice.cb", voice.hasCallback, 0)
+        BydSettings.record(ctx, "pb2")
         report.put("voice.unreg", voice.unregister(), 1)
         val reg = when {
             res.ok -> Row(Mark.OK, "语音登记", "成功")
@@ -145,6 +172,18 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
             else -> Row(Mark.NO, "语音登记", "被拒绝")
         }
         return listOf(helper, reg)
+    }
+
+    private fun bydMedia(): List<Row> {
+        val m = BydMedia(ctx)
+        try {
+            val r = m.open(waitMs = 4000)
+            report.put("mc.link", r, 0)
+            if (r == "ok") SystemClock.sleep(1200) // 连上后会推一次当前来源
+            return listOf(Row(if (r == "ok") Mark.OK else Mark.NO, "媒体中心", if (r == "ok") "已连接" else "连不上"))
+        } finally {
+            m.close()
+        }
     }
 
     private fun bydSplit(): List<Row> {
@@ -162,16 +201,18 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
         report.put("scan", "apk:${r.scanned}/${r.total},unread:${r.unreadable},ms:${r.elapsedMs}", 0)
         r.hits.take(12).forEachIndexed { i, h -> report.put("hit${i + 1}", h.pkg + ":" + h.names.joinToString("+"), if (i < 6) 1 else 2) }
         if (r.hits.size > 12) report.put("hits", r.hits.size, 1)
+        r.names.forEach { h -> report.put("names.${h.pkg}", h.names.joinToString("+"), 2, 480) }
         val cosmos = r.hits.any { "cosmos" in it.names }
-        val complete = r.scanned == r.total && r.unreadable == 0
+        val missed = r.unreadable + r.total - r.scanned
+        // 一个系统应用都没找到时等于没查，不能说「没有」
+        val complete = r.total > 0 && missed == 0
         return listOf(
-            Row(Mark.UNKNOWN, "音乐名单", "${r.hits.size} 处命中"),
+            Row(Mark.UNKNOWN, "音乐名单", if (r.total == 0) "读不到" else "${r.hits.size} 处" + if (missed > 0) "，$missed 个读不到" else ""),
             when {
                 cosmos -> Row(Mark.OK, "名单含小宇宙", "有")
                 complete -> Row(Mark.NO, "名单含小宇宙", "没有")
-                else -> Row(Mark.UNKNOWN, "名单含小宇宙", "没找到")
+                else -> Row(Mark.UNKNOWN, "名单含小宇宙", "未知")
             },
-            Row(Mark.UNKNOWN, "读不到", "${r.unreadable + r.total - r.scanned} 个应用"),
         )
     }
 
@@ -190,6 +231,18 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
     }
 
     companion object {
+        const val LIST_PERMISSION = "com.android.permission.GET_INSTALLED_APPS"
+
+        /** 国内系统另设的「读取应用列表」权限；没有这个权限的系统返回 none */
+        fun listPermission(ctx: Context): String {
+            try {
+                ctx.packageManager.getPermissionInfo(LIST_PERMISSION, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                return "none"
+            }
+            return if (ctx.checkSelfPermission(LIST_PERMISSION) == PackageManager.PERMISSION_GRANTED) "granted" else "denied"
+        }
+
         fun describe(t: Throwable): String = t.javaClass.simpleName + (t.message?.let { ":" + it.take(60) } ?: "")
 
         /** 整块屏幕的像素，分屏时不变 */
