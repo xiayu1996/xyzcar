@@ -99,7 +99,7 @@ XYZ_PROBE=<文件> ./scripts/login-check.sh probe  # 只读：按列表探测接
 2. 创建 GitHub Release，上传 `xyzcar-<版本>.apk` 和 `.sha256`；更新说明优先提取 `CHANGELOG.md` 对应版本的中文段落，未命中时回退上个 tag 以来的 `feat` / `fix` / `perf` 提交标题
 3. 同步到 [Gitee](https://gitee.com/xiayuryan/xyzcar)：仓库只保留一个 README 提交（不含源码），创建同名发行版并上传同样两个文件
 
-App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；下载同样 Gitee 优先，SHA-256 不一致就换源。
+App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；下载同样 Gitee 优先，SHA-256 不一致就换源。Gitee 的下载页会单独限流（HTTP 429），所以下载顺序是 Gitee 下载页 → Gitee 附件接口 → GitHub；遇到 429 时最多等 20 秒再试一次 Gitee。走了哪条线路记在诊断报告的 `[update] ready route=`。
 
 补发某个已有 tag 到 Gitee：Actions → release → Run workflow，填 tag。
 
@@ -111,6 +111,7 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 
 ```bash
 ./gradlew :probe:assembleRelease                        # 正式包，上限 300 KB
+./gradlew :probe:assembleRelease -Pidentity=cosmos      # 换包名测试用的版本，可选 netease、cosmos、lunacar、luna
 ./gradlew :probe:testDebugUnitTest -PpureUnitTests      # 单元测试
 ./gradlew :probe:recordPaparazziDebug                   # 界面截图，存 probe/src/test/snapshots/（不进仓库）
 ./scripts/probe-decode.sh 照片1.jpg [照片2.jpg]         # 从结果照片还原完整报告（macOS），分页的一起传
@@ -118,7 +119,9 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 
 打开时自动检查更新：先读 Gitee 的 `xyzcar-probe` 仓库，连不上再从 GitHub 发行版里挑 `probe-v*`；`.sha256` 一致才提示安装。
 
-报告里的过程记录（`v1.play`、`bar`、`wheel` 等）写成 `事件@秒`，用 `|` 分隔：
+「换包名测试」用的四个版本和主工具同一份代码、同一个签名，随同一个标签发布，文件名是 `xyzcar-probe-<代号>-<版本>.apk`。正式版不使用这些包名。
+
+报告里的过程记录（`v1.play`、`bar`、`wheel` 等）写成 `事件@秒`，用 `|` 分隔。`searchMusic[...]` 里是节目名被放进了哪一栏：`=` 完整，`~` 只有一部分，`?` 是别的文字：
 
 | 事件 | 意思 |
 | --- | --- |
@@ -128,7 +131,7 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 | `focus:` | 音频焦点；`loss` 表示别的应用开始播放，`short`、`duck` 多半是语音助手或导航在说话 |
 | `src:` / `title:` / `mc:` | 媒体中心认为谁在放 / 是不是本工具的标题 / 播放状态 |
 
-`v1.*.saw` 是用户看到的结果：`ok` 照做了，`other` 别的应用播放了，`refused` 说做不到，`silent` 没有动静。重测时前缀是 `v2.`。
+`v1.*.saw` 是用户看到的结果：`ok` 照做了，`other` 别的应用播放了，`refused` 说做不到，`silent` 没有动静。重测时前缀是 `v2.`。`s1.*`、`s2.*` 是点播的几种说法，`dm` 是当时选的默认音乐，`rival.*` 是对比的其他应用，`*.card` 是媒体中心画出的卡片上是谁（`self` 本工具、`other` 别的应用、`blank` 空白），`id` 是当前用的包名，`upd` 是每条更新线路的结果。
 
 ## 提交规范
 
@@ -155,6 +158,6 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 | `anr` | 界面卡死 | `anr main thread` |
 | `crash` | 代码出错 | `crashes` |
 | `crash_native` | 底层崩溃 | `native crash` 的线程和库 |
-| `user_requested` | 被强行停止，可能是车机清理后台 | 当时是否在后台播放 |
+| `user_requested` | 被强行停止，可能是车机清理后台；`quickboot` 是熄火，`REMOVE TASK` 是用户划掉，都正常 | 当时是否在后台播放 |
 
 有启动记录、前面却没有 `exit`，多半是整车断电。
