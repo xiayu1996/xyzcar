@@ -77,6 +77,7 @@ internal fun updateErrorText(e: Throwable, isDownload: Boolean): String =
     when ((e as? Updater.UpdateException)?.kind ?: Updater.classifyError(e)) {
         Updater.ErrorKind.NetworkUnreachable -> "网络不可用，请检查车机网络"
         Updater.ErrorKind.Timeout -> if (isDownload) "下载超时，请稍后重试" else "连接超时，请稍后重试"
+        Updater.ErrorKind.RateLimited -> "下载服务器繁忙，请过几分钟再试"
         Updater.ErrorKind.ServerError -> "更新服务暂时不可用，请稍后重试"
         Updater.ErrorKind.ChecksumMismatch -> "安装包校验失败，请重新下载"
         Updater.ErrorKind.StorageFailure -> "无法保存安装包，请检查存储空间后重试"
@@ -546,7 +547,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }.onSuccess { apk ->
-            DebugLog.kv("update", "ready", "tag" to rel.tag, "auto_launch" to autoLaunch, "can_install" to Updater.canInstall(app))
+            DebugLog.kv("update", "ready", "tag" to rel.tag, "route" to app.updater.lastRoute, "auto_launch" to autoLaunch, "can_install" to Updater.canInstall(app))
             update = UpdateState.Ready(rel, apk)
             if (autoLaunch) {
                 pendingAutoInstall = apk

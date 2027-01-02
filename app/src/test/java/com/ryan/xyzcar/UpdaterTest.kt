@@ -154,6 +154,76 @@ class UpdaterTest {
         assertFalse(File(dir, "xyzcar-0.0.3.apk").exists())
     }
 
+    /** 实车：Gitee 下载页返回 429，GitHub 连不上 */
+    private fun giteeWithApi(pageLimited: Int = Int.MAX_VALUE, apiCode: Int = 200, retryAfter: String? = null): MutableList<String> {
+        val paths = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val limited = AtomicInteger(0)
+        gitee.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                paths += p
+                fun file(name: String) = if (name.endsWith(".sha256")) MockResponse().setBody("$sha  xyzcar-0.0.3.apk\n") else MockResponse().setBody(Buffer().write(apk))
+                return when {
+                    p.startsWith("/dl/") -> if (limited.getAndIncrement() < pageLimited) MockResponse().setResponseCode(429).apply { retryAfter?.let { setHeader("Retry-After", it) } } else file(p)
+                    apiCode != 200 -> MockResponse().setResponseCode(apiCode)
+                    p == "/releases/tags/v0.0.3" -> MockResponse().setBody("""{"id":77,"tag_name":"v0.0.3","body":""}""")
+                    p.startsWith("/releases/77/attach_files?") -> MockResponse().setBody("""[{"id":1,"name":"xyzcar-0.0.3.apk"},{"id":2,"name":"xyzcar-0.0.3.apk.sha256"}]""")
+                    p == "/releases/77/attach_files/1/download" -> file("x.apk")
+                    p == "/releases/77/attach_files/2/download" -> file("x.sha256")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        return paths
+    }
+
+    private fun updaterWithApi(waits: MutableList<Long> = mutableListOf()) = Updater(
+        OkHttpClient(),
+        dir,
+        listOf(
+            Updater.Source("Gitee", gitee.url("/releases/latest").toString(), gitee.url("/dl").toString().trimEnd('/'), apiDownload = true),
+            Updater.Source("GitHub", github.url("/latest").toString(), github.url("/dl").toString().trimEnd('/')),
+        ),
+        pause = { waits += it },
+    )
+
+    @Test fun rateLimitedPageFallsBackToGiteeApi() {
+        giteeWithApi()
+        val waits = mutableListOf<Long>()
+        val u = updaterWithApi(waits)
+        assertEquals(sha, Updater.sha256(u.download(Updater.Release("v0.0.3", "")) {}))
+        assertEquals("Gitee:HTTP 429 > Gitee 接口", u.lastRoute)
+        assertEquals(0, github.requestCount)
+        assertTrue(waits.isEmpty())
+    }
+
+    @Test fun waitsOnceThenRetriesOnlyGitee() {
+        giteeWithApi(pageLimited = 1, apiCode = 429, retryAfter = "9")
+        github.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(503)
+        }
+        val waits = mutableListOf<Long>()
+        assertEquals(sha, Updater.sha256(updaterWithApi(waits).download(Updater.Release("v0.0.3", "")) {}))
+        assertEquals(listOf(9_000L), waits)
+        assertEquals(1, github.requestCount)
+    }
+
+    @Test fun stillRateLimitedGivesClearMessageAfterOneRetry() {
+        val paths = giteeWithApi(apiCode = 429, retryAfter = "3600")
+        github.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(503)
+        }
+        val waits = mutableListOf<Long>()
+        try {
+            updaterWithApi(waits).download(Updater.Release("v0.0.3", "")) {}; fail()
+        } catch (e: Updater.UpdateException) {
+            assertEquals(Updater.ErrorKind.RateLimited, e.kind)
+            assertEquals("下载服务器繁忙，请过几分钟再试", updateErrorText(e, isDownload = true))
+        }
+        assertEquals("最多等 20 秒", listOf(20_000L), waits)
+        assertEquals(4, paths.size)
+    }
+
     @Test fun versionCompare() {
         assertTrue(Updater.isNewer("v0.0.3", "0.0.2"))
         assertTrue(Updater.isNewer("0.0.10", "0.0.9"))
