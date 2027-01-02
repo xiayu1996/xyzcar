@@ -27,6 +27,7 @@ class BydVoice(private val ctx: Context) {
     data class Registration(val ok: Boolean, val service: String, val detail: String)
 
     private var binding: Binding? = null
+    private var done: Registration? = null
     private var receiver: BroadcastReceiver? = null
     private var closed = false
     @Volatile private var callback: IBinder? = null
@@ -35,6 +36,10 @@ class BydVoice(private val ctx: Context) {
     /** 不能在主线程调用 */
     @Synchronized
     fun register(waitMs: Long): Registration {
+        // 几项测试共用一次登记，已经连着就不重来
+        done?.takeIf { it.ok && binding?.binder?.isBinderAlive == true }?.let { return it }
+        binding?.close()
+        binding = null
         val intent = Intent(REGISTER).setPackage(pkg)
         val info = ctx.packageManager.queryIntentServices(intent, 0).firstOrNull()?.serviceInfo
             ?: return Registration(false, "none", "-")
@@ -47,7 +52,7 @@ class BydVoice(private val ctx: Context) {
             it.writeIntArray(intArrayOf(MEDIA_TYPE_MUSIC))
             it.writeStrongBinder(listener)
         }
-        return Registration(detail == "ok", service, detail)
+        return Registration(detail == "ok", service, detail).also { done = it }
     }
 
     @Synchronized
@@ -107,10 +112,12 @@ class BydVoice(private val ctx: Context) {
     private fun onCommand(code: Int, method: String, arg: String) {
         val query = method.startsWith("get")
         // 只记参数名，不记说了什么
-        val keys = try { JSONObject(arg).keys().asSequence().joinToString("+") } catch (_: JSONException) { if (arg.isEmpty()) "-" else "text" }
+        val json = try { JSONObject(arg) } catch (_: JSONException) { null }
+        val keys = json?.keys()?.asSequence()?.joinToString("+") ?: if (arg.isEmpty()) "-" else "text"
+        val shape = json?.takeIf { code == 3 || method == "searchMusic" }?.let { j -> shape(j.keys().asSequence().toList()) { k -> j.opt(k)?.toString().orEmpty() } }
         Probe.report.put((if (query) "voice.ask." else "voice.cmd.") + method.take(40), "code$code:$keys", if (query) 2 else 0)
         if (!query) act(method)
-        Probe.emit(Event("voice", method, pkg, named(arg), query))
+        Probe.emit(Event("voice", method, pkg, named(arg), query, shape))
         val cb = callback ?: return
         Thread {
             val r = call(cb, 1, CALLBACK) { it.writeString(ctx.packageName); it.writeString(answer(method)) }
@@ -140,6 +147,23 @@ class BydVoice(private val ctx: Context) {
         const val SAMPLE = "日谈公园"
         const val SINGER = "周杰伦"
         fun named(s: String) = SAMPLE.takeLast(2) in s || SINGER in s
+
+        private val FLAG = Regex("true|false|\\d{1,3}")
+
+        /**
+         * 名字被放进了哪一栏：`=` 是完整名字，`~` 是只有一部分，`?` 是别的文字；空的不写。
+         * 小迪常把节目名拆错，正式版要照这个结果去找节目。只记位置，不记内容；开关和小编号照写。
+         */
+        fun shape(keys: List<String>, value: (String) -> String): String = keys.mapNotNull { k ->
+            val v = value(k)
+            when {
+                v.isEmpty() || v == "null" -> null
+                FLAG.matches(v) -> "$k:$v"
+                v == SAMPLE || v == SINGER -> "$k="
+                named(v) -> "$k~"
+                else -> "$k?"
+            }
+        }.joinToString("+").ifEmpty { "empty" }
 
         private var last = ""
         private var lastAt = 0L

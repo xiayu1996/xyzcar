@@ -28,13 +28,15 @@ import java.security.MessageDigest
  * 先 Gitee 后 GitHub；安装包必须和同时发布的 .sha256 一致，签名由系统安装器核对。
  */
 object Update {
-    class Source(val api: String, val download: String)
+    /** [attachApi] 是按附件编号下载用的接口，只有 Gitee 用得上 */
+    class Source(val api: String, val download: String, val attachApi: String? = null)
 
     class Ready(val version: String, val file: File)
 
     internal val SOURCES = listOf(
         // Gitee 是工具专用仓库；GitHub 和正式版共用，要从列表里挑
-        Source("https://gitee.com/api/v5/repos/xiayuryan/xyzcar-probe/releases/latest", "https://gitee.com/xiayuryan/xyzcar-probe/releases/download"),
+        Source("https://gitee.com/api/v5/repos/xiayuryan/xyzcar-probe/releases/latest", "https://gitee.com/xiayuryan/xyzcar-probe/releases/download",
+            attachApi = "https://gitee.com/api/v5/repos/xiayuryan/xyzcar-probe/releases"),
         Source("https://api.github.com/repos/xiayu1996/xyzcar/releases?per_page=50", "https://github.com/xiayu1996/xyzcar/releases/download"),
     )
     private const val MAX_BYTES = 5 * 1024 * 1024
@@ -49,13 +51,14 @@ object Update {
     fun start(ctx: Context, onReady: () -> Unit) {
         // 界面重建后由新界面接收结果
         listener = onReady
-        if (running || ready != null) return
+        // 换包名的版本跟着主工具走，不自己更新
+        if (running || ready != null || Identity.self != null) return
         running = true
         val dir = dir(ctx)
         Thread {
             var r: Ready? = null
             for (s in SOURCES) {
-                try { r = fetch(s, dir, BuildConfig.VERSION_NAME); break } catch (_: IOException) { /* 换下一个源 */ }
+                try { r = fetch(s, dir, BuildConfig.VERSION_NAME); trail += if (r == null) "latest" else "ok"; break } catch (e: IOException) { note(e) /* 换下一个源 */ }
             }
             Handler(Looper.getMainLooper()).post {
                 running = false
@@ -74,19 +77,61 @@ object Update {
             dir.deleteRecursively()
             return null
         }
-        val name = "xyzcar-probe-$latest.apk"
-        val base = "${s.download}/probe-v$latest/$name"
-        val expected = open("$base.sha256") { parseSha(String(read(it))) } ?: throw IOException("bad sha256")
+        return Ready(latest, save(s, latest, "xyzcar-probe-$latest.apk", dir))
+    }
+
+    /** 下载 [version] 里的一个安装包。Gitee 下载页会单独限流（HTTP 429），不行就改走它的接口 */
+    internal fun save(s: Source, version: String, name: String, dir: File): File {
+        val base = "${s.download}/probe-v$version/$name"
+        return try {
+            save(base, "$base.sha256", name, dir)
+        } catch (e: IOException) {
+            val api = s.attachApi ?: throw e
+            note(e)
+            val id = releaseId(open("$api/tags/probe-v$version") { String(read(it)) }) ?: throw IOException("no release id")
+            val list = open("$api/$id/attach_files?per_page=100") { String(read(it)) }
+            fun url(n: String) = "$api/$id/attach_files/${attachmentId(list, n) ?: throw IOException("no file")}/download"
+            save(url(name), url("$name.sha256"), name, dir)
+        }
+    }
+
+    private fun save(url: String, shaUrl: String, name: String, dir: File): File {
+        val expected = open(shaUrl) { parseSha(String(read(it))) } ?: throw IOException("bad sha256")
         val out = File(dir, name)
         if (!out.exists() || sha256(out.readBytes()) != expected) {
-            val bytes = open(base, ::read)
+            val bytes = open(url, ::read)
             if (sha256(bytes) != expected) throw IOException("sha256 mismatch")
             dir.deleteRecursively()
             dir.mkdirs()
             out.writeBytes(bytes)
         }
-        return Ready(latest, out)
+        return out
     }
+
+    /** 每条线路的结果，写进报告，用来看这台车机的更新为什么失败 */
+    private val trail = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private fun note(e: IOException) { trail += e.message?.takeIf { it.startsWith("HTTP ") }?.removePrefix("HTTP ") ?: e.javaClass.simpleName }
+    val history: String get() = synchronized(trail) { trail.joinToString("+") }.ifEmpty { "none" }
+
+    /** 「换包名测试」用的安装包，和当前工具同一个版本；回调在主线程，失败时为 null */
+    fun identity(ctx: Context, id: Identity, done: (Ready?) -> Unit) {
+        val dir = File(ctx.cacheDir, "identity")
+        val v = BuildConfig.VERSION_NAME
+        Thread {
+            var r: Ready? = null
+            for (s in SOURCES) {
+                try { r = Ready(v, save(s, v, id.fileName(v), dir)); trail += "${id.key}:ok"; break } catch (e: IOException) { note(e) }
+            }
+            Handler(Looper.getMainLooper()).post {
+                offered = r
+                done(r)
+            }
+        }.start()
+    }
+
+    /** 正在请用户安装的换包名版本 */
+    @Volatile private var offered: Ready? = null
+    internal fun file(name: String?): File? = listOfNotNull(ready, offered).map { it.file }.firstOrNull { it.name == name }
 
     private fun <T> open(url: String, block: (InputStream) -> T): T {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -114,6 +159,12 @@ object Update {
 
     /** 返回内容里最新的工具版本；正式版的标签不算 */
     internal fun newest(json: String): String? = TAG.findAll(json).map { it.groupValues[1] }.maxWithOrNull(::compare)
+
+    internal fun releaseId(json: String): String? = Regex("^\\s*\\{\\s*\"id\"\\s*:\\s*(\\d+)").find(json)?.groupValues?.get(1)
+
+    /** 附件列表里每项以编号和文件名开头 */
+    internal fun attachmentId(json: String, name: String): String? =
+        Regex("\"id\"\\s*:\\s*(\\d+)\\s*,\\s*\"name\"\\s*:\\s*\"${Regex.escape(name)}\"").find(json)?.groupValues?.get(1)
 
     internal fun compare(a: String, b: String): Int {
         val x = a.split('.').map { it.toIntOrNull() ?: 0 }
@@ -168,9 +219,9 @@ object Update {
     const val APK_MIME = "application/vnd.android.package-archive"
 }
 
-/** 只把已下载并校验过的那一个安装包交给系统安装器 */
+/** 只把已下载并校验过的安装包交给系统安装器 */
 class ApkProvider : ContentProvider() {
-    private fun file(uri: Uri): File = Update.ready?.file?.takeIf { it.name == uri.lastPathSegment } ?: throw FileNotFoundException()
+    private fun file(uri: Uri): File = Update.file(uri.lastPathSegment) ?: throw FileNotFoundException()
 
     override fun onCreate() = true
     override fun getType(uri: Uri) = Update.APK_MIME

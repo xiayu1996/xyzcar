@@ -12,16 +12,29 @@ val signingProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// 换包名的版本只给「换包名测试」用：内容相同，只有包名和名称不同。
+// 用法：./gradlew :probe:assembleRelease -Pidentity=cosmos；名单和 Identity.kt 一致，由单元测试核对
+val identities = mapOf(
+    "netease" to ("com.netease.cloudmusic.iot" to "适配检测 A"),
+    "cosmos" to ("app.podcast.cosmos" to "适配检测 B"),
+    "lunacar" to ("com.luna.music.car" to "适配检测 C"),
+    "luna" to ("com.luna.music" to "适配检测 D"),
+)
+val identity = providers.gradleProperty("identity").orNull?.takeIf { it.isNotEmpty() }
+val identityApp = identity?.let { checkNotNull(identities[it]) { "不认识的 identity：$it" } }
+
 android {
     namespace = "com.ryan.xyzcar.probe"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.ryan.xyzcar.probe"
+        applicationId = identityApp?.first ?: "com.ryan.xyzcar.probe"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
+        resValue("string", "app_name", identityApp?.second ?: "XYZCar 适配检测")
+        buildConfigField("String", "IDENTITY", "\"${identity.orEmpty()}\"")
     }
 
     signingConfigs {

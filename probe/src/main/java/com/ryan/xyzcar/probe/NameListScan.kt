@@ -52,11 +52,16 @@ class NameListScan(private val ctx: Context) {
         val listed = pm.getInstalledApplications(0)
         val names = listed.map { it.packageName }.filterTo(linkedSetOf(), ::isByd)
         val fromList = names.size
-        pm.getPackagesForUid(Process.SYSTEM_UID)?.filterTo(names, ::isByd)
+        // 实车（海豹 08，Android 14）这里会抛 SecurityException，v0.1.2 因此整项扫描失败
+        try { pm.getPackagesForUid(Process.SYSTEM_UID)?.filterTo(names, ::isByd) } catch (_: SecurityException) { Probe.report.put("pkgs.uid", "denied", 2) }
         for (i in listOf(Intent(Intent.ACTION_MAIN), Intent("android.media.browse.MediaBrowserService"), Intent(Intent.ACTION_BOOT_COMPLETED), Intent(Intent.ACTION_MEDIA_BUTTON), Intent(BydVoice.REGISTER))) {
-            pm.queryIntentActivities(i, 0).mapTo(names) { it.activityInfo.packageName }
-            pm.queryIntentServices(i, 0).mapTo(names) { it.serviceInfo.packageName }
-            pm.queryBroadcastReceivers(i, 0).mapTo(names) { it.activityInfo.packageName }
+            try {
+                pm.queryIntentActivities(i, 0).mapTo(names) { it.activityInfo.packageName }
+                pm.queryIntentServices(i, 0).mapTo(names) { it.serviceInfo.packageName }
+                pm.queryBroadcastReceivers(i, 0).mapTo(names) { it.activityInfo.packageName }
+            } catch (_: SecurityException) {
+                // 少一种找法，不影响其他的
+            }
         }
         names += GUESS
         val apps = names.filter(::isByd).mapNotNull { try { pm.getApplicationInfo(it, 0) } catch (_: PackageManager.NameNotFoundException) { null } }

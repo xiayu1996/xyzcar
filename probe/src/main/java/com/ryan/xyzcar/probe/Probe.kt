@@ -12,14 +12,23 @@ data class Row(val mark: Mark, val name: String, val value: String)
 data class Outcome(val mark: Mark, val text: String)
 
 enum class HandsOn(val label: String, val key: String) {
-    VOICE("语音点播", "voice"),
+    VOICE("语音控制", "voice"),
+    SEARCH("语音点播", "search"),
     WHEEL("方向盘", "wheel"),
     BAR("地图播放条", "bar"),
     SPLIT("分屏", "split"),
+    RIVAL("对比其他应用", "rival"),
+    IDENTITY("换包名测试", "identity");
+
+    companion object {
+        /** 换包名的版本只是被测对象，不再套一层；没有已知名单的车也不需要换 */
+        fun available(brand: Brand, identity: String): List<HandsOn> =
+            entries.filter { it != IDENTITY || (brand == Brand.BYD && identity.isEmpty()) }
+    }
 }
 
 /** 从系统收到的一次操作；[from] 是发送方包名，[query] 表示只是系统来询问状态 */
-data class Event(val channel: String, val action: String, val from: String? = null, val named: Boolean = false, val query: Boolean = false)
+data class Event(val channel: String, val action: String, val from: String? = null, val named: Boolean = false, val query: Boolean = false, val shape: String? = null)
 
 /** 进程内唯一的检测状态，界面重建后还在 */
 object Probe {
@@ -54,7 +63,7 @@ object Probe {
     fun noted(prefix: String): Boolean = trace?.has(prefix) == true
 
     fun emit(e: Event) {
-        note((if (e.query) "ask" else e.channel) + ":" + e.action + (if (e.named) "(named)" else "") + e.from?.takeIf { e.channel == "media" }?.let { "<$it" }.orEmpty())
+        note((if (e.query) "ask" else e.channel) + ":" + e.action + (e.shape?.let { "[$it]" } ?: if (e.named) "(named)" else "") + e.from?.takeIf { e.channel == "media" }?.let { "<$it" }.orEmpty())
         main.post { listener?.invoke(e) }
     }
 

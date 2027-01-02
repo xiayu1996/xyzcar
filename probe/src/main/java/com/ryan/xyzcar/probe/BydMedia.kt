@@ -6,8 +6,17 @@ import android.media.session.PlaybackState
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.RemoteViews
+import android.widget.TextView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 比亚迪媒体控制器会把「现在是谁在放」推给第三方媒体卡片，这里只听，用来判断系统认不认本工具。
@@ -44,6 +53,42 @@ class BydMedia(private val ctx: Context) {
             data.recycle()
             reply.recycle()
         }
+    }
+
+    /**
+     * 取媒体中心画好的播放卡片，看上面写的是不是本工具的标题：不用开地图也能判断系统认不认。
+     * 不能在主线程调用。只记结论，不记歌名。
+     */
+    fun card(): String {
+        val remote = synchronized(this) { binding?.binder } ?: return "nolink"
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        val views = try {
+            data.writeInterfaceToken("$PKG.sdk.IMediaControllerSdkInterface")
+            if (!remote.transact(GET_CARD, data, reply, 0)) return "unsupported"
+            reply.readException()
+            if (reply.readInt() == 0) return "null"
+            RemoteViews.CREATOR.createFromParcel(reply)
+        } catch (e: Exception) {
+            return AutoCheck.describe(e)
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+        var result = "timeout"
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            result = try { judge(texts(views.apply(ctx, FrameLayout(ctx)))) } catch (e: Exception) { AutoCheck.describe(e) }
+            latch.countDown()
+        }
+        latch.await(3, TimeUnit.SECONDS)
+        return result
+    }
+
+    private fun texts(v: View): List<String> = when (v) {
+        is TextView -> listOf(v.text?.toString().orEmpty())
+        is ViewGroup -> (0 until v.childCount).flatMap { texts(v.getChildAt(it)) }
+        else -> emptyList()
     }
 
     @Synchronized
@@ -98,7 +143,14 @@ class BydMedia(private val ctx: Context) {
         Probe.note(if (mine) "title:self" else "title:other")
     }
 
-    private companion object {
-        const val PKG = "com.byd.mediacontroller"
+    companion object {
+        private const val PKG = "com.byd.mediacontroller"
+        private const val GET_CARD = 12
+
+        internal fun judge(texts: List<String>): String = when {
+            texts.any { ToneService.TITLE in it } -> "self"
+            texts.all { it.isBlank() } -> "blank"
+            else -> "other"
+        }
     }
 }

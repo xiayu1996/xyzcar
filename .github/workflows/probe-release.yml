@@ -62,20 +62,33 @@ jobs:
       - name: Test, lint & build
         run: |
           ./scripts/check-code.sh
-          ./gradlew --no-daemon -PpureUnitTests :probe:testDebugUnitTest :probe:lintDebug :probe:assembleRelease
+          ./gradlew --no-daemon -PpureUnitTests :probe:testDebugUnitTest :probe:lintDebug
+          # 主工具和「换包名测试」用的版本，只有包名和名称不同；名单见 probe/build.gradle.kts
+          mkdir -p built
+          for id in "" netease cosmos lunacar luna; do
+            ./gradlew :probe:assembleRelease -Pidentity="$id"
+            cp probe/build/outputs/apk/release/probe-release.apk "built/xyzcar-probe-${id:+$id-}$VERSION.apk"
+          done
 
       - name: Verify signature and size
         run: |
-          apk=probe/build/outputs/apk/release/probe-release.apk
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$bt/apksigner" verify --print-certs "$apk" | tee /dev/stderr \
-            | grep -qi 4a9cd6451ec8d5bbe217f9bbd70d97c67652010347ac9befa3996a85a957befa \
-            || { echo "::error::unexpected signing certificate"; exit 1; }
-          size=$(stat -c %s "$apk")
-          [ "$size" -le 307200 ] || { echo "::error::APK is $size bytes, limit is 300 KB"; exit 1; }
-          cp "$apk" "xyzcar-probe-$VERSION.apk"
-          sha256sum "xyzcar-probe-$VERSION.apk" > "xyzcar-probe-$VERSION.apk.sha256"
-          rm -rf signing
+          cd built
+          check() {
+            "$bt/apksigner" verify --print-certs "$1" | tee /dev/stderr \
+              | grep -qi 4a9cd6451ec8d5bbe217f9bbd70d97c67652010347ac9befa3996a85a957befa \
+              || { echo "::error::$1 unexpected signing certificate"; exit 1; }
+            "$bt/aapt2" dump packagename "$1" | grep -qx "$2" || { echo "::error::$1 is not $2"; exit 1; }
+            size=$(stat -c %s "$1")
+            [ "$size" -le 307200 ] || { echo "::error::$1 is $size bytes, limit is 300 KB"; exit 1; }
+            sha256sum "$1" > "$1.sha256"
+          }
+          check "xyzcar-probe-$VERSION.apk" com.ryan.xyzcar.probe
+          check "xyzcar-probe-cosmos-$VERSION.apk" app.podcast.cosmos
+          check "xyzcar-probe-netease-$VERSION.apk" com.netease.cloudmusic.iot
+          check "xyzcar-probe-lunacar-$VERSION.apk" com.luna.music.car
+          check "xyzcar-probe-luna-$VERSION.apk" com.luna.music
+          rm -rf ../signing
 
       - name: Publish GitHub pre-release
         env:
@@ -87,7 +100,7 @@ jobs:
             found { print }
           ' probe/CHANGELOG.md | sed -e '/./,$!d' > notes.md
           [ -s notes.md ] || { echo "::error::probe/CHANGELOG.md has no notes for v$VERSION"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" "xyzcar-probe-$VERSION.apk" "xyzcar-probe-$VERSION.apk.sha256" \
+          gh release create "$GITHUB_REF_NAME" built/* \
             --title "适配检测 v$VERSION" --notes-file notes.md --verify-tag --prerelease --latest=false
 
   gitee:

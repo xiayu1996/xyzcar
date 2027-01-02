@@ -28,6 +28,7 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
     fun run(): Boolean {
         Probe.reset()
         report.put("tool", BuildConfig.VERSION_NAME, 0)
+        report.put("id", Identity.self?.key ?: "base", 0)
         val brand = Brand.detect(listOf(Build.BRAND, Build.MANUFACTURER, Build.MODEL, Build.PRODUCT, Build.DEVICE)) { version(it) != null }
         Probe.brand = brand
         val steps = buildList {
@@ -39,7 +40,8 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
                     add(Step("正在检查语音", "voice", 12, "语音登记", ::bydVoice))
                     add(Step("正在连接媒体中心", "mc", 8, "媒体中心", ::bydMedia))
                     add(Step("正在检查分屏", "split", 10, "分屏", ::bydSplit))
-                    add(Step("正在查找系统的音乐名单", "scan", 65, "音乐名单", ::scan))
+                    // 名单和包名无关，主工具查过就够了
+                    if (Identity.self == null) add(Step("正在查找系统的音乐名单", "scan", 65, "音乐名单", ::scan))
                 }
                 Brand.OTHER -> Unit
                 else -> add(Step("正在查找媒体中心", "center", 12, "媒体中心", ::mediaCenter))
@@ -107,6 +109,8 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
             null
         }
         report.put("installer", installer, 3)
+        // 实车正式版读到的是 false，但能不能装还要看系统安装器
+        report.put("caninstall", if (Build.VERSION.SDK_INT >= 26) ctx.packageManager.canRequestPackageInstalls() else true, 2)
         report.put("applist", listPermission(ctx), 1)
         val am = ctx.getSystemService(AudioManager::class.java)
         report.put("audio", "mode:${am.mode},busy:${am.isMusicActive},rate:${am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)},out:" +
@@ -137,7 +141,7 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
     }
 
     private fun apps(): List<Row> {
-        val found = Known.MUSIC.filterKeys { version(it) != null }
+        val found = Known.MUSIC.filterKeys { it != ctx.packageName && version(it) != null }
         report.put("apps", found.values.joinToString(",").ifEmpty { "none" }, 1)
         report.put("xyzcar", version(Known.XYZCAR) ?: "none", 1)
         val handlers = ctx.packageManager.queryIntentActivities(Intent("android.media.action.MEDIA_PLAY_FROM_SEARCH"), 0).map { it.activityInfo.packageName }.distinct() - ctx.packageName

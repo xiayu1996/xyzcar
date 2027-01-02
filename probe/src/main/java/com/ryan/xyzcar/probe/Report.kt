@@ -59,7 +59,7 @@ class Report {
     companion object {
         const val MAX_VALUE = 120
         const val MAX_TRACE = 360
-        const val MAX_PAGES = 3
+        const val MAX_PAGES = 4
         /** 内容变几个字，压缩后的长度可能多几个字符 */
         private const val MARGIN = 12
         /** 模拟拍照实测：101 格、每格 6 像素能稳定还原 */

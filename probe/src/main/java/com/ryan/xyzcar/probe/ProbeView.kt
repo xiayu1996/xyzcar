@@ -145,7 +145,7 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
             }
             col.addView(row, top(px(if (r == 0) 28 else 12)))
         }
-        return ScrollView(context).apply { isFillViewport = true; addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
+        return ScrollView(context).apply { isScrollbarFadingEnabled = false; isFillViewport = true; addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
     }
 
     private fun result(p: Page.Result, w: Int, h: Int): View {
@@ -166,12 +166,14 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
         })
         val twoCols = roomy || (!wide && w >= px(560))
         val lines = (p.rows.size + if (twoCols) 1 else 0) / if (twoCols) 2 else 1
+        val testCols = if (w < px(420)) 1 else if (roomy) 3 else 2
+        val testRows = (p.tests.size + testCols - 1) / testCols
         // 横屏时把行高压到刚好一屏放完，不让下面的测试按钮被切掉
-        val used = pad * 2 + px(if (roomy) 44 else 76) + px(10) + px(12) + px(76) * 2 + px(12)
+        val used = pad * 2 + px(if (roomy) 44 else 76) + px(10) + px(12) + px(76) * testRows + px(12) * (testRows - 1)
         val rowH = if (wide) ((h - used) / lines).coerceIn(px(26), px(if (roomy) 46 else 34)) else px(46)
         left.addView(grid(p.rows.map { fact(it, if (rowH < px(36)) 18 else 20) }, if (twoCols) 2 else 1, rowH, px(28), 0), top(px(10), LayoutParams.MATCH_PARENT))
         if (wide) left.addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
-        left.addView(grid(p.tests.map { (value, a) -> test(value, a, showValue = roomy || w < px(420)) }, if (w < px(420)) 1 else 2, px(76), px(12), px(12)), top(px(12), LayoutParams.MATCH_PARENT))
+        left.addView(grid(p.tests.map { (value, a) -> test(value, a) }, testCols, px(76), px(12), px(12)), top(px(12), LayoutParams.MATCH_PARENT))
 
         if (wide) return LinearLayout(context).apply {
             setPadding(pad, pad, pad, pad)
@@ -180,14 +182,14 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
             addView(code, LinearLayout.LayoutParams(side, LayoutParams.WRAP_CONTENT).apply { leftMargin = gap })
         }.let { row ->
             // 内容比窗口高时可以滚动，不裁掉
-            ScrollView(context).apply { isFillViewport = true; addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
+            ScrollView(context).apply { isScrollbarFadingEnabled = false; isFillViewport = true; addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
         }
         val col = column().apply {
             setPadding(pad, pad, pad, pad)
             addView(code, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             addView(left, top(px(16), LayoutParams.MATCH_PARENT))
         }
-        return ScrollView(context).apply { addView(col) }
+        return ScrollView(context).apply { isScrollbarFadingEnabled = false; addView(col) }
     }
 
     private fun codeCard(report: Report, side: Int): View {
@@ -232,11 +234,13 @@ class ProbeView(context: Context, private val scale: Float) : FrameLayout(contex
         contentDescription = "${r.name}，${r.value}"
     }
 
-    private fun test(o: Outcome?, a: Action, showValue: Boolean): View = LinearLayout(context).apply {
+    private fun test(o: Outcome?, a: Action): View = LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(px(20), 0, px(20), 0)
-        addView(label(a.label, 22, text, bold = true).apply { maxLines = 1 }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        if (showValue) addView(label(o?.text ?: "去测试", 18, sub).apply { maxLines = 1 })
+        addView(column().apply {
+            addView(label(a.label, 22, text, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+            addView(label(o?.text ?: "去测试", 16, sub).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         if (o != null) addView(MarkView(context, o.mark, color(o.mark)), LinearLayout.LayoutParams(px(24), px(24)).apply { leftMargin = px(8) })
         contentDescription = "${a.label}，${o?.text ?: "去测试"}"
         press(this, card, 20, a.run)
