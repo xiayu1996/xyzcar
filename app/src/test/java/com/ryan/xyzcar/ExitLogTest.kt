@@ -36,6 +36,12 @@ class ExitLogTest {
         assertEquals("unknown_99", ExitLog.reasonName(99))
     }
 
+    @Test fun switchingTheCarOffIsNotAbnormal() {
+        val playing = "v0.1.9 up=45m bg player=playing"
+        assertFalse(ExitLog.isAbnormal(10, 125, playing, "[FORCE STOP] stop com.ryan.xyzcar due to quickboot 11"))
+        assertTrue(ExitLog.isAbnormal(10, 125, playing, "[FORCE STOP] stop com.ryan.xyzcar due to from pid 1"))
+    }
+
     @Test fun shownotesFoldOnlyWhenLongOrWithImages() {
         fun preview(html: String) = ShownotesParser.foldPreview(ShownotesParser.parseBlocks(html))
         assertNull(preview("<p>很短的简介</p>"))

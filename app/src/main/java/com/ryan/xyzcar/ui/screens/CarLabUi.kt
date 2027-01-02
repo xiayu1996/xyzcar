@@ -2,6 +2,8 @@ package com.ryan.xyzcar.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -52,6 +54,7 @@ import com.ryan.xyzcar.data.DebugLog
 import com.ryan.xyzcar.data.LanShare
 import com.ryan.xyzcar.data.PublicFiles
 import com.ryan.xyzcar.ui.ErrorMapper
+import com.ryan.xyzcar.ui.components.pressable
 import com.ryan.xyzcar.ui.theme.Dims
 import com.ryan.xyzcar.ui.theme.Xyz
 import kotlinx.coroutines.Dispatchers
@@ -136,57 +139,66 @@ private fun LanShareDialog(s: LanShare.Session, onClose: () -> Unit) {
         delay((s.until - System.currentTimeMillis()).coerceAtLeast(0))
         onClose()
     }
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val x = Xyz
-        val matrix = remember(s) { qrMatrix(s.urls.first(), ErrorCorrectionLevel.M, margin = 2) }
-        val cardShape = RoundedCornerShape(24.dp)
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-            val sideBySide = maxWidth >= 740.dp
-            val qrSize = if (sideBySide) {
-                minOf(320.dp, (maxWidth - 140.dp) * 0.44f, (maxHeight - 80.dp).coerceAtLeast(180.dp))
-            } else {
-                minOf(260.dp, (maxWidth - 72.dp).coerceAtLeast(160.dp), (maxHeight * 0.42f).coerceAtLeast(160.dp))
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) { LanShareCard(s, onClose) }
+}
+
+@Composable
+internal fun LanShareCard(s: LanShare.Session, onClose: () -> Unit) {
+    val x = Xyz
+    var url by remember(s) { mutableStateOf(s.urls.first()) }
+    val matrix = remember(url) { qrMatrix(url, ErrorCorrectionLevel.M, margin = 2) }
+    val cardShape = RoundedCornerShape(24.dp)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+        val sideBySide = maxWidth >= 740.dp
+        val qrSize = if (sideBySide) {
+            minOf(320.dp, (maxWidth - 140.dp) * 0.44f, (maxHeight - 80.dp).coerceAtLeast(180.dp))
+        } else {
+            minOf(260.dp, (maxWidth - 72.dp).coerceAtLeast(160.dp), (maxHeight * 0.42f).coerceAtLeast(160.dp))
+        }
+        val infoCol: @Composable (Modifier) -> Unit = { m ->
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = m) {
+                Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = x.text)
+                Text(if (s.urls.size > 1) "手机连上车机热点或同一 Wi-Fi 后扫码；打不开就点另一个地址再扫。" else "手机连上车机热点或同一 Wi-Fi 后扫码，打开即可保存。", style = MaterialTheme.typography.bodyMedium, color = x.sub)
+                s.urls.forEach { u ->
+                    val color by animateColorAsState(if (u == url) x.accent else x.text, label = "lanUrl")
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = if (s.urls.size > 1) Modifier.fillMaxWidth().heightIn(min = Dims.touch).clip(RoundedCornerShape(12.dp)).pressable { url = u } else Modifier,
+                    ) { Text(u.removePrefix("http://"), style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace), color = color) }
+                }
+                Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = x.sub)
+                com.ryan.xyzcar.ui.components.BigButton("关闭", secondary = true, modifier = Modifier.fillMaxWidth(), onClick = onClose)
             }
-            val infoCol: @Composable (Modifier) -> Unit = { m ->
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = m) {
-                    Text("手机扫码下载报告", style = MaterialTheme.typography.headlineSmall, color = x.text)
-                    Text("手机和车机需在同一局域网或热点下，用手机扫码打开即可保存诊断文件。", style = MaterialTheme.typography.bodyMedium, color = x.sub)
-                    s.urls.forEach { Text(it, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = x.text) }
-                    Text("${LanShare.MINUTES} 分钟后或离开本页自动关闭", style = MaterialTheme.typography.bodySmall, color = x.sub)
-                    com.ryan.xyzcar.ui.components.BigButton("关闭", secondary = true, modifier = Modifier.fillMaxWidth(), onClick = onClose)
-                }
+        }
+        val qrCanvas: @Composable () -> Unit = {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(qrSize)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White)
+                    .padding(10.dp),
+            ) {
+                Crossfade(matrix, label = "lanQr") { QrMatrixCanvas(it, Modifier.size(qrSize - 20.dp)) }
             }
-            val qrCanvas: @Composable () -> Unit = {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(qrSize)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.White)
-                        .padding(10.dp),
-                ) {
-                    QrMatrixCanvas(matrix, Modifier.size(qrSize - 20.dp))
-                }
+        }
+        if (sideBySide) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp),
+                modifier = Modifier.clip(cardShape).background(x.card).border(1.dp, x.border, cardShape).padding(28.dp),
+            ) {
+                infoCol(Modifier.widthIn(min = 260.dp, max = 380.dp).verticalScroll(rememberScrollState()))
+                qrCanvas()
             }
-            if (sideBySide) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp),
-                    modifier = Modifier.clip(cardShape).background(x.card).border(1.dp, x.border, cardShape).padding(28.dp),
-                ) {
-                    infoCol(Modifier.widthIn(min = 260.dp, max = 380.dp))
-                    qrCanvas()
-                }
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(cardShape).background(x.card).border(1.dp, x.border, cardShape)
-                        .verticalScroll(rememberScrollState()).padding(24.dp),
-                ) {
-                    qrCanvas()
-                    infoCol(Modifier.fillMaxWidth())
-                }
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp),
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(cardShape).background(x.card).border(1.dp, x.border, cardShape)
+                    .verticalScroll(rememberScrollState()).padding(24.dp),
+            ) {
+                qrCanvas()
+                infoCol(Modifier.fillMaxWidth())
             }
         }
     }
 }
-

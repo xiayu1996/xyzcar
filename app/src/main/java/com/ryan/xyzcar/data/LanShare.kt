@@ -20,7 +20,8 @@ object LanShare {
     @Synchronized
     fun start(text: String): Session? {
         stop()
-        val ips = lanAddresses()
+        val nets = lanInterfaces()
+        val ips = nets.map { it.second }.distinct()
         if (ips.isEmpty()) return null.also { DebugLog.kv("export", "lan_start", "result" to "no_lan") }
         val token = token()
         val body = text.toByteArray()
@@ -50,7 +51,7 @@ object LanShare {
             DebugLog.kv("export", "lan_stop")
         }
         val urls = ips.map { "http://$it:${ss.localPort}/$token" }
-        DebugLog.kv("export", "lan_start", "port" to ss.localPort, "addresses" to ips.size, "bytes" to body.size)
+        DebugLog.kv("export", "lan_start", "port" to ss.localPort, "addresses" to ips.size, "nets" to nets.joinToString("+") { it.first }, "bytes" to body.size)
         return Session(urls, until)
     }
 
@@ -61,15 +62,23 @@ object LanShare {
     }
 
     /** rmnet / ccmni 是蜂窝网卡，排除运营商地址 */
-    fun lanAddresses(): List<String> = runCatching {
+    private fun lanInterfaces(): List<Pair<String, String>> = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()
             .filter { it.isUp && !it.isLoopback && !it.name.startsWith("rmnet") && !it.name.startsWith("ccmni") }
-            .flatMap { it.inetAddresses.toList() }
-            .filterIsInstance<Inet4Address>()
-            .filter { it.isSiteLocalAddress }
-            .map { it.hostAddress.orEmpty() }
-            .distinct()
+            .flatMap { n -> n.inetAddresses.toList().filterIsInstance<Inet4Address>().filter { it.isSiteLocalAddress }.map { n.name to it.hostAddress.orEmpty() } }
+            .sortedBy { rank(it.first) }
     }.getOrDefault(emptyList())
+
+    /** 二维码默认用第一个地址：车机自己的热点优先，其次是连着的 Wi-Fi；车内部件之间的网卡手机连不到，排最后 */
+    internal fun rank(name: String): Int = when {
+        HOTSPOT.containsMatchIn(name) -> 0
+        name.startsWith("wlan") -> 1
+        TETHER.containsMatchIn(name) -> 2
+        else -> 3
+    }
+
+    private val HOTSPOT = Regex("^(ap|swlan|softap|wlan[1-9])")
+    private val TETHER = Regex("^(p2p|rndis|usb|bt-pan)")
 
     private fun token(): String {
         val chars = "abcdefghjkmnpqrstuvwxyz23456789"

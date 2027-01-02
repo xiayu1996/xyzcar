@@ -22,4 +22,11 @@ class LanShareTest {
             LanShare.stop()
         }
     }
+
+    @Test fun hotspotComesBeforeCarInternalNetworks() {
+        assertEquals(
+            listOf("ap0", "wlan1", "wlan0", "rndis0", "eth0", "vlan3"),
+            listOf("eth0", "wlan0", "ap0", "vlan3", "rndis0", "wlan1").sortedBy { LanShare.rank(it) },
+        )
+    }
 }

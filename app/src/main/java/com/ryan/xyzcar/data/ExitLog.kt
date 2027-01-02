@@ -111,17 +111,18 @@ object ExitLog {
         val files = crashFiles(crashDir(ctx)).map { crashTime(it) to it }
         fun cause(f: File) = StackText.headline(f.readText(), withMessage = false).orEmpty()
         if (Build.VERSION.SDK_INT < 30) return@runCatching files.take(max).map { (t, f) -> Recent(t, reasonLabel(4).orEmpty(), cause(f)) }
-        history(ctx).filter { isAbnormal(it.reason, it.importance, state(it)) }.take(max).map { e ->
+        history(ctx).filter { isAbnormal(it.reason, it.importance, state(it), it.description.orEmpty()) }.take(max).map { e ->
             val crash = if (e.reason == ApplicationExitInfo.REASON_CRASH) files.firstOrNull { abs(it.first - e.timestamp) < 15_000 } else null
             Recent(e.timestamp, reasonLabel(e.reason).orEmpty(), crash?.let { cause(it.second) } ?: stateLabel(state(e)))
         }
     }.getOrDefault(emptyList())
 
     /** 闲置在后台时被回收是系统的正常行为；被强行停止只有正在用的时候才算异常 */
-    internal fun isAbnormal(reason: Int, importance: Int, state: String): Boolean = when (reason) {
+    internal fun isAbnormal(reason: Int, importance: Int, state: String, desc: String = ""): Boolean = when (reason) {
         4, 5, 6, 7, 9 -> true
         2, 3, 13 -> importance < CACHED
-        10 -> "player=playing" in state || " fg " in state
+        // 比亚迪熄火时会停掉所有应用（quickboot），不是异常
+        10 -> "quickboot" !in desc && ("player=playing" in state || " fg " in state)
         else -> false
     }
 
