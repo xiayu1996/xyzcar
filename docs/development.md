@@ -121,6 +121,10 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 
 「换包名测试」用的四个版本和主工具同一份代码、同一个签名，随同一个标签发布，文件名是 `xyzcar-probe-<代号>-<版本>.apk`。正式版不使用这些包名。
 
+「播放条组件」是独立模块 `mapbar/`，包名 `app.podcast.cosmos`，打包时自动放进主工具的 `assets/mapbar.apk`，不单独发布。声音由主工具放，组件只登记播放信息并把操作转回来，两边约定在 `MapBarProtocol.kt`，只认同一签名。改了组件要同时加 `versionCode` 和 `MapBarProtocol.VERSION`。真机检查用 `probe/src/androidTest` 的 `MapBarTest`：先装同签名的组件，再跑测试；云端用 `gcloud firebase test android run --type instrumentation --additional-apks <组件>`。
+
+测过的结果存在本机（`Saved.kt`）。改了某一项的测法、旧结果不能再用时，给 `HandsOn` 里那一项的 `rev` 加一；改了自动检查就给 `CHECK_REV` 加一，不要让用户从头测。二维码里前面带 `~` 的是以前测的。
+
 报告里的过程记录（`v1.play`、`bar`、`wheel` 等）写成 `事件@秒`，用 `|` 分隔。`searchMusic[...]` 里是节目名被放进了哪一栏：`=` 完整，`~` 只有一部分，`?` 是别的文字：
 
 | 事件 | 意思 |
@@ -131,7 +135,7 @@ App 的「检查更新」先读 Gitee 最新发行版，失败再读 GitHub；�
 | `focus:` | 音频焦点；`loss` 表示别的应用开始播放，`short`、`duck` 多半是语音助手或导航在说话 |
 | `src:` / `title:` / `mc:` | 媒体中心认为谁在放 / 是不是本工具的标题 / 播放状态 |
 
-`v1.*.saw` 是用户看到的结果：`ok` 照做了，`other` 别的应用播放了，`refused` 说做不到，`silent` 没有动静。重测时前缀是 `v2.`。`s1.*`、`s2.*` 是点播的几种说法，`dm` 是当时选的默认音乐，`rival.*` 是对比的其他应用，`*.card` 是媒体中心画出的卡片上是谁（`self` 本工具、`other` 别的应用、`blank` 空白），`id` 是当前用的包名，`upd` 是每条更新线路的结果。
+`v1.*.saw` 是用户看到的结果：`ok` 照做了，`other` 别的应用播放了，`refused` 说做不到，`silent` 没有动静。重测时前缀是 `v2.`。`s1.*`、`s2.*` 是点播的几种说法，`*.got` 是收到的指令，点播时是小迪发来的文字，`dm` 是当时选的默认音乐，`comp.*` 是播放条组件（`m0`–`m3` 是四种配合方式下车机认的来源：都开着、组件再放静音、只开组件、只开组件再放静音），`rival.*` 是对比的其他应用，`*.card` 是媒体中心画出的卡片上是谁（`self` 本工具、`other` 别的应用、`blank` 空白），`id` 是当前用的包名，`upd` 是每条更新线路的结果。
 
 ## 提交规范
 
