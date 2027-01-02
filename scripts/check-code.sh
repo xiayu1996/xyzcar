@@ -40,9 +40,11 @@ done
 for setting in 'minSdk = 24' 'enableV1Signing = true' 'enableV2Signing = true'; do
   grep -Eq "^[[:space:]]*${setting// /[[:space:]]*}[[:space:]]*(//.*)?$" probe/build.gradle.kts \
     || err "适配检测兼容配置缺失：$setting"
+  grep -Eq "^[[:space:]]*${setting// /[[:space:]]*}[[:space:]]*(//.*)?$" mapbar/build.gradle.kts \
+    || err "播放条组件兼容配置缺失：$setting"
 done
 # 适配检测对用户承诺只在检查和下载更新时联网，网络代码只能放在 Update.kt
-leaks=$(grep -rlE 'java\.net\.|javax\.net\.|okhttp|android\.webkit|DownloadManager' probe/src/main --include='*.kt' | grep -v '/Update\.kt$' || true)
+leaks=$(grep -rlE 'java\.net\.|javax\.net\.|okhttp|android\.webkit|DownloadManager' probe/src/main mapbar/src --include='*.kt' | grep -v '/Update\.kt$' || true)
 [ -z "$leaks" ] || err "适配检测的网络代码只能放在 Update.kt：$leaks"
 
 # 3. 截图目录与 docs/screenshots/index.html 双向对账

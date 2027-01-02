@@ -31,8 +31,9 @@ android {
         applicationId = identityApp?.first ?: "com.ryan.xyzcar.probe"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resValue("string", "app_name", identityApp?.second ?: "XYZCar 适配检测")
         buildConfigField("String", "IDENTITY", "\"${identity.orEmpty()}\"")
     }
@@ -64,6 +65,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { buildConfig = true }
+    sourceSets["main"].java.srcDir("../mapbar/src/shared/java")
     testOptions { unitTests.isReturnDefaultValues = true }
     packaging { resources.excludes += setOf("META-INF/**", "kotlin/**", "DebugProbesKt.bin") }
     lint {
@@ -71,6 +73,27 @@ android {
         checkReleaseBuilds = false
         error += setOf("NewApi", "InlinedApi")
         disable += setOf("GradleDependency", "OldTargetApi", "SetTextI18n", "HardcodedText", "MonochromeLauncherIcon", "IconLocation")
+    }
+}
+
+abstract class BundleApk : DefaultTask() {
+    @get:InputFile abstract val apk: RegularFileProperty
+    @get:OutputDirectory abstract val out: DirectoryProperty
+
+    @TaskAction fun run() { apk.get().asFile.copyTo(out.file("mapbar.apk").get().asFile, overwrite = true) }
+}
+
+// 主工具自带播放条组件；换包名的版本用不上
+androidComponents {
+    onVariants { v ->
+        if (identity != null) return@onVariants
+        val name = v.name.replaceFirstChar(Char::uppercase)
+        val suffix = if (v.name == "release" && signingProps.isEmpty()) "-unsigned" else ""
+        val task = tasks.register<BundleApk>("bundleMapBar$name") {
+            dependsOn(":mapbar:assemble$name")
+            apk.set(project(":mapbar").layout.buildDirectory.file("outputs/apk/${v.name}/mapbar-${v.name}$suffix.apk"))
+        }
+        v.sources.assets?.addGeneratedSourceDirectory(task, BundleApk::out)
     }
 }
 
@@ -82,6 +105,7 @@ dependencies {
     // 只用其中的二维码编码器，发布包里其余部分会被裁掉
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }
 
 tasks.withType<Test>().configureEach {

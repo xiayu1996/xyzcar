@@ -61,4 +61,11 @@ class UpdateTest {
         assertEquals(h, Update.parseSha("${h.uppercase()}  xyzcar-probe-0.1.1.apk\n"))
         assertNull(Update.parseSha("<html>404</html>"))
     }
+
+    @Test fun componentMatchesItsBuildFile() {
+        val f = listOf("../mapbar/build.gradle.kts", "mapbar/build.gradle.kts").map { java.io.File(it) }.first { it.isFile }.readText()
+        assertEquals(com.ryan.xyzcar.mapbar.MapBarProtocol.VERSION.toString(), Regex("versionCode = (\\d+)").find(f)?.groupValues?.get(1))
+        assertEquals(com.ryan.xyzcar.mapbar.MapBarProtocol.PKG, Regex("applicationId = \"(.+)\"").find(f)?.groupValues?.get(1))
+        assertEquals(Identity.COSMOS.pkg, com.ryan.xyzcar.mapbar.MapBarProtocol.PKG)
+    }
 }

@@ -137,7 +137,7 @@ class BydMedia(private val ctx: Context) {
 
     private var lastTitleMine: Boolean? = null
     private fun onMetadata(b: Bundle) {
-        val mine = b.getString("android.media.metadata.TITLE") == ToneService.TITLE
+        val mine = ToneService.TITLE in b.getString("android.media.metadata.TITLE").orEmpty()
         if (mine == lastTitleMine) return
         lastTitleMine = mine
         Probe.note(if (mine) "title:self" else "title:other")

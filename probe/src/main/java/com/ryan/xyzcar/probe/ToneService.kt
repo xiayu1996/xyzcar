@@ -70,7 +70,11 @@ class ToneService : MediaBrowserService() {
             false
         }
         session.setPlaybackState(state(playing))
+        onState?.invoke()
     }
+
+    /** 播放条组件代为登记时，试试本工具自己的会话关掉会不会更好 */
+    fun exposed(on: Boolean) { session.isActive = on }
 
     val playing: Boolean get() = tone != null
 
@@ -143,6 +147,8 @@ class ToneService : MediaBrowserService() {
         private const val EXTRA_SELF = "self"
         @Volatile var current: ToneService? = null
             private set
+        /** 播放状态变化时通知播放条组件 */
+        @Volatile var onState: (() -> Unit)? = null
 
         /** 界面在前台时直接启动；不用 startForegroundService，否则刚启动就停止会被系统判为崩溃 */
         fun start(ctx: Context, play: Boolean) {
@@ -166,7 +172,7 @@ class ToneService : MediaBrowserService() {
         }
 
         /** 有的播放条没有封面就不显示 */
-        private fun cover(): Bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF17719F.toInt()) }
+        internal fun cover(): Bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF17719F.toInt()) }
 
         private fun state(playing: Boolean): PlaybackState = PlaybackState.Builder()
             .setActions(

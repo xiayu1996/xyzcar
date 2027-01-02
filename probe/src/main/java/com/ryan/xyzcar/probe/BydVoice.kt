@@ -111,13 +111,16 @@ class BydVoice(private val ctx: Context) {
 
     private fun onCommand(code: Int, method: String, arg: String) {
         val query = method.startsWith("get")
-        // 只记参数名，不记说了什么
+        // 这里只记参数名；文字只交给正在进行的点播测试，平时收到的不留
         val json = try { JSONObject(arg) } catch (_: JSONException) { null }
         val keys = json?.keys()?.asSequence()?.joinToString("+") ?: if (arg.isEmpty()) "-" else "text"
         val shape = json?.takeIf { code == 3 || method == "searchMusic" }?.let { j -> shape(j.keys().asSequence().toList()) { k -> j.opt(k)?.toString().orEmpty() } }
         Probe.report.put((if (query) "voice.ask." else "voice.cmd.") + method.take(40), "code$code:$keys", if (query) 2 else 0)
         if (!query) act(method)
-        Probe.emit(Event("voice", method, pkg, named(arg), query, shape))
+        val text = json?.takeIf { shape != null }?.let { j ->
+            listOf("artist", "song", "album", "source").mapNotNull { k -> j.optString(k).takeIf { it.isNotEmpty() && it != "null" }?.let { "$k:$it" } }.joinToString(",")
+        }
+        Probe.emit(Event("voice", method, pkg, named(arg), query, shape, text))
         val cb = callback ?: return
         Thread {
             val r = call(cb, 1, CALLBACK) { it.writeString(ctx.packageName); it.writeString(answer(method)) }

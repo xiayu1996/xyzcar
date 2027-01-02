@@ -84,7 +84,9 @@ fi
 
 # 5. 全量纯单测 + Android Lint（NewApi=error）+ Release Kotlin 编译
 info "运行全量纯单元测试 + Android Lint + Release 编译..."
-./gradlew --no-daemon ":$mod:testDebugUnitTest" -PpureUnitTests ":$mod:lintDebug" ":$mod:compileReleaseKotlin"
+extra=()
+[ "$mod" = app ] || extra=(:mapbar:lintDebug)
+./gradlew --no-daemon ":$mod:testDebugUnitTest" -PpureUnitTests ":$mod:lintDebug" ":$mod:compileReleaseKotlin" ${extra[@]+"${extra[@]}"}
 
 # 6. 本地具备快照数据时，校验截图未过期（含最新版本号）
 if [ "$mod" = app ] && [ "${RELEASE_SKIP_PAPARAZZI:-0}" != "1" ] && [ -f app/src/debug/assets/demo_snapshot.json ]; then

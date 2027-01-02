@@ -27,8 +27,10 @@ class MainActivity : Activity() {
         // 检测和拍照期间不要熄屏
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         attach()
+        if (!loaded) { loaded = true; Saved.load(applicationContext) }
+        Probe.report.put("tool", BuildConfig.VERSION_NAME, 0)
         if (savedInstanceState == null) noteOpen(intent)
-        if (Probe.rows.isEmpty()) home() else result()
+        if (savedInstanceState == null || Probe.rows.isEmpty()) home() else result()
         // 只在首页提示，不打断检测和拍照
         Update.start(applicationContext) { if (atHome && !isDestroyed) home() }
     }
@@ -42,10 +44,25 @@ class MainActivity : Activity() {
     private var atHome = false
     private val appName by lazy { getString(R.string.app_name) }
 
-    private fun home(status: String = if (Identity.self == null) HOME else "这是换了包名的测试版，用来对比播放条和语音。测完可以卸载。") {
+    private fun home(status: String = intro()) {
         atHome = true
         val update = Update.ready?.let { r -> Action("更新到 ${r.version}") { Update.install(this, r)?.let(::home) } }
-        view.show(Page.Center(appName, status = status, actions = listOfNotNull(Action("开始检测", primary = true, run = ::ask), update)))
+        val next = pending.firstOrNull()
+        val actions = if (Probe.rows.isEmpty()) listOf(Action("开始检测", primary = true, run = ::ask)) else listOfNotNull(
+            next?.let { t -> Action("继续测${t.label}", primary = true) { atHome = false; begin(t) } },
+            Action("看结果", primary = next == null) { atHome = false; result() },
+            Action("重新自动检查", run = ::ask),
+        )
+        view.show(Page.Center(appName, status = status, actions = actions + listOfNotNull(update)))
+    }
+
+    /** 播放条组件决定正式版怎么做，先测 */
+    private val pending get() = tests.filter { it !in Probe.outcomes.keys }.sortedBy { it != HandsOn.COMPONENT }
+
+    private fun intro(): String = when {
+        Probe.rows.isEmpty() -> if (Identity.self == null) HOME else "这是换了包名的测试版，用来对比播放条和语音。测完可以卸载。"
+        pending.isEmpty() -> "都测过了，结果还在。"
+        else -> "测过的结果还在，只剩：" + pending.joinToString("、") { it.label }
     }
 
     private var asking = false
@@ -108,7 +125,7 @@ class MainActivity : Activity() {
         view.show(page("正在查看系统", 0f))
         Thread {
             val done = c.run()
-            main.post { if (done && check === c) { check = null; result() } }
+            main.post { if (done && check === c) { check = null; Saved.store(applicationContext); result() } }
         }.start()
     }
 
@@ -168,6 +185,7 @@ class MainActivity : Activity() {
             HandsOn.SEARCH -> searchTest()
             HandsOn.WHEEL -> wheelTest()
             HandsOn.BAR -> barTest()
+            HandsOn.COMPONENT -> componentTest()
             HandsOn.SPLIT -> splitTest()
             HandsOn.RIVAL -> rivalTest()
             HandsOn.IDENTITY -> identityTest()
@@ -182,12 +200,14 @@ class MainActivity : Activity() {
         Probe.listener = null
         Probe.scene(null)
         media?.let { m -> media = null; Thread { m.close() }.start() }
+        closeMapBar()
         ToneService.stop(this)
         if (outcome == null) { result(); return }
         Probe.outcomes[t] = outcome
         Probe.report.put("t.${t.key}", detail ?: outcome.text, 0)
+        Saved.store(applicationContext)
         // 停一次车尽量多测几项，做完直接接下一项
-        val next = tests.firstOrNull { it !in Probe.outcomes.keys }
+        val next = pending.firstOrNull()
         if (next == null) result()
         else view.show(
             Page.Center(
@@ -217,7 +237,7 @@ class MainActivity : Activity() {
     private fun voiceTest() {
         val again = Probe.outcomes[HandsOn.VOICE]?.mark == Mark.NO
         keepVoice(oldWay = again)
-        say(Say.entries.filter { it.control }, 0, if (again) "v2." else "v1.", mutableSetOf())
+        sayRest(Say.entries.filter { it.control }, if (again) "v2." else "v1.")
     }
 
     /** 实车：只有被选成默认音乐，「播放某某」才会发过来，所以先请用户选好 */
@@ -225,7 +245,7 @@ class MainActivity : Activity() {
         val again = Probe.outcomes[HandsOn.SEARCH]?.mark == Mark.NO
         keepVoice(oldWay = again)
         val words = Say.entries.filter { !it.control }
-        fun go() = say(words, 0, if (again) "s2." else "s1.", mutableSetOf())
+        fun go() = sayRest(words, if (again) "s2." else "s1.")
         if (Probe.brand != Brand.BYD) { go(); return }
         ToneService.start(this, play = false)
         var now: String? = null
@@ -269,11 +289,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun say(words: List<Say>, i: Int, prefix: String, heard: MutableSet<Say>) {
+    /** 只问还没有答案的句子；都问过了，说明用户想重测，就从头来 */
+    private fun sayRest(all: List<Say>, prefix: String) {
+        val rest = all.filter { Probe.report[prefix + it.key + ".saw"] == null }
+        if (rest.isEmpty()) Probe.report.remove { k -> all.any { k == prefix + it.key || k.startsWith(prefix + it.key + ".") } }
+        say(all, rest.ifEmpty { all }, 0, prefix)
+    }
+
+    private fun say(all: List<Say>, words: List<Say>, i: Int, prefix: String) {
         val s = words.getOrNull(i)
         if (s == null) {
+            val heard = all.filter { Probe.report[prefix + it.key + ".got"] != null }
             val any = heard.isNotEmpty()
-            finish(Outcome(if (any) Mark.OK else Mark.NO, if (any) "收到 ${heard.size}/$i 句" else "没收到"), heard.joinToString("+") { it.key }.ifEmpty { "none" })
+            finish(Outcome(if (any) Mark.OK else Mark.NO, if (any) "收到 ${heard.size}/${all.size} 句" else "没收到"), heard.joinToString("+") { it.key }.ifEmpty { "none" })
             return
         }
         // 每一句都从「正在播放」开始，结果才能互相比较
@@ -285,13 +313,22 @@ class MainActivity : Activity() {
                 "“${s.words}”", lead = "第 ${i + 1} 句，共 ${words.size} 句。唤醒语音助手后说",
                 status = got?.let { "已收到：$it" } ?: "说完等几秒，再选发生了什么", waiting = true,
                 actions = listOf("照做了" to "ok", "别的应用播放了" to "other", "说做不到" to "refused", "没有动静" to "silent")
-                    .map { (label, key) -> Action(label) { Probe.report.put(prefix + s.key + ".saw", key, 0); say(words, i + 1, prefix, heard) } } + skip,
+                    .map { (label, key) ->
+                        Action(label) {
+                            Probe.report.put(prefix + s.key + ".saw", key, 0)
+                            // 中途退出也不用重说已经说过的
+                            Saved.store(applicationContext)
+                            say(all, words, i + 1, prefix)
+                        }
+                    } + skip,
             ),
         )
         Probe.listener = { e ->
             if (!e.query && e.channel != "wake") {
-                heard += s
-                got = NAMES[e.action] ?: e.action
+                // 点播要知道小迪到底发来什么文字，正式版才能照着找节目
+                val text = e.text?.takeIf { !s.control && it.isNotEmpty() }
+                Probe.report.put(prefix + s.key + ".got", text ?: e.action, 0)
+                got = (NAMES[e.action] ?: e.action) + text?.let { "（$it）" }.orEmpty()
                 show()
             }
         }
@@ -361,6 +398,110 @@ class MainActivity : Activity() {
         use()
     }
 
+    // ---------- 播放条组件 ----------
+
+    private var mapBar: MapBar? = null
+
+    private fun closeMapBar() { mapBar?.let { m -> mapBar = null; Thread { m.close() }.start() } }
+
+    /** 正式版不换包名、只带一个小组件，播放条能不能用 */
+    private fun componentTest(said: String? = null) {
+        val state = Identity.COSMOS.state(this)
+        val old = state == Identity.State.COMPONENT && MapBar.outdated(this)
+        Probe.report.put("comp", state.name.lowercase() + if (old) ",old" else "", 0)
+        val (status, actions) = when {
+            state == Identity.State.OFFICIAL -> "组件和官方小宇宙包名相同。先卸载官方小宇宙，再来测。" to emptyList()
+            state == Identity.State.COMPONENT && !old -> "组件已装好。测试时会放测试声音。" to listOf(
+                Action("开始", primary = true) { tryComponent() },
+                Action("卸载组件") { try { startActivity(Identity.COSMOS.removeIntent()) } catch (_: RuntimeException) { componentTest("请到系统的应用管理里卸载“小宇宙播放条”。") } },
+            )
+            else -> "组件没有界面，也不会出现在桌面。装好后回到这里。" to listOf(Action("安装组件", primary = true) {
+                Thread {
+                    val r = Update.component(applicationContext)
+                    main.post { if (!isDestroyed && running == HandsOn.COMPONENT) (if (r == null) "取不出组件，请重装本工具。" else Update.install(this, r))?.let { componentTest(it) } }
+                }.start()
+            })
+        }
+        view.show(Page.Center("播放条组件", lead = "看播放条能不能通过一个小组件显示本工具", status = said ?: status, actions = actions + skip))
+    }
+
+    private fun tryComponent() {
+        val m = MapBar(applicationContext)
+        mapBar = m
+        ToneService.start(this, play = true)
+        Probe.scene("comp.bar")
+        fun live() = mapBar === m && running == HandsOn.COMPONENT
+        fun page(s: String) = view.show(Page.Center("正在连接车机", status = s, waiting = true, actions = listOf(skip)))
+        page("大约 20 秒")
+        Thread {
+            val r = m.open(waitMs = 6000)
+            Probe.report.put("comp.bind", r, 0)
+            if (r != "ok") { main.post { if (live()) finish(Outcome(Mark.NO, "连不上组件"), "bind:$r") }; return@Thread }
+            waitFor(3000) { ToneService.current?.playing == true }
+            // 车机的媒体中心认了哪种方式，就用哪种去看播放条；都不认也照样看一眼
+            var hit: MapBar.Mode? = null
+            for (mode in MapBar.Mode.entries) {
+                if (!live()) return@Thread
+                m.use(mode)
+                val ok = waitFor(4000) { media?.source?.startsWith(Identity.COSMOS.pkg) == true }
+                Probe.report.put("comp.m${mode.ordinal}", media?.source ?: "none", 0)
+                if (ok) { hit = mode; break }
+            }
+            val used = hit?.ordinal?.toString() ?: "none"
+            if (hit == null) m.use(MapBar.Mode.BOTH)
+            main.post { if (live()) { readCard("comp.card"); componentBar(used) } }
+        }.start()
+    }
+
+    /** 不能在主线程调用 */
+    private fun waitFor(ms: Long, ok: () -> Boolean): Boolean {
+        repeat((ms / 100).toInt()) { if (ok()) return true; Thread.sleep(100) }
+        return ok()
+    }
+
+    private fun componentBar(mode: String) {
+        val bar = linkedSetOf<String>()
+        fun wheel(shown: String) {
+            val keys = linkedSetOf<String>()
+            fun done() {
+                val o = when {
+                    shown == "self" && bar.isNotEmpty() -> Outcome(Mark.OK, "可以用")
+                    shown == "self" -> Outcome(Mark.UNKNOWN, "只能显示")
+                    else -> Outcome(Mark.NO, "不能用")
+                }
+                finish(o, "mode:$mode,shown:$shown,bar:${bar.joinToString("+").ifEmpty { "none" }},wheel:${keys.joinToString("+").ifEmpty { "none" }}")
+            }
+            fun show() = view.show(
+                Page.Center(
+                    "按方向盘的“下一首”和“暂停”", lead = "看按键还能不能控制", waiting = true,
+                    status = if (keys.isEmpty()) "测试声音播放中" else "已收到：" + names(keys),
+                    actions = listOf(Action("完成", primary = true) { done() }),
+                ),
+            )
+            ToneService.current?.setPlaying(true)
+            Probe.scene("comp.wheel")
+            Probe.listener = { e -> if (e.channel == "media" || e.channel == MapBar.CHANNEL) { keys += e.channel + "." + e.action; show() } }
+            show()
+        }
+        fun look() = view.show(
+            Page.Center(
+                "播放条上显示的是什么？", status = "看歌名那一行。",
+                actions = listOf(MapBar.TITLE to "self", ToneService.TITLE to "host", "其他应用" to "other", "空白或没有播放条" to "blank").map { (label, shown) -> Action(label) { wheel(shown) } },
+            ),
+        )
+        fun use() = view.show(
+            Page.Center(
+                "打开地图三分屏，点播放条的“暂停”和“下一首”", lead = "只点屏幕，不要按方向盘", waiting = true,
+                status = if (bar.isEmpty()) "显示“${MapBar.TITLE}”就是成功，试完回到这里" else "已收到：" + names(bar),
+                actions = listOf(Action("试完了", primary = true) { Probe.listener = null; readCard("comp.card2"); look() }, skip),
+            ),
+        )
+        Probe.listener = { e -> if (e.channel == "media" || e.channel == MapBar.CHANNEL) { bar += e.channel + "." + e.action; use() } }
+        use()
+    }
+
+    private fun names(keys: Set<String>) = keys.map { it.substringAfter('.') }.distinct().joinToString("、") { NAMES[it] ?: it }
+
     // ---------- 对比其他应用 ----------
 
     /** 本工具显示不出来时，看别的应用能不能显示：能，就说明系统是挑应用的 */
@@ -426,6 +567,7 @@ class MainActivity : Activity() {
                     },
                     Action("卸载${id.official}包名版") { try { startActivity(id.removeIntent()) } catch (_: RuntimeException) { identityTest("请到系统的应用管理里卸载。") } },
                 )
+                Identity.State.COMPONENT -> listOf(Action("已装播放条组件") { identityTest("播放条组件用了同一个包名。要测这一项，先到“播放条组件”里卸载它。") })
                 Identity.State.OFFICIAL -> listOf(Action("已装官方${id.official}") { identityTest("包名相同，不能同时装。已装官方${id.official}时，用“对比其他应用”就能测。") })
             }
         }
@@ -453,6 +595,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        // 还没检查过就没有可存的
+        if (Probe.rows.isNotEmpty()) Saved.store(applicationContext)
         leftAt = ToneService.current?.progress ?: 0
         leftPlaying = ToneService.current?.playing == true
     }
@@ -463,6 +607,7 @@ class MainActivity : Activity() {
         rivalKey?.let { if (running == HandsOn.RIVAL) readCard("rival.$it.card") }
         // 从安装或卸载界面回来，刷新按钮
         if (running == HandsOn.IDENTITY) identityTest()
+        if (running == HandsOn.COMPONENT && mapBar == null) componentTest()
         if (running == HandsOn.BAR && leftPlaying) away = (ToneService.current?.progress ?: 0) > leftAt
     }
 
@@ -525,6 +670,7 @@ class MainActivity : Activity() {
         Probe.listener = null
         voice?.let { v -> Thread { v.unregister() }.start() }
         media?.let { m -> Thread { m.close() }.start() }
+        closeMapBar()
         ToneService.stop(this)
         super.onDestroy()
     }
@@ -533,6 +679,7 @@ class MainActivity : Activity() {
         const val HOME = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。"
         /** 每次打开只问一次权限 */
         var asked = false
+        var loaded = false
         val NAMES = mapOf("play" to "播放", "pause" to "暂停", "next" to "下一首", "prev" to "上一首", "stop" to "停止", "forward" to "快进", "rewind" to "快退", "seek" to "拖动进度", "previous" to "上一首", "searchMusic" to "点播")
     }
 }

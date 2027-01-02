@@ -26,7 +26,8 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
 
     /** 阻塞执行，返回 false 表示中途停止 */
     fun run(): Boolean {
-        Probe.reset()
+        val known = Probe.rows
+        Probe.recheck()
         report.put("tool", BuildConfig.VERSION_NAME, 0)
         report.put("id", Identity.self?.key ?: "base", 0)
         val brand = Brand.detect(listOf(Build.BRAND, Build.MANUFACTURER, Build.MODEL, Build.PRODUCT, Build.DEVICE)) { version(it) != null }
@@ -41,7 +42,10 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
                     add(Step("正在连接媒体中心", "mc", 8, "媒体中心", ::bydMedia))
                     add(Step("正在检查分屏", "split", 10, "分屏", ::bydSplit))
                     // 名单和包名无关，主工具查过就够了
-                    if (Identity.self == null) add(Step("正在查找系统的音乐名单", "scan", 65, "音乐名单", ::scan))
+                    // 名单写在系统应用里，系统没变就不用再花一分钟查
+                    val scanned = known.filter { it.name == LIST || it.name == COSMOS }
+                    if (scanned.any { it.name == COSMOS && it.mark != Mark.UNKNOWN }) add(Step("正在查找系统的音乐名单", "scan", 5, null) { scanned })
+                    else if (Identity.self == null) add(Step("正在查找系统的音乐名单", "scan", 65, LIST, ::scan))
                 }
                 Brand.OTHER -> Unit
                 else -> add(Step("正在查找媒体中心", "center", 12, "媒体中心", ::mediaCenter))
@@ -211,11 +215,11 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
         // 一个系统应用都没找到时等于没查，不能说「没有」
         val complete = r.total > 0 && missed == 0
         return listOf(
-            Row(Mark.UNKNOWN, "音乐名单", if (r.total == 0) "读不到" else "${r.hits.size} 处" + if (missed > 0) "，$missed 个读不到" else ""),
+            Row(Mark.UNKNOWN, LIST, if (r.total == 0) "读不到" else "${r.hits.size} 处" + if (missed > 0) "，$missed 个没查完" else ""),
             when {
-                cosmos -> Row(Mark.OK, "名单含小宇宙", "有")
-                complete -> Row(Mark.NO, "名单含小宇宙", "没有")
-                else -> Row(Mark.UNKNOWN, "名单含小宇宙", "未知")
+                cosmos -> Row(Mark.OK, COSMOS, "有")
+                complete -> Row(Mark.NO, COSMOS, "没有")
+                else -> Row(Mark.UNKNOWN, COSMOS, "未知")
             },
         )
     }
@@ -235,6 +239,8 @@ class AutoCheck(private val ctx: Context, private val onProgress: (String, Float
     }
 
     companion object {
+        private const val LIST = "音乐名单"
+        private const val COSMOS = "名单含小宇宙"
         const val LIST_PERMISSION = "com.android.permission.GET_INSTALLED_APPS"
 
         /** 国内系统另设的「读取应用列表」权限；没有这个权限的系统返回 none */

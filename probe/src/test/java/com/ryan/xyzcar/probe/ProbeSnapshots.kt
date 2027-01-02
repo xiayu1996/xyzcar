@@ -42,6 +42,12 @@ class ProbeSnapshots {
 
     @Test fun home() = shot("home", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true))))
     @Test fun homeUpdate() = shot("homeUpdate", Page.Center("XYZCar 适配检测", status = "检查这台车机能不能用语音、方向盘、分屏和播放条控制播放。", actions = listOf(act("开始检测", true), act("更新到 0.1.2"))))
+    @Test fun homeAgain() = shot("homeAgain", again())
+    @Test fun homeAgainSplit3() = shot("homeAgainSplit3", again(), w = 576)
+    @Test fun component() = shot("component", comp())
+    @Test fun componentSplit3() = shot("componentSplit3", comp(), w = 576)
+    @Test fun componentLook() = shot("componentLook", Page.Center("播放条上显示的是什么？", status = "看歌名那一行。", actions = listOf(act(MapBar.TITLE), act(ToneService.TITLE), act("其他应用"), act("空白或没有播放条"))))
+    @Test fun heard() = shot("heard", Page.Center("“我想听${BydVoice.SAMPLE}”", "第 1 句，共 2 句。唤醒语音助手后说", "已收到：点播（artist:示例,song:示例节目,source:我想听示例节目）", waiting = true, actions = listOf(act("照做了"), act("别的应用播放了"), act("说做不到"), act("没有动静"), act("跳过", quiet = true))))
     @Test fun checking() = shot("checking", Page.Center("正在检测", status = "正在查找系统的音乐名单", progress = 0.62f, actions = listOf(act("停止", quiet = true))))
     @Test fun result() = shot("result", sample(Outcome(Mark.OK, "收到 3/5 句"), Outcome(Mark.OK, "收到 2/6 句"), Outcome(Mark.OK, "收到 3 种"), Outcome(Mark.UNKNOWN, "只能控制"), Outcome(Mark.NO, "声音中断"), lines = 120))
     @Test fun resultDark() = shot("resultDark", sample(), night = true)
@@ -62,6 +68,8 @@ class ProbeSnapshots {
     @Test fun identitySplit3() = shot("identitySplit3", names(), w = 576)
     @Test fun barFull() = shot("bar", bar())
 
+    private fun comp(): Page = Page.Center("播放条组件", "看播放条能不能通过一个小组件显示本工具", "组件没有界面，也不会出现在桌面。装好后回到这里。", actions = listOf(act("安装组件", true), act("跳过", quiet = true)))
+    private fun again(): Page = Page.Center("XYZCar 适配检测", status = "测过的结果还在，只剩：播放条组件、语音点播", actions = listOf(act("继续测播放条组件", true), act("看结果"), act("重新自动检查"), act("更新到 0.1.5")))
     private fun say(): Page = Page.Center("“用适配检测播放${BydVoice.SAMPLE}”", "第 4 句，共 5 句。唤醒语音助手后说", "说完等几秒，再选发生了什么", waiting = true, actions = listOf(act("照做了"), act("别的应用播放了"), act("说做不到"), act("没有动静"), act("跳过", quiet = true)))
     private fun bar(): Page = Page.Center("打开地图三分屏，点播放条的“暂停”和“下一首”", "只点屏幕，不要按方向盘", "已收到：暂停、下一首", waiting = true, actions = listOf(act("试完了", true), act("没有播放条"), act("跳过", quiet = true)))
     private fun choose(): Page = Page.Center("把默认音乐选成“XYZCar 适配检测”", "设置 → 语音 → 个性化 → 默认音乐。选好后回到这里", "现在选的是：音乐", waiting = true, actions = listOf(act("选不了，直接测"), act("跳过", quiet = true)))

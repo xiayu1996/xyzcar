@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 没有界面，不联网，不申请任何权限 -->
+    <application
+        android:allowBackup="false"
+        android:label="小宇宙播放条"
+        android:supportsRtl="false">
+
+        <!-- 系统要能找到它才会当成播放器；只接受同一签名的应用发来的播放信息 -->
+        <service
+            android:name=".MapBarService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

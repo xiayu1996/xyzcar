@@ -22,7 +22,7 @@ version_of() { sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p'; }
 ready=()
 blocked=0
 for p in "${products[@]}"; do
-  if [ "$p" = app ]; then prefix=v; name="正式版"; else prefix=probe-v; name="适配检测"; fi
+  if [ "$p" = app ]; then prefix=v; name="正式版"; extra=""; else prefix=probe-v; name="适配检测"; extra="mapbar/src mapbar/build.gradle.kts"; fi
   ver=$(git show "HEAD:$p/build.gradle.kts" | version_of)
   tag="$prefix$ver"
   prev=$(git tag --list "${prefix}[0-9]*" --sort=-v:refname | head -1)
@@ -30,7 +30,7 @@ for p in "${products[@]}"; do
     n=1
   else
     # 只看会进安装包的文件，测试和文档不算
-    n=$(git diff --name-only "$prev" HEAD -- "$p/src/main" "$p/build.gradle.kts" "$p/proguard-rules.pro" | wc -l | tr -d ' ')
+    n=$(git diff --name-only "$prev" HEAD -- "$p/src/main" "$p/build.gradle.kts" "$p/proguard-rules.pro" $extra | wc -l | tr -d ' ')
   fi
   if [ "$n" -eq 0 ]; then
     echo "${name}：没有更新，最新是 $prev"
@@ -43,7 +43,7 @@ for p in "${products[@]}"; do
   fi
 done
 
-if [ -n "$(git status --porcelain -- app/src/main app/build.gradle.kts probe/src/main probe/build.gradle.kts)" ]; then
+if [ -n "$(git status --porcelain -- app/src/main app/build.gradle.kts probe/src/main probe/build.gradle.kts mapbar)" ]; then
   echo "注意：还有没提交的改动，上面没有算进去"
 fi
 

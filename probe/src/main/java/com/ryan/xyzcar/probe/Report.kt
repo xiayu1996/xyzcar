@@ -4,7 +4,10 @@ import com.google.zxing.common.BitMatrix
 
 /** 一行一项的 key=value 报告，写入时统一打码。一张二维码放不下就分页，重要的（[Entry.priority] 小）排在前面 */
 class Report {
-    private class Entry(val value: String, val priority: Int)
+    /** [fresh] 表示这次打开后才测的；以前存下来的排在后面 */
+    private class Entry(val value: String, val priority: Int, val fresh: Boolean = true)
+
+    data class Saved(val key: String, val value: String, val priority: Int)
 
     private val entries = LinkedHashMap<String, Entry>()
 
@@ -21,19 +24,40 @@ class Report {
     operator fun get(key: String): String? = entries[key]?.value
 
     @Synchronized
-    fun clear() {
-        entries.clear()
-        run = newRun()
+    fun remove(match: (String) -> Boolean) {
+        entries.keys.removeAll(match)
     }
 
     @Synchronized
-    private fun snapshot(): List<String> = entries.entries.sortedBy { it.value.priority }.map { "${it.key}=${it.value.value}\n" }
+    fun saved(): List<Saved> = entries.map { Saved(it.key, it.value.value, it.value.priority) }
+
+    /** 放回以前存的结果，不覆盖这次已经写入的 */
+    @Synchronized
+    fun restore(old: List<Saved>) {
+        for (s in old) if (s.key !in entries) entries[s.key] = Entry(Redact.clean(s.value), s.priority, fresh = false)
+    }
+
+    /** 这次测的在前，以前的键名前面加 `~` 排在后面 */
+    @Synchronized
+    private fun snapshot(fresh: Boolean): List<String> =
+        entries.entries.filter { (it.value.fresh || it.key in ALWAYS) == fresh }.sortedBy { it.value.priority }
+            .map { "${if (fresh) "" else "~"}${it.key}=${it.value.value}\n" }
+
+    @Synchronized
+    private fun measured() = entries.any { it.value.fresh && it.key !in ALWAYS && it.key !in NOISE }
 
     class Code(val text: String, val payload: String, val matrix: BitMatrix)
 
     /** 分成最多 [maxPages] 张，每张边长不超过 [maxModules] 格；还放不下就从最不重要的丢起，并写明丢了几项 */
     fun pages(maxModules: Int = MAX_MODULES, maxPages: Int = MAX_PAGES): List<Code> {
-        val lines = snapshot()
+        val new = snapshot(true)
+        val old = snapshot(false)
+        // 以前的结果多半已经拍过，只用来填满这次的最后一张，不为它多拍；这次什么都没测时才全部列出
+        if (old.isEmpty() || !measured()) return split(new + old, maxModules, maxPages)
+        return split(new + old, maxModules, split(new, maxModules, maxPages).size)
+    }
+
+    private fun split(lines: List<String>, maxModules: Int, maxPages: Int): List<Code> {
         val capacity = Codec.capacity(maxModules)
         val whole = lines.joinToString("")
         if (Codec.pack(whole).length <= capacity) return listOf(code(whole))
@@ -58,6 +82,10 @@ class Report {
 
     companion object {
         const val MAX_VALUE = 120
+        /** 认出是哪台车、哪一版工具要靠这几项，每次都带上 */
+        private val ALWAYS = setOf("tool", "id", "model", "fw")
+        /** 每次打开都会写，不算测了东西 */
+        private val NOISE = setOf("open", "upd", "voice.unreg")
         const val MAX_TRACE = 360
         const val MAX_PAGES = 4
         /** 内容变几个字，压缩后的长度可能多几个字符 */

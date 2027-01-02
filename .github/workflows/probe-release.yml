@@ -62,7 +62,7 @@ jobs:
       - name: Test, lint & build
         run: |
           ./scripts/check-code.sh
-          ./gradlew --no-daemon -PpureUnitTests :probe:testDebugUnitTest :probe:lintDebug
+          ./gradlew --no-daemon -PpureUnitTests :probe:testDebugUnitTest :probe:lintDebug :mapbar:lintDebug
           # 主工具和「换包名测试」用的版本，只有包名和名称不同；名单见 probe/build.gradle.kts
           mkdir -p built
           for id in "" netease cosmos lunacar luna; do
@@ -84,6 +84,9 @@ jobs:
             sha256sum "$1" > "$1.sha256"
           }
           check "xyzcar-probe-$VERSION.apk" com.ryan.xyzcar.probe
+          # 自带的播放条组件要和主工具同一签名，否则互相不认
+          unzip -p "xyzcar-probe-$VERSION.apk" assets/mapbar.apk > ../mapbar.apk
+          check ../mapbar.apk app.podcast.cosmos
           check "xyzcar-probe-cosmos-$VERSION.apk" app.podcast.cosmos
           check "xyzcar-probe-netease-$VERSION.apk" com.netease.cloudmusic.iot
           check "xyzcar-probe-lunacar-$VERSION.apk" com.luna.music.car

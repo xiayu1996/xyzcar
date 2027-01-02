@@ -18,14 +18,16 @@ enum class Identity(val key: String, val pkg: String, val official: String) {
     /** 海狮 05 上有人用它进了系统的第三方应用列表 */
     LUNA("luna", "com.luna.music", "汽水音乐");
 
-    enum class State { NONE, OURS, OFFICIAL }
+    /** COMPONENT：播放条组件，用小宇宙的包名，签名和本工具相同但没有界面 */
+    enum class State { NONE, OURS, COMPONENT, OFFICIAL }
 
     fun state(ctx: Context): State {
         val pm = ctx.packageManager
         try { pm.getPackageInfo(pkg, 0) } catch (_: PackageManager.NameNotFoundException) { return State.NONE }
         // 签名和本工具一致才是我们自己装的，官方应用绝不去动
         @Suppress("DEPRECATION")
-        return if (pm.checkSignatures(ctx.packageName, pkg) == PackageManager.SIGNATURE_MATCH) State.OURS else State.OFFICIAL
+        if (pm.checkSignatures(ctx.packageName, pkg) != PackageManager.SIGNATURE_MATCH) return State.OFFICIAL
+        return if (openIntent(ctx)?.component?.className == MainActivity::class.java.name) State.OURS else State.COMPONENT
     }
 
     fun openIntent(ctx: Context): Intent? = ctx.packageManager.getLaunchIntentForPackage(pkg)

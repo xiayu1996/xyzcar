@@ -129,7 +129,16 @@ object Update {
         }.start()
     }
 
-    /** 正在请用户安装的换包名版本 */
+    /** 取出自带的播放条组件，不联网；不能在主线程调用 */
+    fun component(ctx: Context): Ready? = try {
+        val f = File(File(ctx.cacheDir, "component").apply { mkdirs() }, MapBar.ASSET)
+        ctx.assets.open(MapBar.ASSET).use { i -> f.outputStream().use { i.copyTo(it) } }
+        Ready(BuildConfig.VERSION_NAME, f).also { offered = it }
+    } catch (_: IOException) {
+        null
+    }
+
+    /** 正在请用户安装的换包名版本或组件 */
     @Volatile private var offered: Ready? = null
     internal fun file(name: String?): File? = listOfNotNull(ready, offered).map { it.file }.firstOrNull { it.name == name }
 
